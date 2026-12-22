@@ -2,7 +2,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use qwen4_core::{FullAttentionKvCache, LinearAttentionStatePool, Qwen4Kernels};
-use qwen4_hip::{DeviceBuffer, HipRuntime, HipStream};
+use qwen4_hip::{DeviceBuffer, HipGraphExec, HipRuntime, HipStream};
 use qwen4_weights::{LayerType, Q4HaloFile, QuantFormat, Qwen4Config, SafetensorsIndex};
 
 /// GPU-resident linear projection weight supporting BF16, Q8_G32, and Q4_G64.
@@ -464,6 +464,8 @@ pub struct Qwen4Model {
     // Output logits & GPU argmax slot
     logits_dev: DeviceBuffer,      // [248320]
     argmax_out_dev: DeviceBuffer,  // [1] u32
+    /// Captured full-model decode HIP Graph (40 layers + LM Head + Argmax in 1 launch!)
+    decode_graph: Option<HipGraphExec>,
     pub seq_pos: usize,
 }
 
@@ -702,6 +704,7 @@ impl Qwen4Model {
             ple_conv_out: rt.alloc_device(hc_hidden * 4)?,
             logits_dev: rt.alloc_device(vocab_size * 4)?,
             argmax_out_dev: rt.alloc_device(4)?,
+            decode_graph: None,
             seq_pos: 0,
         })
     }
@@ -732,50 +735,145 @@ impl Qwen4Model {
             eps,
             1.0,
         )?;
-        hc.down.matvec(&self.ops, &self.stream, &self.hc_normed, &self.hc_lowrank)?;
-        self.ops.silu_div_inplace_f32(
-            &self.stream,
-            &self.hc_lowrank,
-            1.0 / (tc.hc_count as f32),
-            tc.hc_lowrank as u32,
-        )?;
-        hc.up.matvec(&self.ops, &self.stream, &self.hc_lowrank, &self.hc_up_logits)?;
-        self.ops.hc_gated_mean_f32(
-            &self.stream,
-            &self.hc_normed,
-            &self.hc_up_logits,
-            &self.block_in,
-            tc.hc_count as u32,
-            tc.hidden_size as u32,
-        )?;
+        match &hc.down {
+            GpuLinear::Q4G64 { qs, scales, m, k } => {
+                self.ops.gemv_q4g64_silu_scale_f32(
+                    &self.stream,
+                    qs,
+                    scales,
+                    &self.hc_normed,
+                    &self.hc_lowrank,
+                    *m,
+                    *k,
+                    1.0 / (tc.hc_count as f32),
+                )?;
+            }
+            _ => {
+                hc.down
+                    .matvec(&self.ops, &self.stream, &self.hc_normed, &self.hc_lowrank)?;
+                self.ops.silu_div_inplace_f32(
+                    &self.stream,
+                    &self.hc_lowrank,
+                    1.0 / (tc.hc_count as f32),
+                    tc.hc_lowrank as u32,
+                )?;
+            }
+        }
+        match &hc.up {
+            GpuLinear::Q4G64 { qs, scales, .. } => {
+                self.ops.hc_up_gated_mean_q4g64_f32(
+                    &self.stream,
+                    qs,
+                    scales,
+                    &self.hc_lowrank,
+                    &self.hc_normed,
+                    &self.block_in,
+                    tc.hc_count as u32,
+                    tc.hidden_size as u32,
+                    tc.hc_lowrank as u32,
+                )?;
+            }
+            _ => {
+                hc.up
+                    .matvec(&self.ops, &self.stream, &self.hc_lowrank, &self.hc_up_logits)?;
+                self.ops.hc_gated_mean_f32(
+                    &self.stream,
+                    &self.hc_normed,
+                    &self.hc_up_logits,
+                    &self.block_in,
+                    tc.hc_count as u32,
+                    tc.hidden_size as u32,
+                )?;
+            }
+        }
         if let Some(ref inj) = hc.block_inject {
             inj.matvec(&self.ops, &self.stream, &self.hc_normed, &self.hc_inj_logits)?;
         }
         Ok(())
     }
 
-    /// Internal single-token forward pass leaving output logits in `self.logits_dev` (if `compute_logits`).
-    /// Pre-uploads PLE embedding before Layer 0 to avoid any mid-step host-GPU pipeline stalls.
-    fn forward_token_device(&mut self, token_id: u32, compute_logits: bool) -> Result<()> {
+    fn run_shared_expert(&self, mlp: &GpuMoeWeights) -> Result<()> {
+        let tc = &self.config.text_config;
+        let hidden = tc.hidden_size as u32;
+        let inter = tc.shared_expert_intermediate_size as u32;
+
+        if let (
+            GpuLinear::Q4G64 {
+                qs: gq, scales: gs, ..
+            },
+            GpuLinear::Q4G64 {
+                qs: uq, scales: us, ..
+            },
+            GpuLinear::Q4G64 {
+                qs: dq, scales: ds, ..
+            },
+        ) = (&mlp.shared_gate, &mlp.shared_up, &mlp.shared_down)
+        {
+            self.ops.shared_gate_up_swiglu_q4g64_f32(
+                &self.stream,
+                gq,
+                gs,
+                uq,
+                us,
+                &self.block_in,
+                &self.shared_act_buf,
+                inter,
+                hidden,
+            )?;
+            mlp.shared_expert_gate.matvec(
+                &self.ops,
+                &self.stream,
+                &self.block_in,
+                &self.shared_scalar,
+            )?;
+            self.ops.shared_down_add_gated_q4g64_f32(
+                &self.stream,
+                dq,
+                ds,
+                &self.shared_act_buf,
+                &self.shared_scalar,
+                &self.block_out,
+                hidden,
+                inter,
+            )?;
+        } else {
+            mlp.shared_gate
+                .matvec(&self.ops, &self.stream, &self.block_in, &self.shared_gate_buf)?;
+            mlp.shared_up
+                .matvec(&self.ops, &self.stream, &self.block_in, &self.shared_up_buf)?;
+            self.ops.swiglu_split_f32(
+                &self.stream,
+                &self.shared_gate_buf,
+                &self.shared_up_buf,
+                &self.shared_act_buf,
+                inter,
+            )?;
+            mlp.shared_down
+                .matvec(&self.ops, &self.stream, &self.shared_act_buf, &self.shared_out_buf)?;
+            mlp.shared_expert_gate.matvec(
+                &self.ops,
+                &self.stream,
+                &self.block_in,
+                &self.shared_scalar,
+            )?;
+            self.ops.add_sigmoid_scalar_gated_f32(
+                &self.stream,
+                &self.block_out,
+                &self.shared_out_buf,
+                &self.shared_scalar,
+                hidden,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Enqueues the entire 40-layer forward pass onto `self.stream` using only fixed device pointers
+    /// (safe for HIP Graph capture and replay!).
+    fn enqueue_forward_kernels(&self, has_ple_layer: Option<usize>, compute_logits: bool, run_argmax: bool) -> Result<()> {
         let tc = &self.config.text_config;
         let hidden = tc.hidden_size as u32;
         let hc_count = tc.hc_count as u32;
         let eps = tc.rms_norm_eps as f32;
-        let pos = self.seq_pos as i32;
-
-        // Pre-compute and upload PLE lookup before launching GPU layers (zero mid-step H2D stall!)
-        let mut has_ple_layer: Option<usize> = None;
-        for (li, layer) in self.layers.iter_mut().enumerate() {
-            if let Some(ref mut ple) = layer.ple {
-                let ple_vec = ple.lookup_embedding_f32(token_id, tc.heads_per_ngram);
-                self.ple_embed.copy_from_slice(&ple_vec)?;
-                has_ple_layer = Some(li);
-                break;
-            }
-        }
-
-        self.token_id_dev.copy_from_slice(&[token_id])?;
-        self.pos_dev.copy_from_slice(&[pos])?;
 
         // 1. Token embedding lookup -> repeat across 4 Hyper-Connection streams
         self.ops.embed_lookup_bf16_to_f32(
@@ -797,7 +895,6 @@ impl Qwen4Model {
         // 2. 40 Decoder layers
         let num_layers = self.layers.len();
         for layer_idx in 0..num_layers {
-            // Optional PLE layer (Layer 1 for Qwen4-35B-A3B; ple_embed already uploaded above)
             if has_ple_layer == Some(layer_idx) {
                 let ple = self.layers[layer_idx].ple.as_ref().unwrap();
                 ple.key_proj
@@ -856,7 +953,6 @@ impl Qwen4Model {
                     tc.ple_conv_kernel_size as u32,
                     tc.ngram_size as u32,
                 )?;
-                // hidden_states += ple_gated + ple_conv_out
                 self.ops.vec_axpy_f32(
                     &self.stream,
                     &self.hc_streams,
@@ -873,10 +969,8 @@ impl Qwen4Model {
                 )?;
             }
 
-            // Attention Hyper-Connection Pre
             self.run_hc_pre(&self.layers[layer_idx].attn_hc)?;
 
-            // Attention Block (Linear GatedDeltaNet or Full GQA + Output Gate)
             match &self.layers[layer_idx].attn {
                 GpuAttnWeights::Linear { pool_idx, w } => {
                     let conv_ch = (tc.linear_num_key_heads * tc.linear_key_head_dim * 2
@@ -960,7 +1054,6 @@ impl Qwen4Model {
                     w.v_proj
                         .matvec(&self.ops, &self.stream, &self.block_in, &self.full_v)?;
 
-                    // QK-Norm (weight_offset = 1.0, shared across heads)
                     self.ops.rmsnorm_grouped_f32_bf16w(
                         &self.stream,
                         &self.full_q,
@@ -984,7 +1077,6 @@ impl Qwen4Model {
                         1.0,
                     )?;
 
-                    // 3D Interleaved M-RoPE (text: pos_t == pos_h == pos_w)
                     self.ops.mrope_interleaved_f32(
                         &self.stream,
                         &self.full_q,
@@ -1014,23 +1106,23 @@ impl Qwen4Model {
                         theta,
                     )?;
 
-                    // Append to KV Cache and compute GQA Decode Attention
-                    self.ops.kv_cache_append_f32(
+                    // HIP-Graph friendly posptr KV append & GQA attention
+                    self.ops.kv_cache_append_posptr_f32(
                         &self.stream,
                         &self.full_k,
                         &self.full_v,
                         &self.kv_cache.k_caches[*pool_idx],
                         &self.kv_cache.v_caches[*pool_idx],
-                        self.seq_pos as u32,
+                        &self.pos_dev,
                         nkvh * hd,
                     )?;
-                    self.ops.gqa_decode_attn_f32(
+                    self.ops.gqa_decode_attn_posptr_f32(
                         &self.stream,
                         &self.full_q,
                         &self.kv_cache.k_caches[*pool_idx],
                         &self.kv_cache.v_caches[*pool_idx],
                         &self.full_attn_out,
-                        (self.seq_pos + 1) as u32,
+                        &self.pos_dev,
                         nqh,
                         nkvh,
                         hd,
@@ -1047,7 +1139,6 @@ impl Qwen4Model {
                 }
             }
 
-            // Inject Attention output into 4-stream Hyper-Connections
             self.ops.hc_broadcast_inject_f32(
                 &self.stream,
                 &self.hc_streams,
@@ -1057,10 +1148,8 @@ impl Qwen4Model {
                 hidden,
             )?;
 
-            // MLP Hyper-Connection Pre
             self.run_hc_pre(&self.layers[layer_idx].mlp_hc)?;
 
-            // Sparse MoE + Shared Expert
             let mlp = &self.layers[layer_idx].mlp;
             mlp.router
                 .matvec(&self.ops, &self.stream, &self.block_in, &self.router_logits)?;
@@ -1130,35 +1219,8 @@ impl Qwen4Model {
                 }
             }
 
-            // Shared expert + sigmoid scalar gate
-            mlp.shared_gate
-                .matvec(&self.ops, &self.stream, &self.block_in, &self.shared_gate_buf)?;
-            mlp.shared_up
-                .matvec(&self.ops, &self.stream, &self.block_in, &self.shared_up_buf)?;
-            self.ops.swiglu_split_f32(
-                &self.stream,
-                &self.shared_gate_buf,
-                &self.shared_up_buf,
-                &self.shared_act_buf,
-                tc.shared_expert_intermediate_size as u32,
-            )?;
-            mlp.shared_down
-                .matvec(&self.ops, &self.stream, &self.shared_act_buf, &self.shared_out_buf)?;
-            mlp.shared_expert_gate.matvec(
-                &self.ops,
-                &self.stream,
-                &self.block_in,
-                &self.shared_scalar,
-            )?;
-            self.ops.add_sigmoid_scalar_gated_f32(
-                &self.stream,
-                &self.block_out,
-                &self.shared_out_buf,
-                &self.shared_scalar,
-                hidden,
-            )?;
+            self.run_shared_expert(mlp)?;
 
-            // Inject MLP output into 4-stream Hyper-Connections
             self.ops.hc_broadcast_inject_f32(
                 &self.stream,
                 &self.hc_streams,
@@ -1169,23 +1231,44 @@ impl Qwen4Model {
             )?;
         }
 
-        self.seq_pos += 1;
-        self.kv_cache.seq_len = self.seq_pos;
-
-        if !compute_logits {
-            return Ok(());
+        if compute_logits {
+            self.run_hc_pre(&self.final_hc_mixer)?;
+            self.lm_head
+                .matvec(&self.ops, &self.stream, &self.block_in, &self.logits_dev)?;
+            if run_argmax {
+                self.ops.argmax_f32(
+                    &self.stream,
+                    &self.logits_dev,
+                    &self.argmax_out_dev,
+                    tc.vocab_size as u32,
+                )?;
+            }
         }
-
-        // 3. Final Hyper-Connection Mixer (4 streams -> 1 vector [2048]) -> LM Head [248320]
-        self.run_hc_pre(&self.final_hc_mixer)?;
-        self.lm_head
-            .matvec(&self.ops, &self.stream, &self.block_in, &self.logits_dev)?;
         Ok(())
+    }
+
+    fn upload_step_inputs(&mut self, token_id: u32) -> Result<Option<usize>> {
+        let heads_per_ngram = self.config.text_config.heads_per_ngram;
+        let mut has_ple_layer: Option<usize> = None;
+        for (li, layer) in self.layers.iter_mut().enumerate() {
+            if let Some(ref mut ple) = layer.ple {
+                let ple_vec = ple.lookup_embedding_f32(token_id, heads_per_ngram);
+                self.ple_embed.copy_from_slice(&ple_vec)?;
+                has_ple_layer = Some(li);
+                break;
+            }
+        }
+        self.token_id_dev.copy_from_slice(&[token_id])?;
+        self.pos_dev.copy_from_slice(&[self.seq_pos as i32])?;
+        Ok(has_ple_layer)
     }
 
     /// Execute a single autoregressive forward step, returning CPU logits `[vocab_size]` if requested.
     pub fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<Option<Vec<f32>>> {
-        self.forward_token_device(token_id, compute_logits)?;
+        let has_ple_layer = self.upload_step_inputs(token_id)?;
+        self.enqueue_forward_kernels(has_ple_layer, compute_logits, false)?;
+        self.seq_pos += 1;
+        self.kv_cache.seq_len = self.seq_pos;
         if !compute_logits {
             return Ok(None);
         }
@@ -1195,16 +1278,23 @@ impl Qwen4Model {
         Ok(Some(logits))
     }
 
-    /// Zero-D2H-overhead greedy decode step: computes Argmax on GPU and copies back only 4 bytes!
+    /// Full-model HIP Graph greedy decode step: captures all 40 layers + LM Head + Argmax once,
+    /// then replays the entire step in a single `hipGraphLaunch` and copies back only 4 bytes!
     pub fn forward_token_greedy(&mut self, token_id: u32) -> Result<u32> {
-        self.forward_token_device(token_id, true)?;
-        self.ops.argmax_f32(
-            &self.stream,
-            &self.logits_dev,
-            &self.argmax_out_dev,
-            self.config.text_config.vocab_size as u32,
-        )?;
+        let has_ple_layer = self.upload_step_inputs(token_id)?;
+
+        if self.decode_graph.is_none() {
+            self.stream.synchronize()?;
+            self.stream.begin_capture()?;
+            self.enqueue_forward_kernels(has_ple_layer, true, true)?;
+            self.decode_graph = Some(self.stream.end_capture()?);
+        }
+
+        self.decode_graph.as_ref().unwrap().launch(&self.stream)?;
         self.stream.synchronize()?;
+        self.seq_pos += 1;
+        self.kv_cache.seq_len = self.seq_pos;
+
         let mut next = [0u32; 1];
         self.argmax_out_dev.copy_to_slice(&mut next)?;
         Ok(next[0])
@@ -1602,37 +1692,7 @@ impl Qwen4Model {
             });
 
             measure!(shared_expert_ms, {
-                let mlp = &self.layers[layer_idx].mlp;
-                mlp.shared_gate
-                    .matvec(&self.ops, &self.stream, &self.block_in, &self.shared_gate_buf)?;
-                mlp.shared_up
-                    .matvec(&self.ops, &self.stream, &self.block_in, &self.shared_up_buf)?;
-                self.ops.swiglu_split_f32(
-                    &self.stream,
-                    &self.shared_gate_buf,
-                    &self.shared_up_buf,
-                    &self.shared_act_buf,
-                    tc.shared_expert_intermediate_size as u32,
-                )?;
-                mlp.shared_down.matvec(
-                    &self.ops,
-                    &self.stream,
-                    &self.shared_act_buf,
-                    &self.shared_out_buf,
-                )?;
-                mlp.shared_expert_gate.matvec(
-                    &self.ops,
-                    &self.stream,
-                    &self.block_in,
-                    &self.shared_scalar,
-                )?;
-                self.ops.add_sigmoid_scalar_gated_f32(
-                    &self.stream,
-                    &self.block_out,
-                    &self.shared_out_buf,
-                    &self.shared_scalar,
-                    hidden,
-                )?;
+                self.run_shared_expert(&self.layers[layer_idx].mlp)?;
             });
 
             measure!(hyper_connections_ms, {

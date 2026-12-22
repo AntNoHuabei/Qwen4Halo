@@ -261,3 +261,205 @@ extern "C" __global__ void moe_topk_down_accum_q4g64(
         out_y[row] = total;
     }
 }
+
+__device__ __forceinline__ float quarter_wave_reduce_sum(float val) {
+    val += __shfl_xor(val, 4, 32);
+    val += __shfl_xor(val, 2, 32);
+    val += __shfl_xor(val, 1, 32);
+    return val;
+}
+
+// Fused Hyper-Connections Down Projection + SiLU(x * inv_scale) for Q4_G64.
+// Eliminates separate silu_div_inplace kernel (81 launches/token).
+// Grid: ((m + waves_per_block - 1) / waves_per_block, 1, 1), Block: (waves_per_block * 32, 1, 1).
+extern "C" __global__ void gemv_q4g64_silu_scale_f32(
+    const uint8_t* __restrict__ w_qs,
+    const float* __restrict__ w_scales,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    uint32_t m,
+    uint32_t k,
+    float inv_scale
+) {
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t wave_in_block = threadIdx.x >> 5;
+    uint32_t waves_per_block = blockDim.x >> 5;
+    uint32_t row = blockIdx.x * waves_per_block + wave_in_block;
+    if (row >= m) return;
+
+    const uint4* w_u4 = reinterpret_cast<const uint4*>(w_qs + (uint64_t)row * (k >> 1));
+    const float* s_row = w_scales + (uint64_t)row * (k >> 6);
+    const float4* x_f4 = reinterpret_cast<const float4*>(x);
+
+    uint32_t num_u4 = k >> 5;
+    float acc = 0.0f;
+    for (uint32_t i = lane; i < num_u4; i += 32u) {
+        uint4 wv = w_u4[i];
+        float scale = s_row[i >> 1];
+        float sub = dot_q4x8_f4x2(wv.x, x_f4[i * 8u + 0u], x_f4[i * 8u + 1u])
+                  + dot_q4x8_f4x2(wv.y, x_f4[i * 8u + 2u], x_f4[i * 8u + 3u])
+                  + dot_q4x8_f4x2(wv.z, x_f4[i * 8u + 4u], x_f4[i * 8u + 5u])
+                  + dot_q4x8_f4x2(wv.w, x_f4[i * 8u + 6u], x_f4[i * 8u + 7u]);
+        acc = fmaf(sub, scale, acc);
+    }
+
+    acc = wave_reduce_sum(acc);
+    if (lane == 0u) {
+        float v = acc * inv_scale;
+        y[row] = v / (1.0f + expf(-v));
+    }
+}
+
+// Fused Hyper-Connections Up Projection [hc_count * hidden, lowrank=256] + Sigmoid Gated Mean -> [hidden].
+// Uses 8-lane quarter-waves (4 outputs per Wave32) so lowrank=256 (8 uint4s) achieves 100% lane utilization!
+// Eliminates hc_up_logits [8192] global round-trip and 81 separate hc_gated_mean launches!
+// Grid: ((hidden + 31) / 32, 1, 1), Block: (256, 1, 1) -> 32 quarter-waves = 32 hidden dims/block.
+extern "C" __global__ void hc_up_gated_mean_q4g64_f32(
+    const uint8_t* __restrict__ w_qs,     // [hc_count * hidden, lowrank / 2]
+    const float* __restrict__ w_scales,   // [hc_count * hidden, lowrank / 64]
+    const float* __restrict__ lowrank_x,  // [lowrank] (256)
+    const float* __restrict__ h_norm,     // [hc_count, hidden]
+    float* __restrict__ mixed_out,        // [hidden]
+    uint32_t hc_count,
+    uint32_t hidden,
+    uint32_t lowrank
+) {
+    uint32_t q_lane = threadIdx.x & 7u;   // 0..7 (8 lanes per quarter-wave)
+    uint32_t q_id = threadIdx.x >> 3;     // 0..31 (32 outputs per 256-thread block)
+    uint32_t d = blockIdx.x * 32u + q_id;
+    if (d >= hidden) return;
+
+    uint64_t row_q_bytes = lowrank >> 1;
+    uint64_t row_s_elems = lowrank >> 6;
+    uint32_t num_u4 = lowrank >> 5; // For lowrank=256, num_u4=8 -> 1 uint4/lane, 100% active!
+    const float4* x_f4 = reinterpret_cast<const float4*>(lowrank_x);
+
+    float mixed_acc = 0.0f;
+    for (uint32_t s = 0; s < hc_count; ++s) {
+        uint64_t row = (uint64_t)s * hidden + d;
+        const uint4* w_u4 = reinterpret_cast<const uint4*>(w_qs + row * row_q_bytes);
+        const float* s_row = w_scales + row * row_s_elems;
+
+        float acc = 0.0f;
+        for (uint32_t i = q_lane; i < num_u4; i += 8u) {
+            uint4 wv = w_u4[i];
+            float scale = s_row[i >> 1];
+            float sub = dot_q4x8_f4x2(wv.x, x_f4[i * 8u + 0u], x_f4[i * 8u + 1u])
+                      + dot_q4x8_f4x2(wv.y, x_f4[i * 8u + 2u], x_f4[i * 8u + 3u])
+                      + dot_q4x8_f4x2(wv.z, x_f4[i * 8u + 4u], x_f4[i * 8u + 5u])
+                      + dot_q4x8_f4x2(wv.w, x_f4[i * 8u + 6u], x_f4[i * 8u + 7u]);
+            acc = fmaf(sub, scale, acc);
+        }
+        acc = quarter_wave_reduce_sum(acc);
+        if (q_lane == 0u) {
+            float gate = 1.0f / (1.0f + expf(-acc));
+            mixed_acc = fmaf(gate, h_norm[row], mixed_acc);
+        }
+    }
+
+    if (q_lane == 0u) {
+        mixed_out[d] = mixed_acc / (float)hc_count;
+    }
+}
+
+// Fused Shared Expert Gate + Up + SwiGLU for Q4_G64 (1 launch instead of 3, reads x once).
+// Grid: ((inter_dim + 7) / 8, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void shared_gate_up_swiglu_q4g64_f32(
+    const uint8_t* __restrict__ wg_qs,
+    const float* __restrict__ wg_scales,
+    const uint8_t* __restrict__ wu_qs,
+    const float* __restrict__ wu_scales,
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    uint32_t inter_dim,
+    uint32_t hidden
+) {
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t wave_in_block = threadIdx.x >> 5;
+    uint32_t waves_per_block = blockDim.x >> 5;
+    uint32_t row = blockIdx.x * waves_per_block + wave_in_block;
+    if (row >= inter_dim) return;
+
+    uint64_t row_q_bytes = hidden >> 1;
+    uint64_t row_s_elems = hidden >> 6;
+    const uint4* wg_u4 = reinterpret_cast<const uint4*>(wg_qs + (uint64_t)row * row_q_bytes);
+    const uint4* wu_u4 = reinterpret_cast<const uint4*>(wu_qs + (uint64_t)row * row_q_bytes);
+    const float* sg_row = wg_scales + (uint64_t)row * row_s_elems;
+    const float* su_row = wu_scales + (uint64_t)row * row_s_elems;
+    const float4* x_f4 = reinterpret_cast<const float4*>(x);
+
+    uint32_t num_u4 = hidden >> 5;
+    float acc_g = 0.0f;
+    float acc_u = 0.0f;
+    for (uint32_t i = lane; i < num_u4; i += 32u) {
+        uint4 wg = wg_u4[i];
+        uint4 wu = wu_u4[i];
+        float sg = sg_row[i >> 1];
+        float su = su_row[i >> 1];
+
+        float4 x0 = x_f4[i * 8u + 0u], x1 = x_f4[i * 8u + 1u];
+        float4 x2 = x_f4[i * 8u + 2u], x3 = x_f4[i * 8u + 3u];
+        float4 x4 = x_f4[i * 8u + 4u], x5 = x_f4[i * 8u + 5u];
+        float4 x6 = x_f4[i * 8u + 6u], x7 = x_f4[i * 8u + 7u];
+
+        acc_g = fmaf(
+            dot_q4x8_f4x2(wg.x, x0, x1) + dot_q4x8_f4x2(wg.y, x2, x3)
+                + dot_q4x8_f4x2(wg.z, x4, x5) + dot_q4x8_f4x2(wg.w, x6, x7),
+            sg,
+            acc_g
+        );
+        acc_u = fmaf(
+            dot_q4x8_f4x2(wu.x, x0, x1) + dot_q4x8_f4x2(wu.y, x2, x3)
+                + dot_q4x8_f4x2(wu.z, x4, x5) + dot_q4x8_f4x2(wu.w, x6, x7),
+            su,
+            acc_u
+        );
+    }
+
+    acc_g = wave_reduce_sum(acc_g);
+    acc_u = wave_reduce_sum(acc_u);
+    if (lane == 0u) {
+        float silu = acc_g / (1.0f + expf(-acc_g));
+        out[row] = silu * acc_u;
+    }
+}
+
+// Fused Shared Expert Down Projection + Sigmoid Scalar Gate + Residual Add into `dst` (block_out).
+// Uses 16-lane half-waves for 100% lane utilization at inter_dim = 512.
+// Grid: ((hidden + 15) / 16, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void shared_down_add_gated_q4g64_f32(
+    const uint8_t* __restrict__ w_qs,
+    const float* __restrict__ w_scales,
+    const float* __restrict__ h,
+    const float* __restrict__ gate_scalar,
+    float* __restrict__ dst,
+    uint32_t hidden,
+    uint32_t inter_dim
+) {
+    uint32_t sub_lane = threadIdx.x & 15u;
+    uint32_t sub_id = threadIdx.x >> 4;
+    uint32_t row = blockIdx.x * 16u + sub_id;
+    if (row >= hidden) return;
+
+    const uint4* w_u4 = reinterpret_cast<const uint4*>(w_qs + (uint64_t)row * (inter_dim >> 1));
+    const float* s_row = w_scales + (uint64_t)row * (inter_dim >> 6);
+    const float4* h_f4 = reinterpret_cast<const float4*>(h);
+
+    uint32_t num_u4 = inter_dim >> 5;
+    float acc = 0.0f;
+    for (uint32_t i = sub_lane; i < num_u4; i += 16u) {
+        uint4 wv = w_u4[i];
+        float scale = s_row[i >> 1];
+        float sub = dot_q4x8_f4x2(wv.x, h_f4[i * 8u + 0u], h_f4[i * 8u + 1u])
+                  + dot_q4x8_f4x2(wv.y, h_f4[i * 8u + 2u], h_f4[i * 8u + 3u])
+                  + dot_q4x8_f4x2(wv.z, h_f4[i * 8u + 4u], h_f4[i * 8u + 5u])
+                  + dot_q4x8_f4x2(wv.w, h_f4[i * 8u + 6u], h_f4[i * 8u + 7u]);
+        acc = fmaf(sub, scale, acc);
+    }
+
+    acc = half_wave_reduce_sum(acc);
+    if (sub_lane == 0u) {
+        float g = 1.0f / (1.0f + expf(-gate_scalar[0]));
+        dst[row] = fmaf(g, acc, dst[row]);
+    }
+}

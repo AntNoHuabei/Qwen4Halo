@@ -26,6 +26,7 @@ pub struct Qwen4Kernels {
     fn_embed_lookup: HipFunction,
     fn_repeat_streams: HipFunction,
     fn_kv_append: HipFunction,
+    fn_kv_append_posptr: HipFunction,
     fn_vec_axpy: HipFunction,
     fn_hc_mix_inject: HipFunction,
     fn_rmsnorm_grouped: HipFunction,
@@ -44,6 +45,10 @@ pub struct Qwen4Kernels {
     fn_gemv_bf16: HipFunction,
     fn_gemv_q8g32: HipFunction,
     fn_gemv_q4g64: HipFunction,
+    fn_gemv_q4g64_silu_scale: HipFunction,
+    fn_hc_up_gated_mean_q4: HipFunction,
+    fn_shared_gate_up_swiglu_q4: HipFunction,
+    fn_shared_down_add_gated_q4: HipFunction,
     fn_moe_gate_up_swiglu: HipFunction,
     fn_moe_down_accum: HipFunction,
     fn_moe_gate_up_swiglu_q4: HipFunction,
@@ -53,6 +58,7 @@ pub struct Qwen4Kernels {
     fn_causal_conv1d_step: HipFunction,
     fn_gated_deltanet_step: HipFunction,
     fn_gqa_decode_attn: HipFunction,
+    fn_gqa_decode_attn_posptr: HipFunction,
 }
 
 impl Qwen4Kernels {
@@ -73,6 +79,7 @@ impl Qwen4Kernels {
         let fn_embed_lookup = mod_hc_misc.get_function("embed_lookup_bf16_to_f32")?;
         let fn_repeat_streams = mod_hc_misc.get_function("repeat_streams_f32")?;
         let fn_kv_append = mod_hc_misc.get_function("kv_cache_append_f32")?;
+        let fn_kv_append_posptr = mod_hc_misc.get_function("kv_cache_append_posptr_f32")?;
         let fn_vec_axpy = mod_hc_misc.get_function("vec_axpy_f32")?;
         let fn_hc_mix_inject = mod_hc_misc.get_function("hc_mix_inject_f32")?;
         let fn_rmsnorm_grouped = mod_hc_misc.get_function("rmsnorm_grouped_f32_bf16w")?;
@@ -93,6 +100,14 @@ impl Qwen4Kernels {
         let fn_gemv_bf16 = mod_gemv.get_function("gemv_bf16_f32")?;
         let fn_gemv_q8g32 = mod_gemv_quant.get_function("gemv_q8g32_f32")?;
         let fn_gemv_q4g64 = mod_gemv_quant.get_function("gemv_q4g64_f32")?;
+        let fn_gemv_q4g64_silu_scale =
+            mod_gemv_quant.get_function("gemv_q4g64_silu_scale_f32")?;
+        let fn_hc_up_gated_mean_q4 =
+            mod_gemv_quant.get_function("hc_up_gated_mean_q4g64_f32")?;
+        let fn_shared_gate_up_swiglu_q4 =
+            mod_gemv_quant.get_function("shared_gate_up_swiglu_q4g64_f32")?;
+        let fn_shared_down_add_gated_q4 =
+            mod_gemv_quant.get_function("shared_down_add_gated_q4g64_f32")?;
         let fn_moe_gate_up_swiglu = mod_moe_gemv.get_function("moe_topk_gate_up_swiglu_bf16")?;
         let fn_moe_down_accum = mod_moe_gemv.get_function("moe_topk_down_accum_bf16")?;
         let fn_moe_gate_up_swiglu_q4 =
@@ -103,6 +118,8 @@ impl Qwen4Kernels {
         let fn_causal_conv1d_step = mod_linear_attn.get_function("causal_conv1d_step_f32_bf16w")?;
         let fn_gated_deltanet_step = mod_linear_attn.get_function("gated_deltanet_step_f32")?;
         let fn_gqa_decode_attn = mod_full_attn.get_function("gqa_decode_attn_f32")?;
+        let fn_gqa_decode_attn_posptr =
+            mod_full_attn.get_function("gqa_decode_attn_posptr_f32")?;
 
         Ok(Self {
             _mod_elem: mod_elem,
@@ -120,6 +137,7 @@ impl Qwen4Kernels {
             fn_embed_lookup,
             fn_repeat_streams,
             fn_kv_append,
+            fn_kv_append_posptr,
             fn_vec_axpy,
             fn_hc_mix_inject,
             fn_rmsnorm_grouped,
@@ -138,6 +156,10 @@ impl Qwen4Kernels {
             fn_gemv_bf16,
             fn_gemv_q8g32,
             fn_gemv_q4g64,
+            fn_gemv_q4g64_silu_scale,
+            fn_hc_up_gated_mean_q4,
+            fn_shared_gate_up_swiglu_q4,
+            fn_shared_down_add_gated_q4,
             fn_moe_gate_up_swiglu,
             fn_moe_down_accum,
             fn_moe_gate_up_swiglu_q4,
@@ -147,6 +169,7 @@ impl Qwen4Kernels {
             fn_causal_conv1d_step,
             fn_gated_deltanet_step,
             fn_gqa_decode_attn,
+            fn_gqa_decode_attn_posptr,
         })
     }
 
@@ -1418,6 +1441,259 @@ impl Qwen4Kernels {
             &mut len as *mut _ as *mut c_void,
         ];
         unsafe { self.fn_argmax.launch([1, 1, 1], [256, 1, 1], 0, stream, &mut params) }
+    }
+
+    pub fn gemv_q4g64_silu_scale_f32(
+        &self,
+        stream: &HipStream,
+        w_qs: &DeviceBuffer,
+        w_scales: &DeviceBuffer,
+        x: &DeviceBuffer,
+        y: &DeviceBuffer,
+        m: u32,
+        k: u32,
+        inv_scale: f32,
+    ) -> Result<()> {
+        assert!(k.is_multiple_of(64));
+        if m == 0 || k == 0 {
+            return Ok(());
+        }
+        let mut qp = w_qs.as_ptr();
+        let mut sp = w_scales.as_ptr();
+        let mut xp = x.as_ptr();
+        let mut yp = y.as_ptr();
+        let mut mm = m;
+        let mut kk = k;
+        let mut sc = inv_scale;
+        let mut params = [
+            &mut qp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut yp as *mut _ as *mut c_void,
+            &mut mm as *mut _ as *mut c_void,
+            &mut kk as *mut _ as *mut c_void,
+            &mut sc as *mut _ as *mut c_void,
+        ];
+        // Use 4 waves/block (64 blocks for M=256) to keep all 20 WGPs saturated
+        let waves_per_block = 4u32;
+        unsafe {
+            self.fn_gemv_q4g64_silu_scale.launch(
+                [m.div_ceil(waves_per_block), 1, 1],
+                [waves_per_block * 32, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    pub fn hc_up_gated_mean_q4g64_f32(
+        &self,
+        stream: &HipStream,
+        w_qs: &DeviceBuffer,
+        w_scales: &DeviceBuffer,
+        lowrank_x: &DeviceBuffer,
+        h_norm: &DeviceBuffer,
+        mixed_out: &DeviceBuffer,
+        hc_count: u32,
+        hidden: u32,
+        lowrank: u32,
+    ) -> Result<()> {
+        assert!(lowrank.is_multiple_of(64));
+        if hidden == 0 || hc_count == 0 {
+            return Ok(());
+        }
+        let mut qp = w_qs.as_ptr();
+        let mut sp = w_scales.as_ptr();
+        let mut xp = lowrank_x.as_ptr();
+        let mut hp = h_norm.as_ptr();
+        let mut op = mixed_out.as_ptr();
+        let mut hc = hc_count;
+        let mut hd = hidden;
+        let mut lr = lowrank;
+        let mut params = [
+            &mut qp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut hp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut hc as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+            &mut lr as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_hc_up_gated_mean_q4.launch(
+                [hidden.div_ceil(32), 1, 1],
+                [256, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    pub fn shared_gate_up_swiglu_q4g64_f32(
+        &self,
+        stream: &HipStream,
+        wg_qs: &DeviceBuffer,
+        wg_scales: &DeviceBuffer,
+        wu_qs: &DeviceBuffer,
+        wu_scales: &DeviceBuffer,
+        x: &DeviceBuffer,
+        out: &DeviceBuffer,
+        inter_dim: u32,
+        hidden: u32,
+    ) -> Result<()> {
+        assert!(hidden.is_multiple_of(64));
+        if inter_dim == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let mut gqp = wg_qs.as_ptr();
+        let mut gsp = wg_scales.as_ptr();
+        let mut uqp = wu_qs.as_ptr();
+        let mut usp = wu_scales.as_ptr();
+        let mut xp = x.as_ptr();
+        let mut op = out.as_ptr();
+        let mut id = inter_dim;
+        let mut hd = hidden;
+        let mut params = [
+            &mut gqp as *mut _ as *mut c_void,
+            &mut gsp as *mut _ as *mut c_void,
+            &mut uqp as *mut _ as *mut c_void,
+            &mut usp as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut id as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_shared_gate_up_swiglu_q4.launch(
+                [inter_dim.div_ceil(8), 1, 1],
+                [256, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    pub fn shared_down_add_gated_q4g64_f32(
+        &self,
+        stream: &HipStream,
+        w_qs: &DeviceBuffer,
+        w_scales: &DeviceBuffer,
+        h: &DeviceBuffer,
+        gate_scalar: &DeviceBuffer,
+        dst: &DeviceBuffer,
+        hidden: u32,
+        inter_dim: u32,
+    ) -> Result<()> {
+        assert!(inter_dim.is_multiple_of(64));
+        if hidden == 0 || inter_dim == 0 {
+            return Ok(());
+        }
+        let mut qp = w_qs.as_ptr();
+        let mut sp = w_scales.as_ptr();
+        let mut hp = h.as_ptr();
+        let mut gp = gate_scalar.as_ptr();
+        let mut dp = dst.as_ptr();
+        let mut hd = hidden;
+        let mut id = inter_dim;
+        let mut params = [
+            &mut qp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut hp as *mut _ as *mut c_void,
+            &mut gp as *mut _ as *mut c_void,
+            &mut dp as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+            &mut id as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_shared_down_add_gated_q4.launch(
+                [hidden.div_ceil(16), 1, 1],
+                [256, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    pub fn kv_cache_append_posptr_f32(
+        &self,
+        stream: &HipStream,
+        k_new: &DeviceBuffer,
+        v_new: &DeviceBuffer,
+        k_cache: &DeviceBuffer,
+        v_cache: &DeviceBuffer,
+        pos_dev: &DeviceBuffer,
+        kv_dim: u32,
+    ) -> Result<()> {
+        if kv_dim == 0 {
+            return Ok(());
+        }
+        let mut kn = k_new.as_ptr();
+        let mut vn = v_new.as_ptr();
+        let mut kc = k_cache.as_ptr();
+        let mut vc = v_cache.as_ptr();
+        let mut pp = pos_dev.as_ptr();
+        let mut kd = kv_dim;
+        let mut params = [
+            &mut kn as *mut _ as *mut c_void,
+            &mut vn as *mut _ as *mut c_void,
+            &mut kc as *mut _ as *mut c_void,
+            &mut vc as *mut _ as *mut c_void,
+            &mut pp as *mut _ as *mut c_void,
+            &mut kd as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_kv_append_posptr
+                .launch([kv_dim.div_ceil(256), 1, 1], [256, 1, 1], 0, stream, &mut params)
+        }
+    }
+
+    pub fn gqa_decode_attn_posptr_f32(
+        &self,
+        stream: &HipStream,
+        q: &DeviceBuffer,
+        k_cache: &DeviceBuffer,
+        v_cache: &DeviceBuffer,
+        out: &DeviceBuffer,
+        pos_dev: &DeviceBuffer,
+        num_q_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        attn_scale: f32,
+    ) -> Result<()> {
+        assert!(num_kv_heads > 0 && num_q_heads.is_multiple_of(num_kv_heads));
+        assert!(head_dim > 0 && head_dim <= 256);
+        if num_q_heads == 0 {
+            return Ok(());
+        }
+        let mut qp = q.as_ptr();
+        let mut kp = k_cache.as_ptr();
+        let mut vp = v_cache.as_ptr();
+        let mut op = out.as_ptr();
+        let mut pp = pos_dev.as_ptr();
+        let mut nqh = num_q_heads;
+        let mut nkvh = num_kv_heads;
+        let mut hd = head_dim;
+        let mut sc = attn_scale;
+        let mut params = [
+            &mut qp as *mut _ as *mut c_void,
+            &mut kp as *mut _ as *mut c_void,
+            &mut vp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut pp as *mut _ as *mut c_void,
+            &mut nqh as *mut _ as *mut c_void,
+            &mut nkvh as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+            &mut sc as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_gqa_decode_attn_posptr
+                .launch([num_q_heads, 1, 1], [head_dim, 1, 1], 0, stream, &mut params)
+        }
     }
 }
 

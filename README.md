@@ -49,8 +49,9 @@ Qwen4Halo/
 - [x] 初始化 Git 仓库与技术栈定型
 - [x] **M0 — 硬件摸底与底座**：搭建 Rust Workspace、`qwen4-hip` 动态绑定与 `gfx1151` `.hsaco` 编译管线；完成 8060S 实测摸底
 - [x] **M1 — 权重与配置解析**：完成 `qwen4-weights`（强类型 `Qwen4Config`、零拷贝 `safetensors` mmap 读取器、`.q4halo` 分段格式规范）与纯 Rust `Qwen4Tokenizer`（与官方 Python `tiktoken` 100% 逐 Token ID 对齐）
-- [x] **M2 — 纯文本端到端跑通**：完成 30 层 Linear Attention (Gated DeltaNet) + 10 层 Full Attention (QK-Norm / 3D M-RoPE / Output Gate) + 256 专家 Top-8 MoE + 4-stream 低秩 Hyper-Connections + Layer 1 PLE 零拷贝 N-gram 查表；已在 Radeon 8060S 上用自研 `.q4halo` (`21.48 GB`) 一次性跑通真实中文对话生成（初版未开 Graph/MTP 即达 **26.95 tok/s**）
-- [ ] **M3 — 极限性能调优**：HIP Graph 全图捕获、Prefill WMMA 批处理、LM Head / GEMV 极致优化、Indexer 长上下文稀疏注意力与 MTP 推测解码（目标冲击 **100+ tok/s**）
+- [x] **M2 — 纯文本端到端跑通**：完成 30 层 Linear Attention (Gated DeltaNet) + 10 层 Full Attention (QK-Norm / 3D M-RoPE / Output Gate) + 256 专家 Top-8 MoE + 4-stream 低秩 Hyper-Connections + Layer 1 PLE 零拷贝 N-gram 查表；已在 Radeon 8060S 上跑通真实中文对话生成
+- [x] **M3 — 量化加速与全图 HIP Graph**：完成 `q4-ultra` (19.57 GB)、多线程打包、128-Block Gated DeltaNet、Half-Wave MoE Q4、Quarter-Wave 融合 Hyper-Connections、融合 Shared Expert、GPU Argmax 与 40 层全图 **HIP Graph** 捕获；Decode 从 26.95 tok/s 飙升至 **48.33 tok/s (+79.3%)**，Prefill 提升至 **51.38 tok/s**
+- [ ] **M3.5 — 极限进阶**：MTP 1-layer 推测解码（目标冲 **75–90+ tok/s**）、Prefill WMMA 批处理加速与 Indexer 超长上下文稀疏注意力
 - [ ] **M4 — 第二阶段多模态扩展**：接入 27 层 Vision Tower 与 3D M-RoPE 图文推理
 
 ## M0 实测硬件基线（Radeon 8060S + Windows ROCm 7.2）
