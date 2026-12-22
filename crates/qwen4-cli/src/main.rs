@@ -83,6 +83,9 @@ enum Commands {
         /// Sampling temperature (0 = greedy)
         #[arg(long, default_value_t = 0.0)]
         temperature: f32,
+        /// Print per-component GPU timing breakdown for a decode step
+        #[arg(long)]
+        profile: bool,
     },
 }
 
@@ -479,7 +482,10 @@ fn main() -> Result<()> {
                 "bf16-ref" => PackProfile::Bf16Ref,
                 "q8-lossless" => PackProfile::Q8Lossless,
                 "q4-moe-fast" => PackProfile::Q4MoeFast,
-                other => anyhow::bail!("Unknown profile `{other}` (use q4-moe-fast | q8-lossless | bf16-ref)"),
+                "q4-ultra" => PackProfile::Q4Ultra,
+                other => anyhow::bail!(
+                    "Unknown profile `{other}` (use q4-ultra | q4-moe-fast | q8-lossless | bf16-ref)"
+                ),
             };
             let t0 = Instant::now();
             println!(
@@ -512,6 +518,7 @@ fn main() -> Result<()> {
             max_tokens,
             max_seq_len,
             temperature,
+            profile,
         } => {
             let t_load = Instant::now();
             let tokenizer = Qwen4Tokenizer::from_model_dir(&model_dir)?;
@@ -529,15 +536,25 @@ fn main() -> Result<()> {
             println!("Prompt tokens: {}", prompt_ids.len());
 
             let t_prefill = Instant::now();
+            let mut first_greedy_tok: Option<u32> = None;
             let mut logits = Vec::new();
             for (i, &tok) in prompt_ids.iter().enumerate() {
                 let is_last = i + 1 == prompt_ids.len();
-                if let Some(l) = model.forward_token(tok, is_last)? {
+                if is_last && temperature <= 0.0 && !profile {
+                    first_greedy_tok = Some(model.forward_token_greedy(tok)?);
+                } else if let Some(l) = model.forward_token(tok, is_last)? {
                     logits = l;
                 }
             }
             let prefill_s = t_prefill.elapsed().as_secs_f64();
             let prefill_tps = prompt_ids.len() as f64 / prefill_s;
+
+            if profile {
+                let first_tok = Sampler::new(SamplerConfig::greedy()).sample(&mut logits, &[]);
+                let breakdown = model.profile_decode_token(first_tok)?;
+                breakdown.print();
+                return Ok(());
+            }
 
             let mut sampler = Sampler::new(if temperature <= 0.0 {
                 SamplerConfig::greedy()
@@ -553,8 +570,11 @@ fn main() -> Result<()> {
             io::stdout().flush()?;
 
             let t_decode = Instant::now();
+            let mut next_tok = match first_greedy_tok {
+                Some(t) => t,
+                None => sampler.sample(&mut logits, &generated),
+            };
             for step in 0..max_tokens {
-                let next_tok = sampler.sample(&mut logits, &generated);
                 if next_tok == tokenizer.eos_id || next_tok == tokenizer.pad_id {
                     break;
                 }
@@ -564,7 +584,12 @@ fn main() -> Result<()> {
                 io::stdout().flush()?;
 
                 if step + 1 < max_tokens {
-                    logits = model.forward_token(next_tok, true)?.unwrap();
+                    if temperature <= 0.0 {
+                        next_tok = model.forward_token_greedy(next_tok)?;
+                    } else {
+                        logits = model.forward_token(next_tok, true)?.unwrap();
+                        next_tok = sampler.sample(&mut logits, &generated);
+                    }
                 }
             }
             let decode_s = t_decode.elapsed().as_secs_f64();

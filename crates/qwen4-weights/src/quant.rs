@@ -68,10 +68,66 @@ pub fn quantize_f32_to_q8g32(src: &[f32], rows: usize, cols: usize) -> Quantized
     }
 }
 
-/// Quantize row-major BF16 (`u16`) matrix `[rows, cols]` directly into `Q8G32`.
+/// Quantize row-major BF16 (`u16`) matrix `[rows, cols]` directly into `Q8G32` using all CPU cores.
 pub fn quantize_bf16_to_q8g32(src_bf16: &[u16], rows: usize, cols: usize) -> QuantizedQ8G32 {
-    let f32_buf: Vec<f32> = src_bf16.iter().map(|&b| bf16_to_f32(b)).collect();
-    quantize_f32_to_q8g32(&f32_buf, rows, cols)
+    assert_eq!(src_bf16.len(), rows * cols);
+    assert_eq!(cols % Q8_GROUP_SIZE, 0, "Q8G32 requires cols % 32 == 0");
+
+    let groups_per_row = cols / Q8_GROUP_SIZE;
+    let mut qs = vec![0i8; rows * cols];
+    let mut scales = vec![0.0f32; rows * groups_per_row];
+
+    let num_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(rows.max(1));
+    let chunk_rows = rows.div_ceil(num_threads);
+
+    std::thread::scope(|s| {
+        let mut qs_rest = qs.as_mut_slice();
+        let mut sc_rest = scales.as_mut_slice();
+        for t in 0..num_threads {
+            let r_start = t * chunk_rows;
+            if r_start >= rows {
+                break;
+            }
+            let r_count = chunk_rows.min(rows - r_start);
+            let (qs_chunk, q_tail) = qs_rest.split_at_mut(r_count * cols);
+            let (sc_chunk, s_tail) = sc_rest.split_at_mut(r_count * groups_per_row);
+            qs_rest = q_tail;
+            sc_rest = s_tail;
+            let src_chunk = &src_bf16[r_start * cols..(r_start + r_count) * cols];
+
+            s.spawn(move || {
+                for r in 0..r_count {
+                    let row_src = &src_chunk[r * cols..(r + 1) * cols];
+                    let row_q = &mut qs_chunk[r * cols..(r + 1) * cols];
+                    let row_s = &mut sc_chunk[r * groups_per_row..(r + 1) * groups_per_row];
+                    for (g, scale_slot) in row_s.iter_mut().enumerate().take(groups_per_row) {
+                        let off = g * Q8_GROUP_SIZE;
+                        let mut max_abs = 0.0f32;
+                        for i in 0..Q8_GROUP_SIZE {
+                            max_abs = max_abs.max(bf16_to_f32(row_src[off + i]).abs());
+                        }
+                        let scale = if max_abs > 0.0 { max_abs / 127.0 } else { 0.0 };
+                        let inv_scale = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+                        *scale_slot = scale;
+                        for i in 0..Q8_GROUP_SIZE {
+                            let v = bf16_to_f32(row_src[off + i]);
+                            row_q[off + i] = (v * inv_scale).round().clamp(-127.0, 127.0) as i8;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    QuantizedQ8G32 {
+        rows,
+        cols,
+        qs,
+        scales,
+    }
 }
 
 /// Quantize row-major FP32 matrix `[rows, cols]` into `Q4G64` (`cols % 64 == 0`).
@@ -126,8 +182,73 @@ pub fn quantize_f32_to_q4g64(src: &[f32], rows: usize, cols: usize) -> Quantized
 }
 
 pub fn quantize_bf16_to_q4g64(src_bf16: &[u16], rows: usize, cols: usize) -> QuantizedQ4G64 {
-    let f32_buf: Vec<f32> = src_bf16.iter().map(|&b| bf16_to_f32(b)).collect();
-    quantize_f32_to_q4g64(&f32_buf, rows, cols)
+    assert_eq!(src_bf16.len(), rows * cols);
+    assert_eq!(cols % Q4_GROUP_SIZE, 0, "Q4G64 requires cols % 64 == 0");
+
+    let groups_per_row = cols / Q4_GROUP_SIZE;
+    let packed_cols = cols / 2;
+    let mut qs = vec![0u8; rows * packed_cols];
+    let mut scales = vec![0.0f32; rows * groups_per_row];
+
+    let num_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(rows.max(1));
+    let chunk_rows = rows.div_ceil(num_threads);
+
+    std::thread::scope(|s| {
+        let mut qs_rest = qs.as_mut_slice();
+        let mut sc_rest = scales.as_mut_slice();
+        for t in 0..num_threads {
+            let r_start = t * chunk_rows;
+            if r_start >= rows {
+                break;
+            }
+            let r_count = chunk_rows.min(rows - r_start);
+            let (qs_chunk, q_tail) = qs_rest.split_at_mut(r_count * packed_cols);
+            let (sc_chunk, s_tail) = sc_rest.split_at_mut(r_count * groups_per_row);
+            qs_rest = q_tail;
+            sc_rest = s_tail;
+            let src_chunk = &src_bf16[r_start * cols..(r_start + r_count) * cols];
+
+            s.spawn(move || {
+                for r in 0..r_count {
+                    let row_src = &src_chunk[r * cols..(r + 1) * cols];
+                    let row_q = &mut qs_chunk[r * packed_cols..(r + 1) * packed_cols];
+                    let row_s = &mut sc_chunk[r * groups_per_row..(r + 1) * groups_per_row];
+                    for (g, scale_slot) in row_s.iter_mut().enumerate().take(groups_per_row) {
+                        let off = g * Q4_GROUP_SIZE;
+                        let mut max_abs = 0.0f32;
+                        for i in 0..Q4_GROUP_SIZE {
+                            max_abs = max_abs.max(bf16_to_f32(row_src[off + i]).abs());
+                        }
+                        let scale = if max_abs > 0.0 { max_abs / 7.0 } else { 0.0 };
+                        let inv_scale = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+                        *scale_slot = scale;
+                        for pair in 0..(Q4_GROUP_SIZE / 2) {
+                            let q0 = (bf16_to_f32(row_src[off + pair * 2]) * inv_scale)
+                                .round()
+                                .clamp(-8.0, 7.0) as i32;
+                            let q1 = (bf16_to_f32(row_src[off + pair * 2 + 1]) * inv_scale)
+                                .round()
+                                .clamp(-8.0, 7.0) as i32;
+                            let lo = (q0 + 8) as u8;
+                            let hi = (q1 + 8) as u8;
+                            row_q[g * (Q4_GROUP_SIZE / 2) + pair] =
+                                (lo & 0x0F) | ((hi & 0x0F) << 4);
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    QuantizedQ4G64 {
+        rows,
+        cols,
+        qs,
+        scales,
+    }
 }
 
 pub fn dequantize_q8g32(q: &QuantizedQ8G32) -> Vec<f32> {

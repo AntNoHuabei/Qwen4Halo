@@ -430,3 +430,60 @@ extern "C" __global__ void dilated_conv1d_step_f32_bf16w(
 
     out[c] = silu_f32(acc);
 }
+
+// Fast single-block GPU Argmax over logits[n] (e.g. vocab_size = 248320).
+// Eliminates 1 MB D2H copy + CPU scan on every greedy decode token!
+// Grid: (1, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void argmax_f32(
+    const float* __restrict__ logits,
+    uint32_t* __restrict__ out_idx,
+    uint32_t n
+) {
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t wave = tid >> 5;
+
+    float best_v = -1e30f;
+    uint32_t best_i = 0u;
+    for (uint32_t i = tid; i < n; i += blockDim.x) {
+        float v = logits[i];
+        if (v > best_v) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+
+    // Wave32 reduction
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        float ov = __shfl_xor(best_v, offset, 32);
+        uint32_t oi = __shfl_xor(best_i, offset, 32);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+
+    __shared__ float s_val[8];
+    __shared__ uint32_t s_idx[8];
+    if (lane == 0u) {
+        s_val[wave] = best_v;
+        s_idx[wave] = best_i;
+    }
+    __syncthreads();
+
+    if (wave == 0u) {
+        float v = (lane < 8u) ? s_val[lane] : -1e30f;
+        uint32_t idx = (lane < 8u) ? s_idx[lane] : 0u;
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            float ov = __shfl_xor(v, offset, 32);
+            uint32_t oi = __shfl_xor(idx, offset, 32);
+            if (ov > v || (ov == v && oi < idx)) {
+                v = ov;
+                idx = oi;
+            }
+        }
+        if (lane == 0u) {
+            out_idx[0] = idx;
+        }
+    }
+}

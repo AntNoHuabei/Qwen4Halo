@@ -57,13 +57,9 @@ __device__ __forceinline__ float wave_reduce_sum(float val) {
     return val;
 }
 
-// Decode-step Gated DeltaNet FP32 recurrent state update & output.
-// Qwen4 config:
-//   linear_num_key_heads = 16, linear_key_head_dim = 128
-//   linear_num_value_heads = 32, linear_value_head_dim = 128
-//   mamba_ssm_dtype = "float32"
-// State S layout: [num_v_heads, k_dim, v_dim] in FP32 (coalesced across v_dim!).
-// Grid: (num_v_heads, 1, 1), Block: (128, 1, 1) -> each thread owns 1 column j in [0, v_dim).
+// Decode-step Gated DeltaNet FP32 recurrent state update & output (High-Occupancy 4-tile version).
+// Grid: (num_v_heads, v_tiles, 1) where v_tiles = (v_dim + 31) / 32 (= 4 for v_dim=128 -> 128 blocks across 20 WGPs!).
+// Block: (32, 1, 1) -> 1 Wave32 per block, zero __syncthreads() needed inside the wave!
 extern "C" __global__ void gated_deltanet_step_f32(
     const float* __restrict__ q_all,    // [num_k_heads, k_dim]
     const float* __restrict__ k_all,    // [num_k_heads, k_dim]
@@ -80,7 +76,8 @@ extern "C" __global__ void gated_deltanet_step_f32(
     float eps
 ) {
     uint32_t vh = blockIdx.x;
-    uint32_t j = threadIdx.x; // column in [0, v_dim)
+    uint32_t v_tile = blockIdx.y;
+    uint32_t lane = threadIdx.x; // 0..31
     if (vh >= num_v_heads || num_k_heads == 0u) return;
 
     uint32_t group_size = num_v_heads / num_k_heads;
@@ -92,55 +89,45 @@ extern "C" __global__ void gated_deltanet_step_f32(
 
     __shared__ float s_q[128];
     __shared__ float s_k[128];
-    __shared__ float s_wave[4];
 
-    float qv = (j < k_dim) ? q_ptr[j] : 0.0f;
-    float kv = (j < k_dim) ? k_ptr[j] : 0.0f;
-
-    if (l2_norm_qk != 0) {
-        uint32_t lane = j & 31u;
-        uint32_t wave = j >> 5;
-
-        float q_sq = wave_reduce_sum(qv * qv);
-        if (lane == 0) s_wave[wave] = q_sq;
-        __syncthreads();
-        if (wave == 0) {
-            float tot = (lane < 4) ? s_wave[lane] : 0.0f;
-            tot = wave_reduce_sum(tot);
-            if (lane == 0) s_wave[0] = rsqrtf(tot + eps);
-        }
-        __syncthreads();
-        qv *= s_wave[0];
-
-        float k_sq = wave_reduce_sum(kv * kv);
-        if (lane == 0) s_wave[wave] = k_sq;
-        __syncthreads();
-        if (wave == 0) {
-            float tot = (lane < 4) ? s_wave[lane] : 0.0f;
-            tot = wave_reduce_sum(tot);
-            if (lane == 0) s_wave[0] = rsqrtf(tot + eps);
-        }
-        __syncthreads();
-        kv *= s_wave[0];
+    // Cooperative load & optional L2-norm of q, k using the single Wave32 (no __syncthreads needed!)
+    float q_sq = 0.0f;
+    float k_sq = 0.0f;
+    for (uint32_t i = lane; i < k_dim; i += 32u) {
+        float qv = q_ptr[i];
+        float kv = k_ptr[i];
+        s_q[i] = qv;
+        s_k[i] = kv;
+        q_sq = fmaf(qv, qv, q_sq);
+        k_sq = fmaf(kv, kv, k_sq);
     }
 
-    // Scale q by 1/sqrt(k_dim) per standard Gated DeltaNet
     float q_scale = rsqrtf((float)k_dim);
-    if (j < k_dim) {
-        s_q[j] = qv * q_scale;
-        s_k[j] = kv;
+    if (l2_norm_qk != 0u) {
+        float inv_qn = rsqrtf(wave_reduce_sum(q_sq) + eps) * q_scale;
+        float inv_kn = rsqrtf(wave_reduce_sum(k_sq) + eps);
+        for (uint32_t i = lane; i < k_dim; i += 32u) {
+            s_q[i] *= inv_qn;
+            s_k[i] *= inv_kn;
+        }
+    } else {
+        for (uint32_t i = lane; i < k_dim; i += 32u) {
+            s_q[i] *= q_scale;
+        }
     }
-    __syncthreads();
+
+    uint32_t j = v_tile * 32u + lane;
+    if (j >= v_dim) return;
 
     float decay = decay_all[vh];
     float beta = beta_all[vh];
-    if (j >= v_dim) return;
     float v_val = v_ptr[j];
 
     float* s_head = state_s + (uint64_t)vh * k_dim * v_dim;
 
-    // Pass 1: decay S and compute v_pred[j] = sum_i (decay * S[i, j]) * k[i]
+    // Pass 1: compute v_pred[j] = sum_i (decay * S[i, j]) * k[i]
     float v_pred = 0.0f;
+    #pragma unroll 4
     for (uint32_t i = 0; i < k_dim; ++i) {
         float s_ij = s_head[(uint64_t)i * v_dim + j] * decay;
         v_pred = fmaf(s_ij, s_k[i], v_pred);
@@ -148,8 +135,9 @@ extern "C" __global__ void gated_deltanet_step_f32(
 
     float delta = beta * (v_val - v_pred);
 
-    // Pass 2: update S[i, j] = decay * S[i, j] + k[i] * delta and fuse output o[j] = sum_i S_new[i, j] * q[i]
+    // Pass 2: update S[i, j] and fuse output o[j] = sum_i S_new[i, j] * q[i]
     float out_j = 0.0f;
+    #pragma unroll 4
     for (uint32_t i = 0; i < k_dim; ++i) {
         uint64_t idx = (uint64_t)i * v_dim + j;
         float s_new = fmaf(s_k[i], delta, s_head[idx] * decay);

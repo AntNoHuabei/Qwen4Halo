@@ -40,6 +40,7 @@ pub struct Qwen4Kernels {
     fn_swiglu_split: HipFunction,
     fn_ple_gated_value: HipFunction,
     fn_dilated_conv1d_step: HipFunction,
+    fn_argmax: HipFunction,
     fn_gemv_bf16: HipFunction,
     fn_gemv_q8g32: HipFunction,
     fn_gemv_q4g64: HipFunction,
@@ -88,6 +89,7 @@ impl Qwen4Kernels {
         let fn_swiglu_split = mod_hc_misc.get_function("swiglu_split_f32")?;
         let fn_ple_gated_value = mod_hc_misc.get_function("ple_gated_value_f32")?;
         let fn_dilated_conv1d_step = mod_hc_misc.get_function("dilated_conv1d_step_f32_bf16w")?;
+        let fn_argmax = mod_hc_misc.get_function("argmax_f32")?;
         let fn_gemv_bf16 = mod_gemv.get_function("gemv_bf16_f32")?;
         let fn_gemv_q8g32 = mod_gemv_quant.get_function("gemv_q8g32_f32")?;
         let fn_gemv_q4g64 = mod_gemv_quant.get_function("gemv_q4g64_f32")?;
@@ -132,6 +134,7 @@ impl Qwen4Kernels {
             fn_swiglu_split,
             fn_ple_gated_value,
             fn_dilated_conv1d_step,
+            fn_argmax,
             fn_gemv_bf16,
             fn_gemv_q8g32,
             fn_gemv_q4g64,
@@ -320,7 +323,7 @@ impl Qwen4Kernels {
             &mut mm as *mut _ as *mut c_void,
             &mut kk as *mut _ as *mut c_void,
         ];
-        let waves_per_block = 4u32;
+        let waves_per_block = 8u32;
         let grid_x = m.div_ceil(waves_per_block);
         unsafe {
             self.fn_gemv_q8g32.launch(
@@ -361,7 +364,7 @@ impl Qwen4Kernels {
             &mut mm as *mut _ as *mut c_void,
             &mut kk as *mut _ as *mut c_void,
         ];
-        let waves_per_block = 4u32;
+        let waves_per_block = 8u32;
         let grid_x = m.div_ceil(waves_per_block);
         unsafe {
             self.fn_gemv_q4g64.launch(
@@ -460,12 +463,12 @@ impl Qwen4Kernels {
             &mut hd as *mut _ as *mut c_void,
             &mut id as *mut _ as *mut c_void,
         ];
-        let waves_per_block = 4u32;
-        let grid_x = hidden.div_ceil(waves_per_block);
+        let rows_per_block = 16u32; // 16 half-waves (256 threads) -> 100% lane occupancy for inter_dim=512
+        let grid_x = hidden.div_ceil(rows_per_block);
         unsafe {
             self.fn_moe_down_accum_q4.launch(
                 [grid_x, 1, 1],
-                [waves_per_block * 32, 1, 1],
+                [256, 1, 1],
                 0,
                 stream,
                 &mut params,
@@ -629,8 +632,13 @@ impl Qwen4Kernels {
             &mut e as *mut _ as *mut c_void,
         ];
         unsafe {
-            self.fn_gated_deltanet_step
-                .launch([num_v_heads, 1, 1], [v_dim, 1, 1], 0, stream, &mut params)
+            self.fn_gated_deltanet_step.launch(
+                [num_v_heads, v_dim.div_ceil(32), 1],
+                [32, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
         }
     }
 
@@ -686,8 +694,13 @@ impl Qwen4Kernels {
             &mut e as *mut _ as *mut c_void,
         ];
         unsafe {
-            self.fn_gated_deltanet_step
-                .launch([num_v_heads, 1, 1], [v_dim, 1, 1], 0, stream, &mut params)
+            self.fn_gated_deltanet_step.launch(
+                [num_v_heads, v_dim.div_ceil(32), 1],
+                [32, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
         }
     }
 
@@ -1384,6 +1397,27 @@ impl Qwen4Kernels {
             self.fn_dilated_conv1d_step
                 .launch([channels.div_ceil(256), 1, 1], [256, 1, 1], 0, stream, &mut params)
         }
+    }
+
+    pub fn argmax_f32(
+        &self,
+        stream: &HipStream,
+        logits: &DeviceBuffer,
+        out_idx: &DeviceBuffer,
+        n: u32,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let mut lp = logits.as_ptr();
+        let mut op = out_idx.as_ptr();
+        let mut len = n;
+        let mut params = [
+            &mut lp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut len as *mut _ as *mut c_void,
+        ];
+        unsafe { self.fn_argmax.launch([1, 1, 1], [256, 1, 1], 0, stream, &mut params) }
     }
 }
 

@@ -197,9 +197,19 @@ extern "C" __global__ void moe_topk_gate_up_swiglu_q4g64(
     }
 }
 
+__device__ __forceinline__ float half_wave_reduce_sum(float val) {
+    val += __shfl_xor(val, 8, 32);
+    val += __shfl_xor(val, 4, 32);
+    val += __shfl_xor(val, 2, 32);
+    val += __shfl_xor(val, 1, 32);
+    return val;
+}
+
 // Fused Decode Top-K MoE Down Projection + Router-Weighted Accumulation for Q4_G64.
+// Uses 16-lane half-waves (2 rows per Wave32) so inter_dim=512 (16 uint4s) achieves 100% lane utilization!
 //   w_qs:     [num_experts, hidden, inter_dim / 2] uint8
 //   w_scales: [num_experts, hidden, inter_dim / 64] f32
+// Grid: ((hidden + rows_per_block - 1) / rows_per_block, 1, 1), Block: (256, 1, 1) -> 16 rows/block!
 extern "C" __global__ void moe_topk_down_accum_q4g64(
     const uint8_t* __restrict__ w_qs,
     const float* __restrict__ w_scales,
@@ -211,17 +221,17 @@ extern "C" __global__ void moe_topk_down_accum_q4g64(
     uint32_t hidden,
     uint32_t inter_dim
 ) {
-    uint32_t lane = threadIdx.x & 31u;
-    uint32_t wave_in_block = threadIdx.x >> 5;
-    uint32_t waves_per_block = blockDim.x >> 5;
-    uint32_t row = blockIdx.x * waves_per_block + wave_in_block;
+    uint32_t sub_lane = threadIdx.x & 15u;   // 0..15
+    uint32_t sub_id = threadIdx.x >> 4;      // 0..15 (16 half-waves per 256-thread block)
+    uint32_t rows_per_block = blockDim.x >> 4;
+    uint32_t row = blockIdx.x * rows_per_block + sub_id;
     if (row >= hidden) return;
 
     uint64_t row_q_bytes = inter_dim >> 1;
     uint64_t row_s_elems = inter_dim >> 6;
     uint64_t exp_q_stride = (uint64_t)hidden * row_q_bytes;
     uint64_t exp_s_stride = (uint64_t)hidden * row_s_elems;
-    uint32_t num_u4 = inter_dim >> 5; // For inter_dim=512, num_u4=16 (half wave active; still 100% coalesced)
+    uint32_t num_u4 = inter_dim >> 5; // For inter_dim=512, num_u4=16 -> 1 uint4/lane, 100% active!
 
     float total = 0.0f;
     for (uint32_t slot = 0; slot < top_k; ++slot) {
@@ -234,7 +244,7 @@ extern "C" __global__ void moe_topk_down_accum_q4g64(
         const float4* h_f4 = reinterpret_cast<const float4*>(h + (uint64_t)slot * inter_dim);
 
         float acc = 0.0f;
-        for (uint32_t i = lane; i < num_u4; i += 32u) {
+        for (uint32_t i = sub_lane; i < num_u4; i += 16u) {
             uint4 wv = w_u4[i];
             float scale = s_row[i >> 1];
             float sub = dot_q4x8_f4x2(wv.x, h_f4[i * 8u + 0u], h_f4[i * 8u + 1u])
@@ -243,11 +253,11 @@ extern "C" __global__ void moe_topk_down_accum_q4g64(
                       + dot_q4x8_f4x2(wv.w, h_f4[i * 8u + 6u], h_f4[i * 8u + 7u]);
             acc = fmaf(sub, scale, acc);
         }
-        acc = wave_reduce_sum(acc);
+        acc = half_wave_reduce_sum(acc);
         total = fmaf(router_w, acc, total);
     }
 
-    if (lane == 0) {
+    if (sub_lane == 0u) {
         out_y[row] = total;
     }
 }

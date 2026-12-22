@@ -73,6 +73,9 @@ pub enum PackProfile {
     Q8Lossless,
     /// Sensitive layers BF16/F32, Attention/Shared/LM in Q8_G32, 256 Routed MoE Experts in Q4_G64
     Q4MoeFast,
+    /// Max speed (~1.55 GB/token): all large matrices (MoE, Linear/Full Attn, HC down/up, Shared, LM) in Q4_G64;
+    /// sensitive norms, routers, block_inject, conv1d, A_log, dt_bias, embed_tokens remain BF16/F32.
+    Q4Ultra,
 }
 
 impl PackProfile {
@@ -81,6 +84,7 @@ impl PackProfile {
             Self::Bf16Ref => "bf16-ref",
             Self::Q8Lossless => "q8-lossless",
             Self::Q4MoeFast => "q4-moe-fast",
+            Self::Q4Ultra => "q4-ultra",
         }
     }
 }
@@ -361,9 +365,8 @@ fn choose_quant(name: &str, ws: WeightSection, shape: &[usize], profile: PackPro
         return QuantFormat::BF16;
     }
     let last_dim = shape.last().copied().unwrap_or(0);
-    // Keep sensitive small weights (norms, router, HC, conv1d, A_log, dt_bias, indexer) in BF16/F32
+    // Keep ultra-sensitive small weights in BF16/F32 across all quantized profiles
     if shape.len() < 2
-        || ws == WeightSection::HyperConnection
         || ws == WeightSection::NgramPle
         || name.ends_with("embed_tokens.weight")
         || name.contains("norm")
@@ -373,16 +376,30 @@ fn choose_quant(name: &str, ws: WeightSection, shape: &[usize], profile: PackPro
         || name.contains("indexer")
         || name.ends_with(".mlp.gate.weight")
         || name.ends_with("shared_expert_gate.weight")
+        || name.contains("block_inject_weight")
     {
+        return QuantFormat::BF16;
+    }
+    if profile == PackProfile::Q4Ultra {
+        // Quantize all large matrices (MoE, Linear/Full Attn, HC down/up, Shared Expert, LM Head) to Q4_G64
+        if last_dim.is_multiple_of(Q4_GROUP_SIZE) {
+            return QuantFormat::Q4G64;
+        }
+        if last_dim.is_multiple_of(Q8_GROUP_SIZE) {
+            return QuantFormat::Q8G32;
+        }
+        return QuantFormat::BF16;
+    }
+    if ws == WeightSection::HyperConnection {
         return QuantFormat::BF16;
     }
     if profile == PackProfile::Q4MoeFast
         && ws == WeightSection::MoeRouted
-        && last_dim % Q4_GROUP_SIZE == 0
+        && last_dim.is_multiple_of(Q4_GROUP_SIZE)
     {
         return QuantFormat::Q4G64;
     }
-    if last_dim % Q8_GROUP_SIZE == 0 {
+    if last_dim.is_multiple_of(Q8_GROUP_SIZE) {
         return QuantFormat::Q8G32;
     }
     QuantFormat::BF16
