@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Qwen4Halo — Strix Halo 8060S Console</title>
+<style>
+  :root { --bg:#0b0f17; --panel:#121826; --border:#1f2937; --accent:#38bdf8; --accent2:#a78bfa; --text:#e5e7eb; --muted:#94a3b8; --ok:#34d399; }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  body { background:var(--bg); color:var(--text); font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif; height:100vh; display:flex; flex-direction:column; }
+  header { background:var(--panel); border-bottom:1px solid var(--border); padding:12px 20px; display:flex; align-items:center; justify-content:space-between; gap:16px; flex-wrap:wrap; }
+  .brand { display:flex; align-items:center; gap:10px; font-weight:700; font-size:16px; }
+  .badge { font-size:11px; padding:2px 8px; border-radius:999px; background:rgba(56,189,248,.15); color:var(--accent); border:1px solid rgba(56,189,248,.35); }
+  .stats { display:flex; gap:14px; font-size:12px; color:var(--muted); flex-wrap:wrap; }
+  .stats b { color:var(--ok); font-weight:600; }
+  main { flex:1; overflow-y:auto; padding:20px; max-width:960px; width:100%; margin:0 auto; display:flex; flex-direction:column; gap:14px; }
+  .msg { padding:12px 16px; border-radius:12px; line-height:1.6; white-space:pre-wrap; word-break:break-word; max-width:88%; }
+  .msg.user { align-self:flex-end; background:#1e293b; border:1px solid #334155; }
+  .msg.assistant { align-self:flex-start; background:var(--panel); border:1px solid var(--border); }
+  .msg img { max-width:260px; max-height:180px; border-radius:8px; display:block; margin-bottom:8px; border:1px solid var(--border); }
+  .meta { font-size:11px; color:var(--muted); margin-top:6px; }
+  footer { background:var(--panel); border-top:1px solid var(--border); padding:12px 20px; }
+  .composer { max-width:960px; margin:0 auto; display:flex; flex-direction:column; gap:8px; }
+  .controls { display:flex; gap:12px; align-items:center; font-size:12px; color:var(--muted); flex-wrap:wrap; }
+  .controls input[type=number] { width:72px; background:#0b0f17; border:1px solid var(--border); color:var(--text); border-radius:6px; padding:3px 6px; }
+  .row { display:flex; gap:8px; align-items:flex-end; }
+  textarea { flex:1; background:#0b0f17; border:1px solid var(--border); color:var(--text); border-radius:10px; padding:10px 12px; font:inherit; resize:none; min-height:46px; max-height:160px; }
+  button { background:var(--accent); color:#04101d; border:none; border-radius:10px; padding:10px 16px; font-weight:700; cursor:pointer; }
+  button.sec { background:#1e293b; color:var(--text); border:1px solid #334155; font-weight:500; }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  #imgPreview { display:none; align-items:center; gap:8px; font-size:12px; color:var(--accent2); }
+  #imgPreview img { height:40px; border-radius:6px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">Qwen4Halo <span class="badge">Strix Halo 8060S · W4A8 WMMA · BF16 KV</span></div>
+  <div class="stats" id="healthStats">连接中...</div>
+</header>
+<main id="chat"></main>
+<footer>
+  <div class="composer">
+    <div id="imgPreview"><img id="thumb" /><span id="imgName"></span><button class="sec" onclick="clearImg()">移除</button></div>
+    <div class="controls">
+      <label>Temp <input id="temp" type="number" step="0.1" min="0" max="2" value="0.0" /></label>
+      <label>Max Tokens <input id="maxTok" type="number" min="16" max="8192" value="512" /></label>
+      <label><input id="thinking" type="checkbox" /> Thinking</label>
+      <label class="sec" style="padding:4px 10px;border-radius:8px;cursor:pointer;">上传图片<input id="fileIn" type="file" accept="image/*" style="display:none" onchange="onFile(event)" /></label>
+      <button class="sec" style="padding:4px 10px;" onclick="resetChat()">清空对话</button>
+    </div>
+    <div class="row">
+      <textarea id="input" rows="2" placeholder="输入问题（支持粘贴或上传图片进行多模态理解，Enter 发送，Shift+Enter 换行）..."></textarea>
+      <button id="sendBtn" onclick="send()">发送</button>
+    </div>
+  </div>
+</footer>
+<script>
+let history = [], pendingImg = null;
+const chatEl = document.getElementById('chat');
+const inputEl = document.getElementById('input');
+const sendBtn = document.getElementById('sendBtn');
+
+async function pollHealth() {
+  try {
+    const r = await fetch('/health');
+    const d = await r.json();
+    document.getElementById('healthStats').innerHTML =
+      `模型 <b>${d.model}</b> | MTP <b>${d.mtp_enabled ? 'K=' + d.mtp_steps : 'OFF'}</b> | Prefix KV Cache <b>${d.cached_prefix_tokens} tok</b>`;
+  } catch { document.getElementById('healthStats').textContent = '服务未连接'; }
+}
+pollHealth(); setInterval(pollHealth, 4000);
+
+function onFile(e) {
+  const f = e.target.files[0]; if (!f) return;
+  const rd = new FileReader();
+  rd.onload = () => {
+    pendingImg = rd.result;
+    document.getElementById('thumb').src = pendingImg;
+    document.getElementById('imgName').textContent = f.name;
+    document.getElementById('imgPreview').style.display = 'flex';
+  };
+  rd.readAsDataURL(f);
+}
+function clearImg() { pendingImg = null; document.getElementById('imgPreview').style.display = 'none'; document.getElementById('fileIn').value = ''; }
+function resetChat() { history = []; chatEl.innerHTML = ''; clearImg(); }
+
+inputEl.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } });
+document.addEventListener('paste', e => {
+  for (const item of e.clipboardData?.items || []) {
+    if (item.type.startsWith('image/')) {
+      const f = item.getAsFile();
+      if (f) onFile({ target: { files: [f] } });
+    }
+  }
+});
+
+function appendMsg(role, text, imgUrl) {
+  const div = document.createElement('div');
+  div.className = 'msg ' + role;
+  if (imgUrl) { const im = document.createElement('img'); im.src = imgUrl; div.appendChild(im); }
+  const span = document.createElement('span'); span.textContent = text; div.appendChild(span);
+  const meta = document.createElement('div'); meta.className = 'meta'; div.appendChild(meta);
+  chatEl.appendChild(div); chatEl.scrollTop = chatEl.scrollHeight;
+  return { span, meta };
+}
+
+async function send() {
+  const text = inputEl.value.trim();
+  if (!text && !pendingImg) return;
+  sendBtn.disabled = true; inputEl.value = '';
+  const img = pendingImg; clearImg();
+
+  const content = img ? [{ type: 'image_url', image_url: { url: img } }, { type: 'text', text: text || '请描述这张图片。' }] : text;
+  history.push({ role: 'user', content });
+  appendMsg('user', text || '[图片]', img);
+
+  const bot = appendMsg('assistant', '');
+  const t0 = performance.now(); let tFirst = 0, chunks = 0, full = '';
+  try {
+    const resp = await fetch('/v1/chat/completions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'qwen4-35b-a3b', messages: history, stream: true,
+        temperature: parseFloat(document.getElementById('temp').value) || 0,
+        max_tokens: parseInt(document.getElementById('maxTok').value) || 512,
+        enable_thinking: document.getElementById('thinking').checked
+      })
+    });
+    const reader = resp.body.getReader(); const dec = new TextDecoder(); let buf = '';
+    while (true) {
+      const { value, done } = await reader.read(); if (done) break;
+      buf += dec.decode(value, { stream: true });
+      for (const line of buf.split('\n')) {
+        if (!line.startsWith('data: ')) continue;
+        const payload = line.slice(6).trim();
+        if (payload === '[DONE]') continue;
+        try {
+          const j = JSON.parse(payload);
+          const delta = j.choices?.[0]?.delta?.content;
+          if (delta) {
+            if (!tFirst) tFirst = performance.now();
+            chunks++; full += delta; bot.span.textContent = full;
+            chatEl.scrollTop = chatEl.scrollHeight;
+          }
+        } catch {}
+      }
+      buf = buf.slice(buf.lastIndexOf('\n') + 1);
+    }
+    const dt = (performance.now() - (tFirst || t0)) / 1000;
+    const ttft = ((tFirst || performance.now()) - t0) / 1000;
+    bot.meta.textContent = `TTFT ${ttft.toFixed(2)}s · ${chunks} chunks · ${(chunks / Math.max(dt, 0.01)).toFixed(1)} tok/s`;
+    history.push({ role: 'assistant', content: full });
+    pollHealth();
+  } catch (e) { bot.span.textContent = 'Error: ' + e; }
+  sendBtn.disabled = false; inputEl.focus();
+}
+</script>
+</body>
+</html>

@@ -34,6 +34,18 @@ enum Commands {
     },
     /// Probe AMD Strix Halo XDNA2 NPU (Ryzen AI 1.7.1) and benchmark Q4_G64 MatMulNBits TFLOPs
     BenchNpu,
+    /// Run Needle-in-a-Haystack long-context accuracy & MTP regression evaluation
+    Eval {
+        /// Path to packed `.q4halo` weight file
+        #[arg(long)]
+        q4halo: PathBuf,
+        /// Path to Qwen4-35B-A3B model directory
+        #[arg(long, default_value = r"D:\models\Qwen4-35B-A3B")]
+        model_dir: PathBuf,
+        /// Target context length in tokens for Needle-in-a-Haystack test
+        #[arg(long, default_value_t = 8192)]
+        needle_ctx: usize,
+    },
     /// Inspect Qwen4-35B-A3B config.json, safetensors index, and downloaded shard inventory
     Inspect {
         /// Path to Qwen4-35B-A3B model directory
@@ -170,6 +182,78 @@ fn format_gb(bytes: usize) -> String {
 
 fn format_gb_u64(bytes: u64) -> String {
     format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+}
+
+fn cmd_eval(q4halo: &PathBuf, model_dir: &PathBuf, needle_ctx: usize) -> Result<()> {
+    println!("=== Qwen4Halo Accuracy & Long-Context Needle-in-a-Haystack Eval ===");
+    let max_seq = (needle_ctx + 2048).max(4096);
+    let t0 = Instant::now();
+    let tokenizer = Qwen4Tokenizer::from_model_dir(model_dir)?;
+    let model = Qwen4Model::load_q4halo(q4halo, model_dir, max_seq)?;
+    println!(
+        "Loaded model in {:.2}s | max_seq_len={max_seq} (BF16 KV Cache: {:.1} MB)",
+        t0.elapsed().as_secs_f64(),
+        model.kv_cache.total_bytes() as f64 / (1024.0 * 1024.0)
+    );
+
+    let passkey = "HALO-8060S-9427";
+    let filler = "The AMD Ryzen AI Max Strix Halo architecture integrates 40 RDNA 3.5 compute units with a 256-bit unified LPDDR5X memory bus and an XDNA2 neural processing unit for local AI workloads. ";
+    let filler_toks = tokenizer.encode(filler, false).len().max(1);
+    let repeats = (needle_ctx / filler_toks).max(4);
+    let half = repeats / 2;
+
+    let mut doc = String::with_capacity(repeats * filler.len() + 256);
+    for _ in 0..half {
+        doc.push_str(filler);
+    }
+    doc.push_str(&format!(
+        "\nIMPORTANT SECRET RECORD: The hidden Strix Halo passkey is {passkey}. Remember this exact passkey.\n"
+    ));
+    for _ in half..repeats {
+        doc.push_str(filler);
+    }
+    doc.push_str("\nQuestion: What is the exact hidden Strix Halo passkey mentioned in the text above? Reply with ONLY the passkey.");
+
+    let mut session = ChatSession::new(model, tokenizer, model_dir.clone());
+    let msgs = vec![ChatMessage {
+        role: "user".to_string(),
+        content: doc,
+        images: Vec::new(),
+    }];
+    let params = GenerationParams {
+        max_tokens: 32,
+        temperature: 0.0,
+        top_p: 1.0,
+        enable_thinking: false,
+        use_mtp: true,
+        mtp_steps: 2,
+        stop: Vec::new(),
+    };
+    let (reply, stats) = session.generate_messages(&msgs, &params, |_| Ok(true))?;
+    let passed = reply.contains(passkey);
+    println!("Needle Depth:          50% of {} prompt tokens", stats.prompt_tokens);
+    println!("Expected Passkey:      {passkey}");
+    println!("Model Reply:           {}", reply.trim());
+    println!(
+        "Prefill:               {} tok in {:.2}s ({:.2} tok/s)",
+        stats.prompt_tokens,
+        stats.prefill_s,
+        stats.prefill_tps()
+    );
+    println!(
+        "Decode (MTP K=2):      {} tok in {:.2}s ({:.2} tok/s)",
+        stats.completion_tokens,
+        stats.decode_s,
+        stats.decode_tps()
+    );
+    println!(
+        "Needle-in-a-Haystack:  {}",
+        if passed { "PASS (100% exact retrieval!)" } else { "FAIL" }
+    );
+    if !passed {
+        anyhow::bail!("Needle-in-a-Haystack failed: expected `{passkey}` in `{reply}`");
+    }
+    Ok(())
 }
 
 fn cmd_bench_npu() -> Result<()> {
@@ -695,6 +779,11 @@ fn main() -> Result<()> {
         Commands::Info => cmd_info(),
         Commands::Bench { skip_alloc_probe } => cmd_bench(skip_alloc_probe),
         Commands::BenchNpu => cmd_bench_npu(),
+        Commands::Eval {
+            q4halo,
+            model_dir,
+            needle_ctx,
+        } => cmd_eval(&q4halo, &model_dir, needle_ctx),
         Commands::Inspect { model_dir } => cmd_inspect(model_dir),
         Commands::Tokenize {
             text,

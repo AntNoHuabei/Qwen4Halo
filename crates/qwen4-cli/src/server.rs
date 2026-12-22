@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use crate::session::{ChatMessage, ChatSession, GenerationParams};
 
 pub const MODEL_ID: &str = "qwen4-35b-a3b";
+const CONSOLE_HTML: &str = include_str!("console_ui.html");
 
 #[derive(Debug, Deserialize)]
 struct ChatCompletionRequest {
@@ -27,6 +28,12 @@ struct ChatCompletionRequest {
     stop: Option<StopParam>,
     #[serde(default)]
     enable_thinking: Option<bool>,
+    #[serde(default)]
+    tools: Option<Vec<Value>>,
+    #[serde(default)]
+    tool_choice: Option<Value>,
+    #[serde(default)]
+    response_format: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -39,7 +46,10 @@ enum StopParam {
 #[derive(Debug, Deserialize)]
 struct ApiMessage {
     role: String,
+    #[serde(default)]
     content: Value,
+    #[serde(default)]
+    tool_calls: Option<Vec<Value>>,
 }
 
 #[derive(Serialize)]
@@ -98,6 +108,100 @@ fn extract_message_parts(val: &Value) -> (String, Vec<String>) {
         }
         _ => (String::new(), Vec::new()),
     }
+}
+
+fn write_html_response(stream: &mut TcpStream, html: &str) -> Result<()> {
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: text/html; charset=utf-8\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n\
+         {html}",
+        html.len()
+    );
+    stream.write_all(resp.as_bytes())?;
+    stream.flush()?;
+    Ok(())
+}
+
+/// Build Qwen4 Hermes-style tool-calling & JSON-mode system prompt suffix when requested.
+fn build_system_augmentation(
+    tools: Option<&[Value]>,
+    tool_choice: Option<&Value>,
+    response_format: Option<&Value>,
+) -> String {
+    let mut aug = String::new();
+    let tools_disabled = matches!(tool_choice, Some(Value::String(s)) if s == "none");
+    if let Some(ts) = tools
+        && !ts.is_empty()
+        && !tools_disabled
+    {
+        aug.push_str("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+        for t in ts {
+            if let Ok(s) = serde_json::to_string(t) {
+                aug.push_str(&s);
+                aug.push('\n');
+            }
+        }
+        aug.push_str("</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>");
+    }
+    if let Some(rf) = response_format {
+        match rf.get("type").and_then(|v| v.as_str()) {
+            Some("json_object") => {
+                aug.push_str("\n\nRespond ONLY with a valid JSON object (no markdown fences, no extra prose).");
+            }
+            Some("json_schema") => {
+                if let Some(schema) = rf.get("json_schema")
+                    && let Ok(s) = serde_json::to_string(schema)
+                {
+                    aug.push_str(&format!(
+                        "\n\nRespond ONLY with a valid JSON object conforming to this JSON schema (no markdown fences): {s}"
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    aug
+}
+
+/// Parse `<tool_call>{...}</tool_call>` blocks out of assistant output into OpenAI `tool_calls`.
+pub fn parse_qwen_tool_calls(text: &str) -> (String, Vec<Value>) {
+    let mut calls = Vec::new();
+    let mut remaining = String::new();
+    let mut rest = text;
+    let mut idx = 0usize;
+    while let Some(start) = rest.find("<tool_call>") {
+        remaining.push_str(&rest[..start]);
+        let after = &rest[start + "<tool_call>".len()..];
+        let Some(end) = after.find("</tool_call>") else {
+            remaining.push_str(&rest[start..]);
+            rest = "";
+            break;
+        };
+        let raw_json = after[..end].trim();
+        if let Ok(val) = serde_json::from_str::<Value>(raw_json)
+            && let Some(name) = val.get("name").and_then(|v| v.as_str())
+        {
+            let args_str = match val.get("arguments") {
+                Some(Value::String(s)) => s.clone(),
+                Some(other) => serde_json::to_string(other).unwrap_or_else(|_| "{}".into()),
+                None => "{}".into(),
+            };
+            calls.push(json!({
+                "id": format!("call_q4h_{idx}"),
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "arguments": args_str
+                }
+            }));
+            idx += 1;
+        }
+        rest = &after[end + "</tool_call>".len()..];
+    }
+    remaining.push_str(rest);
+    (remaining.trim().to_string(), calls)
 }
 
 fn write_json_response(stream: &mut TcpStream, status: &str, body: &Value) -> Result<()> {
@@ -186,6 +290,7 @@ fn handle_client(
     }
 
     match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/") | ("GET", "/index.html") => write_html_response(&mut stream, CONSOLE_HTML),
         ("GET", "/health") => {
             let has_mtp = session.model.mtp.is_some();
             let cached = session.cached_len();
@@ -231,11 +336,43 @@ fn handle_client(
             };
 
             let model_name = parsed.model.unwrap_or_else(|| MODEL_ID.to_string());
-            let messages: Vec<ChatMessage> = parsed
+            let sys_aug = build_system_augmentation(
+                parsed.tools.as_deref(),
+                parsed.tool_choice.as_ref(),
+                parsed.response_format.as_ref(),
+            );
+            let mut messages: Vec<ChatMessage> = parsed
                 .messages
                 .iter()
                 .map(|m| {
-                    let (content, images) = extract_message_parts(&m.content);
+                    let (mut content, images) = extract_message_parts(&m.content);
+                    if m.role == "tool" {
+                        return ChatMessage {
+                            role: "user".to_string(),
+                            content: format!("<tool_response>\n{content}\n</tool_response>"),
+                            images,
+                        };
+                    }
+                    if m.role == "assistant"
+                        && let Some(ref tcs) = m.tool_calls
+                    {
+                        for tc in tcs {
+                            if let Some(func) = tc.get("function")
+                                && let Some(name) = func.get("name").and_then(|v| v.as_str())
+                            {
+                                let args = func
+                                    .get("arguments")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("{}");
+                                if !content.is_empty() {
+                                    content.push('\n');
+                                }
+                                content.push_str(&format!(
+                                    "<tool_call>\n{{\"name\": \"{name}\", \"arguments\": {args}}}\n</tool_call>"
+                                ));
+                            }
+                        }
+                    }
                     ChatMessage {
                         role: m.role.clone(),
                         content,
@@ -243,6 +380,22 @@ fn handle_client(
                     }
                 })
                 .collect();
+            if !sys_aug.is_empty() {
+                if let Some(first) = messages.first_mut()
+                    && first.role == "system"
+                {
+                    first.content.push_str(&sys_aug);
+                } else {
+                    messages.insert(
+                        0,
+                        ChatMessage {
+                            role: "system".to_string(),
+                            content: format!("You are Qwen, a helpful assistant.{sys_aug}"),
+                            images: Vec::new(),
+                        },
+                    );
+                }
+            }
 
             let stop = match parsed.stop {
                 Some(StopParam::Single(s)) => vec![s],
@@ -359,6 +512,25 @@ fn handle_client(
                         String::new()
                     }
                 );
+                let (clean_content, tool_calls) = parse_qwen_tool_calls(&full_text);
+                let has_tools = !tool_calls.is_empty();
+                let finish_reason = if has_tools {
+                    "tool_calls"
+                } else {
+                    stats.finish_reason.as_str()
+                };
+                let msg_json = if has_tools {
+                    json!({
+                        "role": "assistant",
+                        "content": if clean_content.is_empty() { Value::Null } else { Value::String(clean_content) },
+                        "tool_calls": tool_calls
+                    })
+                } else {
+                    json!({
+                        "role": "assistant",
+                        "content": full_text
+                    })
+                };
                 write_json_response(
                     &mut stream,
                     "200 OK",
@@ -369,11 +541,8 @@ fn handle_client(
                         "model": model_name,
                         "choices": [{
                             "index": 0,
-                            "message": {
-                                "role": "assistant",
-                                "content": full_text
-                            },
-                            "finish_reason": stats.finish_reason
+                            "message": msg_json,
+                            "finish_reason": finish_reason
                         }],
                         "usage": {
                             "prompt_tokens": stats.prompt_tokens,
@@ -432,9 +601,10 @@ pub fn run_openai_server(
         }
     );
     println!("Endpoints:");
+    println!("  GET  http://{addr}/                  (Built-in Multimodal Web Console UI)");
     println!("  GET  http://{addr}/health");
     println!("  GET  http://{addr}/v1/models");
-    println!("  POST http://{addr}/v1/chat/completions  (supports stream: true/false)");
+    println!("  POST http://{addr}/v1/chat/completions  (stream, vision, tools, json_object)");
     println!("Press Ctrl+C to stop.\n");
 
     for incoming in listener.incoming() {
@@ -454,4 +624,19 @@ pub fn run_openai_server(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_qwen_tool_calls() {
+        let raw = "Let me check.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Shanghai\"}}\n</tool_call>";
+        let (content, calls) = parse_qwen_tool_calls(raw);
+        assert_eq!(content, "Let me check.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["function"]["name"], "get_weather");
+        assert_eq!(calls[0]["function"]["arguments"], "{\"city\":\"Shanghai\"}");
+    }
 }

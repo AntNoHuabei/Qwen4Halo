@@ -60,6 +60,11 @@ Qwen4Halo/
 - [x] **M4.5 — Batch-2048 MTP Prefill & XDNA2 NPU 异构后端（`crates/qwen4-npu`）**：
   - 将 `--mtp` 模式下的 1 层 MTP Draft Head KV 预填充由逐 token 升级为 **Batch-2048 W4A8 INT8 WMMA 批量预填充**，`--mtp --mtp-steps 2` 3,672-token Prefill 提速 **+22%**（`982 → 1,199.62 tok/s`）；
   - 新增纯 Rust 零外部编译依赖的 **`crates/qwen4-npu`** 异构后端（动态加载 Ryzen AI 1.7.1 `onnxruntime.dll` C API + `VitisAIExecutionProvider` + 零依赖内存 ONNX Protobuf 构建器）与 **`qwen4-cli bench-npu`** 压测命令；实测打通本机 **Strix Halo XDNA2 50 TOPS NPU**（`PCI\VEN_1022&DEV_17F0`）：动态权重 INT8 `[2048×2048×512]` 达 **`0.72 ms (6.00 TOPS/s)`**、`[2048×2048×8192]` 达 **`9.64 ms (7.13 TOPS/s)`**，与 Radeon 8060S W4A8 WMMA（`32.46 TFLOPs/s`）**真并发异构重叠达 `34.13 TFLOPs/s`（`1.63×` 重叠加速比、零驱动冲突）**
+- [x] **M5 — 生产级全面升级（WMMA ViT / BF16 KV / Tool Calling / Web 控制台 / 大海捞针评测）**：
+  - **27 层 Vision Tower 全线切换硬件 BF16 WMMA** + `vision_add_bias_bf16_f32`（图文 Prefill 降至 `2.38s`、含懒加载权重，Decode **`68.88 tok/s`**）；
+  - **全链路 BF16 KV Cache（显存减半，10K 上下文仅 200 MB）+ 零 `__syncthreads()` Wave32 `uint4` GQA Decode + 零转换 FlashAttention-2**：12,137-token 超长上下文 Decode 速度暴涨 **3.0×**（`10.12 → 30.00 tok/s`，MTP `K=2` 接受率 `d1=100% / d2=87.5%`，平均 `2.88 tok/verify`），Prefill 达 **`1,135.57 tok/s`**；
+  - **OpenAI API 生产补齐**：支持标准 `tools` / `tool_choice` / `<tool_call>` 解析输出与 `response_format`（`json_object` / `json_schema`），`qwen4-cli serve` 内置零依赖暗色 **Web 多模态控制台（`GET /`）**（支持流式对话、粘贴/上传图片、实时 TTFT/tok/s/Prefix Cache 监控）；
+  - **自动化精度回归 `qwen4-cli eval`**：实测 8,059-token 50% 深度 **Needle-in-a-Haystack（大海捞针）** 100% 精准召回（Prefill **`1,281.48 tok/s`**，Decode **`32.45 tok/s`**）
 
 ## M0 实测硬件基线（Radeon 8060S + Windows ROCm 7.2）
 
