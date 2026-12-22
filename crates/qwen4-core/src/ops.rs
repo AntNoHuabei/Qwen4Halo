@@ -1,44 +1,68 @@
 use std::ffi::c_void;
 
 use qwen4_hip::{
-    DeviceBuffer, ELEMENTWISE_HSACO, GEMV_BF16_HSACO, HipFunction, HipModule, HipRuntime,
-    HipStream, MROPE_HSACO, Result,
+    DeviceBuffer, ELEMENTWISE_HSACO, FULL_ATTN_HSACO, GEMV_BF16_HSACO, HipFunction, HipModule,
+    HipRuntime, HipStream, LINEAR_ATTN_HSACO, MOE_GEMV_BF16_HSACO, MROPE_HSACO, Result,
 };
 
 /// Loaded `gfx1151` custom kernel library for Qwen4-35B-A3B inference.
 pub struct Qwen4Kernels {
     _mod_elem: HipModule,
     _mod_gemv: HipModule,
+    _mod_moe_gemv: HipModule,
     _mod_mrope: HipModule,
+    _mod_linear_attn: HipModule,
+    _mod_full_attn: HipModule,
 
     fn_rmsnorm: HipFunction,
     fn_swiglu_packed: HipFunction,
     fn_moe_router: HipFunction,
     fn_gemv_bf16: HipFunction,
+    fn_moe_gate_up_swiglu: HipFunction,
+    fn_moe_down_accum: HipFunction,
     fn_mrope_interleaved: HipFunction,
+    fn_causal_conv1d_step: HipFunction,
+    fn_gated_deltanet_step: HipFunction,
+    fn_gqa_decode_attn: HipFunction,
 }
 
 impl Qwen4Kernels {
     pub fn load(rt: &HipRuntime) -> Result<Self> {
         let mod_elem = rt.load_module(ELEMENTWISE_HSACO)?;
         let mod_gemv = rt.load_module(GEMV_BF16_HSACO)?;
+        let mod_moe_gemv = rt.load_module(MOE_GEMV_BF16_HSACO)?;
         let mod_mrope = rt.load_module(MROPE_HSACO)?;
+        let mod_linear_attn = rt.load_module(LINEAR_ATTN_HSACO)?;
+        let mod_full_attn = rt.load_module(FULL_ATTN_HSACO)?;
 
         let fn_rmsnorm = mod_elem.get_function("rmsnorm_f32_bf16w")?;
         let fn_swiglu_packed = mod_elem.get_function("swiglu_packed_f32")?;
         let fn_moe_router = mod_elem.get_function("moe_router_softmax_topk_f32")?;
         let fn_gemv_bf16 = mod_gemv.get_function("gemv_bf16_f32")?;
+        let fn_moe_gate_up_swiglu = mod_moe_gemv.get_function("moe_topk_gate_up_swiglu_bf16")?;
+        let fn_moe_down_accum = mod_moe_gemv.get_function("moe_topk_down_accum_bf16")?;
         let fn_mrope_interleaved = mod_mrope.get_function("mrope_interleaved_f32")?;
+        let fn_causal_conv1d_step = mod_linear_attn.get_function("causal_conv1d_step_f32_bf16w")?;
+        let fn_gated_deltanet_step = mod_linear_attn.get_function("gated_deltanet_step_f32")?;
+        let fn_gqa_decode_attn = mod_full_attn.get_function("gqa_decode_attn_f32")?;
 
         Ok(Self {
             _mod_elem: mod_elem,
             _mod_gemv: mod_gemv,
+            _mod_moe_gemv: mod_moe_gemv,
             _mod_mrope: mod_mrope,
+            _mod_linear_attn: mod_linear_attn,
+            _mod_full_attn: mod_full_attn,
             fn_rmsnorm,
             fn_swiglu_packed,
             fn_moe_router,
             fn_gemv_bf16,
+            fn_moe_gate_up_swiglu,
+            fn_moe_down_accum,
             fn_mrope_interleaved,
+            fn_causal_conv1d_step,
+            fn_gated_deltanet_step,
+            fn_gqa_decode_attn,
         })
     }
 
@@ -212,6 +236,220 @@ impl Qwen4Kernels {
             self.fn_mrope_interleaved.launch(
                 [num_tokens, num_heads, 1],
                 [half_rot, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn causal_conv1d_step_f32_bf16w(
+        &self,
+        stream: &HipStream,
+        x_new: &DeviceBuffer,
+        conv_state: &DeviceBuffer,
+        weight_bf16: &DeviceBuffer,
+        out: &DeviceBuffer,
+        channels: u32,
+        kernel_dim: u32,
+        apply_silu: bool,
+    ) -> Result<()> {
+        let mut x_ptr = x_new.as_ptr();
+        let mut st_ptr = conv_state.as_ptr();
+        let mut w_ptr = weight_bf16.as_ptr();
+        let mut o_ptr = out.as_ptr();
+        let mut ch = channels;
+        let mut kd = kernel_dim;
+        let mut silu: u32 = if apply_silu { 1 } else { 0 };
+        let mut params = [
+            &mut x_ptr as *mut _ as *mut c_void,
+            &mut st_ptr as *mut _ as *mut c_void,
+            &mut w_ptr as *mut _ as *mut c_void,
+            &mut o_ptr as *mut _ as *mut c_void,
+            &mut ch as *mut _ as *mut c_void,
+            &mut kd as *mut _ as *mut c_void,
+            &mut silu as *mut _ as *mut c_void,
+        ];
+        let blocks = channels.div_ceil(256);
+        unsafe {
+            self.fn_causal_conv1d_step
+                .launch([blocks, 1, 1], [256, 1, 1], 0, stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gated_deltanet_step_f32(
+        &self,
+        stream: &HipStream,
+        q_all: &DeviceBuffer,
+        k_all: &DeviceBuffer,
+        v_all: &DeviceBuffer,
+        decay_all: &DeviceBuffer,
+        beta_all: &DeviceBuffer,
+        state_s: &DeviceBuffer,
+        out_all: &DeviceBuffer,
+        num_k_heads: u32,
+        num_v_heads: u32,
+        k_dim: u32,
+        v_dim: u32,
+        l2_norm_qk: bool,
+        eps: f32,
+    ) -> Result<()> {
+        let mut qp = q_all.as_ptr();
+        let mut kp = k_all.as_ptr();
+        let mut vp = v_all.as_ptr();
+        let mut dp = decay_all.as_ptr();
+        let mut bp = beta_all.as_ptr();
+        let mut sp = state_s.as_ptr();
+        let mut op = out_all.as_ptr();
+        let mut nkh = num_k_heads;
+        let mut nvh = num_v_heads;
+        let mut kd = k_dim;
+        let mut vd = v_dim;
+        let mut norm: u32 = if l2_norm_qk { 1 } else { 0 };
+        let mut e = eps;
+        let mut params = [
+            &mut qp as *mut _ as *mut c_void,
+            &mut kp as *mut _ as *mut c_void,
+            &mut vp as *mut _ as *mut c_void,
+            &mut dp as *mut _ as *mut c_void,
+            &mut bp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut nkh as *mut _ as *mut c_void,
+            &mut nvh as *mut _ as *mut c_void,
+            &mut kd as *mut _ as *mut c_void,
+            &mut vd as *mut _ as *mut c_void,
+            &mut norm as *mut _ as *mut c_void,
+            &mut e as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_gated_deltanet_step
+                .launch([num_v_heads, 1, 1], [v_dim, 1, 1], 0, stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gqa_decode_attn_f32(
+        &self,
+        stream: &HipStream,
+        q: &DeviceBuffer,
+        k_cache: &DeviceBuffer,
+        v_cache: &DeviceBuffer,
+        out: &DeviceBuffer,
+        seq_len: u32,
+        num_q_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        attn_scale: f32,
+    ) -> Result<()> {
+        let mut qp = q.as_ptr();
+        let mut kp = k_cache.as_ptr();
+        let mut vp = v_cache.as_ptr();
+        let mut op = out.as_ptr();
+        let mut sl = seq_len;
+        let mut nqh = num_q_heads;
+        let mut nkvh = num_kv_heads;
+        let mut hd = head_dim;
+        let mut sc = attn_scale;
+        let mut params = [
+            &mut qp as *mut _ as *mut c_void,
+            &mut kp as *mut _ as *mut c_void,
+            &mut vp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut sl as *mut _ as *mut c_void,
+            &mut nqh as *mut _ as *mut c_void,
+            &mut nkvh as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+            &mut sc as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_gqa_decode_attn
+                .launch([num_q_heads, 1, 1], [head_dim, 1, 1], 0, stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_topk_gate_up_swiglu_bf16(
+        &self,
+        stream: &HipStream,
+        w_gate_up: &DeviceBuffer,
+        x: &DeviceBuffer,
+        topk_idx: &DeviceBuffer,
+        out_h: &DeviceBuffer,
+        top_k: u32,
+        inter_dim: u32,
+        hidden: u32,
+    ) -> Result<()> {
+        assert!(hidden % 8 == 0);
+        let mut wp = w_gate_up.as_ptr();
+        let mut xp = x.as_ptr();
+        let mut ip = topk_idx.as_ptr();
+        let mut op = out_h.as_ptr();
+        let mut tk = top_k;
+        let mut id = inter_dim;
+        let mut hd = hidden;
+        let mut params = [
+            &mut wp as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut ip as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut tk as *mut _ as *mut c_void,
+            &mut id as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+        ];
+        let waves_per_block = 4u32;
+        let grid_x = inter_dim.div_ceil(waves_per_block);
+        unsafe {
+            self.fn_moe_gate_up_swiglu.launch(
+                [grid_x, top_k, 1],
+                [waves_per_block * 32, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_topk_down_accum_bf16(
+        &self,
+        stream: &HipStream,
+        w_down: &DeviceBuffer,
+        h: &DeviceBuffer,
+        topk_idx: &DeviceBuffer,
+        topk_w: &DeviceBuffer,
+        out_y: &DeviceBuffer,
+        top_k: u32,
+        hidden: u32,
+        inter_dim: u32,
+    ) -> Result<()> {
+        assert!(inter_dim % 8 == 0);
+        let mut wp = w_down.as_ptr();
+        let mut hp = h.as_ptr();
+        let mut ip = topk_idx.as_ptr();
+        let mut twp = topk_w.as_ptr();
+        let mut op = out_y.as_ptr();
+        let mut tk = top_k;
+        let mut hd = hidden;
+        let mut id = inter_dim;
+        let mut params = [
+            &mut wp as *mut _ as *mut c_void,
+            &mut hp as *mut _ as *mut c_void,
+            &mut ip as *mut _ as *mut c_void,
+            &mut twp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut tk as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+            &mut id as *mut _ as *mut c_void,
+        ];
+        let waves_per_block = 4u32;
+        let grid_x = hidden.div_ceil(waves_per_block);
+        unsafe {
+            self.fn_moe_down_accum.launch(
+                [grid_x, 1, 1],
+                [waves_per_block * 32, 1, 1],
                 0,
                 stream,
                 &mut params,
@@ -467,6 +705,295 @@ mod tests {
                 }
             }
             assert!(max_err < 1e-5, "M-RoPE max_err={max_err}");
+        }
+    }
+
+    #[test]
+    fn verify_all_m2_part2_kernels_on_gpu() {
+        let rt = HipRuntime::init(0).expect("HIP runtime init failed");
+        let ops = Qwen4Kernels::load(&rt).expect("kernel load failed");
+        let stream = rt.create_stream().unwrap();
+
+        // 6. Causal Conv1d Decode Step (channels=512, kernel_dim=4, SiLU)
+        {
+            let ch = 512usize;
+            let kd = 4usize;
+            let st_len = kd - 1;
+            let x_new: Vec<f32> = (0..ch).map(|i| det_val(i + 11)).collect();
+            let state_init: Vec<f32> = (0..ch * st_len).map(|i| det_val(i + 22)).collect();
+            let w_bf16: Vec<u16> = (0..ch * kd).map(|i| f32_to_bf16(det_val(i + 33) * 0.5)).collect();
+
+            let x_dev = rt.alloc_device(ch * 4).unwrap();
+            let st_dev = rt.alloc_device(ch * st_len * 4).unwrap();
+            let w_dev = rt.alloc_device(ch * kd * 2).unwrap();
+            let o_dev = rt.alloc_device(ch * 4).unwrap();
+            x_dev.copy_from_slice(&x_new).unwrap();
+            st_dev.copy_from_slice(&state_init).unwrap();
+            w_dev.copy_from_slice(&w_bf16).unwrap();
+
+            ops.causal_conv1d_step_f32_bf16w(&stream, &x_dev, &st_dev, &w_dev, &o_dev, ch as u32, kd as u32, true)
+                .unwrap();
+            stream.synchronize().unwrap();
+
+            let mut o_gpu = vec![0.0f32; ch];
+            let mut st_gpu = vec![0.0f32; ch * st_len];
+            o_dev.copy_to_slice(&mut o_gpu).unwrap();
+            st_dev.copy_to_slice(&mut st_gpu).unwrap();
+
+            let mut max_err = 0.0f32;
+            for c in 0..ch {
+                let mut acc = 0.0f64;
+                for k in 0..st_len {
+                    acc += state_init[c * st_len + k] as f64 * bf16_to_f32(w_bf16[c * kd + k]) as f64;
+                }
+                acc += x_new[c] as f64 * bf16_to_f32(w_bf16[c * kd + st_len]) as f64;
+                let exp_o = (acc / (1.0 + (-acc).exp())) as f32;
+                max_err = max_err.max((o_gpu[c] - exp_o).abs());
+                assert_eq!(st_gpu[c * st_len], state_init[c * st_len + 1]);
+                assert_eq!(st_gpu[c * st_len + 1], state_init[c * st_len + 2]);
+                assert_eq!(st_gpu[c * st_len + 2], x_new[c]);
+            }
+            assert!(max_err < 1e-5, "CausalConv1d max_err={max_err}");
+        }
+
+        // 7. Gated DeltaNet FP32 Recurrent Step (Qwen4 exact dims: 16 K-heads, 32 V-heads, 128x128)
+        {
+            let nkh = 16usize;
+            let nvh = 32usize;
+            let kd = 128usize;
+            let vd = 128usize;
+            let eps = 1e-6f32;
+
+            let q_host: Vec<f32> = (0..nkh * kd).map(|i| det_val(i + 101)).collect();
+            let k_host: Vec<f32> = (0..nkh * kd).map(|i| det_val(i + 202)).collect();
+            let v_host: Vec<f32> = (0..nvh * vd).map(|i| det_val(i + 303)).collect();
+            let decay_host: Vec<f32> = (0..nvh).map(|i| 0.85 + 0.1 * det_val(i + 404).abs()).collect();
+            let beta_host: Vec<f32> = (0..nvh).map(|i| 0.2 + 0.6 * det_val(i + 505).abs()).collect();
+            let s_init: Vec<f32> = (0..nvh * kd * vd).map(|i| det_val(i + 606) * 0.1).collect();
+
+            let q_dev = rt.alloc_device(q_host.len() * 4).unwrap();
+            let k_dev = rt.alloc_device(k_host.len() * 4).unwrap();
+            let v_dev = rt.alloc_device(v_host.len() * 4).unwrap();
+            let d_dev = rt.alloc_device(decay_host.len() * 4).unwrap();
+            let b_dev = rt.alloc_device(beta_host.len() * 4).unwrap();
+            let s_dev = rt.alloc_device(s_init.len() * 4).unwrap();
+            let o_dev = rt.alloc_device(v_host.len() * 4).unwrap();
+
+            q_dev.copy_from_slice(&q_host).unwrap();
+            k_dev.copy_from_slice(&k_host).unwrap();
+            v_dev.copy_from_slice(&v_host).unwrap();
+            d_dev.copy_from_slice(&decay_host).unwrap();
+            b_dev.copy_from_slice(&beta_host).unwrap();
+            s_dev.copy_from_slice(&s_init).unwrap();
+
+            ops.gated_deltanet_step_f32(
+                &stream,
+                &q_dev,
+                &k_dev,
+                &v_dev,
+                &d_dev,
+                &b_dev,
+                &s_dev,
+                &o_dev,
+                nkh as u32,
+                nvh as u32,
+                kd as u32,
+                vd as u32,
+                true,
+                eps,
+            )
+            .unwrap();
+            stream.synchronize().unwrap();
+
+            let mut o_gpu = vec![0.0f32; nvh * vd];
+            o_dev.copy_to_slice(&mut o_gpu).unwrap();
+
+            let mut max_err = 0.0f32;
+            let q_scale = 1.0 / (kd as f64).sqrt();
+            for vh in 0..nvh {
+                let kh = vh / (nvh / nkh);
+                let q_sl = &q_host[kh * kd..(kh + 1) * kd];
+                let k_sl = &k_host[kh * kd..(kh + 1) * kd];
+                let qn = (q_sl.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() + eps as f64).sqrt();
+                let kn = (k_sl.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() + eps as f64).sqrt();
+                let q_u: Vec<f64> = q_sl.iter().map(|&x| (x as f64 / qn) * q_scale).collect();
+                let k_u: Vec<f64> = k_sl.iter().map(|&x| x as f64 / kn).collect();
+                let dec = decay_host[vh] as f64;
+                let bet = beta_host[vh] as f64;
+
+                for j in 0..vd {
+                    let mut v_pred = 0.0f64;
+                    for i in 0..kd {
+                        v_pred += (s_init[(vh * kd + i) * vd + j] as f64 * dec) * k_u[i];
+                    }
+                    let delta = bet * (v_host[vh * vd + j] as f64 - v_pred);
+                    let mut out_j = 0.0f64;
+                    for i in 0..kd {
+                        let s_new = s_init[(vh * kd + i) * vd + j] as f64 * dec + k_u[i] * delta;
+                        out_j += s_new * q_u[i];
+                    }
+                    max_err = max_err.max((o_gpu[vh * vd + j] - out_j as f32).abs());
+                }
+            }
+            assert!(max_err < 1e-4, "GatedDeltaNet max_err={max_err}");
+        }
+
+        // 8. GQA Decode Attention (Qwen4 exact dims: 16 Q-heads, 2 KV-heads, head_dim=256, seq_len=64)
+        {
+            let nqh = 16usize;
+            let nkvh = 2usize;
+            let hd = 256usize;
+            let seq_len = 64usize;
+            let scale = 1.0f32 / (hd as f32).sqrt();
+
+            let q_host: Vec<f32> = (0..nqh * hd).map(|i| det_val(i + 707)).collect();
+            let k_host: Vec<f32> = (0..seq_len * nkvh * hd).map(|i| det_val(i + 808)).collect();
+            let v_host: Vec<f32> = (0..seq_len * nkvh * hd).map(|i| det_val(i + 909)).collect();
+
+            let q_dev = rt.alloc_device(q_host.len() * 4).unwrap();
+            let k_dev = rt.alloc_device(k_host.len() * 4).unwrap();
+            let v_dev = rt.alloc_device(v_host.len() * 4).unwrap();
+            let o_dev = rt.alloc_device(q_host.len() * 4).unwrap();
+            q_dev.copy_from_slice(&q_host).unwrap();
+            k_dev.copy_from_slice(&k_host).unwrap();
+            v_dev.copy_from_slice(&v_host).unwrap();
+
+            ops.gqa_decode_attn_f32(
+                &stream,
+                &q_dev,
+                &k_dev,
+                &v_dev,
+                &o_dev,
+                seq_len as u32,
+                nqh as u32,
+                nkvh as u32,
+                hd as u32,
+                scale,
+            )
+            .unwrap();
+            stream.synchronize().unwrap();
+
+            let mut o_gpu = vec![0.0f32; nqh * hd];
+            o_dev.copy_to_slice(&mut o_gpu).unwrap();
+
+            let mut max_err = 0.0f32;
+            for qh in 0..nqh {
+                let kvh = qh / (nqh / nkvh);
+                let mut scores = vec![0.0f64; seq_len];
+                let mut max_s = f64::NEG_INFINITY;
+                for t in 0..seq_len {
+                    let mut dot = 0.0f64;
+                    for d in 0..hd {
+                        dot += q_host[qh * hd + d] as f64
+                            * k_host[(t * nkvh + kvh) * hd + d] as f64;
+                    }
+                    scores[t] = dot * scale as f64;
+                    max_s = max_s.max(scores[t]);
+                }
+                let exps: Vec<f64> = scores.iter().map(|&s| (s - max_s).exp()).collect();
+                let sum: f64 = exps.iter().sum();
+                for d in 0..hd {
+                    let mut acc = 0.0f64;
+                    for t in 0..seq_len {
+                        acc += (exps[t] / sum) * v_host[(t * nkvh + kvh) * hd + d] as f64;
+                    }
+                    max_err = max_err.max((o_gpu[qh * hd + d] - acc as f32).abs());
+                }
+            }
+            assert!(max_err < 1e-5, "GQA Decode Attn max_err={max_err}");
+        }
+
+        // 9. Fused Top-8 MoE (Gate+Up+SwiGLU -> Down+WeightedAccum)
+        {
+            let num_experts = 16usize; // subset for fast unit test
+            let top_k = 8usize;
+            let hidden = 256usize;
+            let inter = 128usize;
+
+            let w_gu: Vec<u16> = (0..num_experts * 2 * inter * hidden)
+                .map(|i| f32_to_bf16(det_val(i + 123) * 0.25))
+                .collect();
+            let w_dn: Vec<u16> = (0..num_experts * hidden * inter)
+                .map(|i| f32_to_bf16(det_val(i + 456) * 0.25))
+                .collect();
+            let x_host: Vec<f32> = (0..hidden).map(|i| det_val(i + 789)).collect();
+            let topk_idx: Vec<i32> = vec![14, 3, 9, 0, 11, 5, 2, 15];
+            let topk_w: Vec<f32> = vec![0.25, 0.20, 0.15, 0.12, 0.10, 0.08, 0.06, 0.04];
+
+            let w_gu_dev = rt.alloc_device(w_gu.len() * 2).unwrap();
+            let w_dn_dev = rt.alloc_device(w_dn.len() * 2).unwrap();
+            let x_dev = rt.alloc_device(hidden * 4).unwrap();
+            let idx_dev = rt.alloc_device(top_k * 4).unwrap();
+            let tw_dev = rt.alloc_device(top_k * 4).unwrap();
+            let h_dev = rt.alloc_device(top_k * inter * 4).unwrap();
+            let y_dev = rt.alloc_device(hidden * 4).unwrap();
+
+            w_gu_dev.copy_from_slice(&w_gu).unwrap();
+            w_dn_dev.copy_from_slice(&w_dn).unwrap();
+            x_dev.copy_from_slice(&x_host).unwrap();
+            idx_dev.copy_from_slice(&topk_idx).unwrap();
+            tw_dev.copy_from_slice(&topk_w).unwrap();
+
+            ops.moe_topk_gate_up_swiglu_bf16(
+                &stream,
+                &w_gu_dev,
+                &x_dev,
+                &idx_dev,
+                &h_dev,
+                top_k as u32,
+                inter as u32,
+                hidden as u32,
+            )
+            .unwrap();
+            ops.moe_topk_down_accum_bf16(
+                &stream,
+                &w_dn_dev,
+                &h_dev,
+                &idx_dev,
+                &tw_dev,
+                &y_dev,
+                top_k as u32,
+                hidden as u32,
+                inter as u32,
+            )
+            .unwrap();
+            stream.synchronize().unwrap();
+
+            let mut y_gpu = vec![0.0f32; hidden];
+            y_dev.copy_to_slice(&mut y_gpu).unwrap();
+
+            let mut y_cpu = vec![0.0f64; hidden];
+            for slot in 0..top_k {
+                let e = topk_idx[slot] as usize;
+                let rw = topk_w[slot] as f64;
+                let mut h_cpu = vec![0.0f64; inter];
+                for col in 0..inter {
+                    let mut g = 0.0f64;
+                    let mut u = 0.0f64;
+                    let base_g = (e * 2 * inter + col) * hidden;
+                    let base_u = (e * 2 * inter + col + inter) * hidden;
+                    for k in 0..hidden {
+                        let xv = x_host[k] as f64;
+                        g += bf16_to_f32(w_gu[base_g + k]) as f64 * xv;
+                        u += bf16_to_f32(w_gu[base_u + k]) as f64 * xv;
+                    }
+                    h_cpu[col] = (g / (1.0 + (-g).exp())) * u;
+                }
+                for row in 0..hidden {
+                    let mut acc = 0.0f64;
+                    let base_d = (e * hidden + row) * inter;
+                    for col in 0..inter {
+                        acc += bf16_to_f32(w_dn[base_d + col]) as f64 * h_cpu[col];
+                    }
+                    y_cpu[row] += rw * acc;
+                }
+            }
+
+            let mut max_err = 0.0f32;
+            for row in 0..hidden {
+                max_err = max_err.max((y_gpu[row] - y_cpu[row] as f32).abs());
+            }
+            assert!(max_err < 1e-3, "Fused MoE Top-8 max_err={max_err}");
         }
     }
 }

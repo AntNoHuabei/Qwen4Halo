@@ -57,7 +57,10 @@ fn main() {
         ("bench/bench_kernels.hip", "bench_kernels.hsaco"),
         ("elementwise/elementwise.hip", "elementwise.hsaco"),
         ("gemv/gemv_bf16.hip", "gemv_bf16.hsaco"),
+        ("gemv/moe_gemv_bf16.hip", "moe_gemv_bf16.hsaco"),
         ("attention/mrope.hip", "mrope.hsaco"),
+        ("attention/linear_attn.hip", "linear_attn.hsaco"),
+        ("attention/full_attn.hip", "full_attn.hsaco"),
     ];
 
     for (rel_src, out_name) in targets {
