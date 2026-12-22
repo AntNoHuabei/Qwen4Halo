@@ -3,7 +3,7 @@ use std::ffi::c_void;
 use qwen4_hip::{
     DeviceBuffer, ELEMENTWISE_HSACO, FULL_ATTN_HSACO, GEMV_BF16_HSACO, GEMV_QUANT_HSACO,
     HC_MISC_HSACO, HipFunction, HipModule, HipRuntime, HipStream, LINEAR_ATTN_HSACO,
-    MOE_GEMV_BF16_HSACO, MROPE_HSACO, Result,
+    MOE_GEMV_BF16_HSACO, MROPE_HSACO, Result, WMMA_GEMM_BF16_HSACO,
 };
 
 /// Loaded `gfx1151` custom kernel library for Qwen4-35B-A3B inference.
@@ -13,6 +13,7 @@ pub struct Qwen4Kernels {
     _mod_gemv: HipModule,
     _mod_gemv_quant: HipModule,
     _mod_moe_gemv: HipModule,
+    _mod_wmma_gemm: HipModule,
     _mod_mrope: HipModule,
     _mod_linear_attn: HipModule,
     _mod_full_attn: HipModule,
@@ -31,6 +32,7 @@ pub struct Qwen4Kernels {
     fn_moe_down_accum: HipFunction,
     fn_moe_gate_up_swiglu_q4: HipFunction,
     fn_moe_down_accum_q4: HipFunction,
+    fn_wmma_gemm_bf16: HipFunction,
     fn_mrope_interleaved: HipFunction,
     fn_causal_conv1d_step: HipFunction,
     fn_gated_deltanet_step: HipFunction,
@@ -44,6 +46,7 @@ impl Qwen4Kernels {
         let mod_gemv = rt.load_module(GEMV_BF16_HSACO)?;
         let mod_gemv_quant = rt.load_module(GEMV_QUANT_HSACO)?;
         let mod_moe_gemv = rt.load_module(MOE_GEMV_BF16_HSACO)?;
+        let mod_wmma_gemm = rt.load_module(WMMA_GEMM_BF16_HSACO)?;
         let mod_mrope = rt.load_module(MROPE_HSACO)?;
         let mod_linear_attn = rt.load_module(LINEAR_ATTN_HSACO)?;
         let mod_full_attn = rt.load_module(FULL_ATTN_HSACO)?;
@@ -63,6 +66,7 @@ impl Qwen4Kernels {
         let fn_moe_gate_up_swiglu_q4 =
             mod_gemv_quant.get_function("moe_topk_gate_up_swiglu_q4g64")?;
         let fn_moe_down_accum_q4 = mod_gemv_quant.get_function("moe_topk_down_accum_q4g64")?;
+        let fn_wmma_gemm_bf16 = mod_wmma_gemm.get_function("wmma_gemm_bf16_nt_f32")?;
         let fn_mrope_interleaved = mod_mrope.get_function("mrope_interleaved_f32")?;
         let fn_causal_conv1d_step = mod_linear_attn.get_function("causal_conv1d_step_f32_bf16w")?;
         let fn_gated_deltanet_step = mod_linear_attn.get_function("gated_deltanet_step_f32")?;
@@ -74,6 +78,7 @@ impl Qwen4Kernels {
             _mod_gemv: mod_gemv,
             _mod_gemv_quant: mod_gemv_quant,
             _mod_moe_gemv: mod_moe_gemv,
+            _mod_wmma_gemm: mod_wmma_gemm,
             _mod_mrope: mod_mrope,
             _mod_linear_attn: mod_linear_attn,
             _mod_full_attn: mod_full_attn,
@@ -91,6 +96,7 @@ impl Qwen4Kernels {
             fn_moe_down_accum,
             fn_moe_gate_up_swiglu_q4,
             fn_moe_down_accum_q4,
+            fn_wmma_gemm_bf16,
             fn_mrope_interleaved,
             fn_causal_conv1d_step,
             fn_gated_deltanet_step,
@@ -651,6 +657,44 @@ impl Qwen4Kernels {
             self.fn_moe_down_accum.launch(
                 [grid_x, 1, 1],
                 [waves_per_block * 32, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    /// Prefill hardware WMMA 16x16x16 BF16->FP32 GEMM: `C[M, N] = A[M, K] * B[N, K]^T`
+    #[allow(clippy::too_many_arguments)]
+    pub fn wmma_gemm_bf16_nt_f32(
+        &self,
+        stream: &HipStream,
+        a_bf16: &DeviceBuffer,
+        b_bf16: &DeviceBuffer,
+        c_f32: &DeviceBuffer,
+        m: u32,
+        n: u32,
+        k: u32,
+    ) -> Result<()> {
+        assert!(k % 16 == 0, "wmma_gemm_bf16_nt_f32 requires k % 16 == 0, got {k}");
+        let mut ap = a_bf16.as_ptr();
+        let mut bp = b_bf16.as_ptr();
+        let mut cp = c_f32.as_ptr();
+        let mut mm = m;
+        let mut nn = n;
+        let mut kk = k;
+        let mut params = [
+            &mut ap as *mut _ as *mut c_void,
+            &mut bp as *mut _ as *mut c_void,
+            &mut cp as *mut _ as *mut c_void,
+            &mut mm as *mut _ as *mut c_void,
+            &mut nn as *mut _ as *mut c_void,
+            &mut kk as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_wmma_gemm_bf16.launch(
+                [n.div_ceil(32), m.div_ceil(32), 1],
+                [128, 1, 1],
                 0,
                 stream,
                 &mut params,
@@ -1554,6 +1598,88 @@ mod tests {
                 avg_us,
                 eff_gbs,
                 avg_us * 40.0 / 1000.0
+            );
+        }
+    }
+
+    #[test]
+    fn verify_wmma_bf16_gemm_and_bench_tflops_on_gpu() {
+        let rt = HipRuntime::init(0).unwrap();
+        let ops = Qwen4Kernels::load(&rt).unwrap();
+        let stream = rt.create_stream().unwrap();
+
+        // Accuracy test: M=64, N=96, K=128
+        {
+            let (m, n, k) = (64usize, 96usize, 128usize);
+            let a_bf16: Vec<u16> = (0..m * k).map(|i| f32_to_bf16(det_val(i + 3) * 0.5)).collect();
+            let b_bf16: Vec<u16> = (0..n * k).map(|i| f32_to_bf16(det_val(i + 9) * 0.5)).collect();
+
+            let a_dev = rt.alloc_device(a_bf16.len() * 2).unwrap();
+            let b_dev = rt.alloc_device(b_bf16.len() * 2).unwrap();
+            let c_dev = rt.alloc_device(m * n * 4).unwrap();
+            a_dev.copy_from_slice(&a_bf16).unwrap();
+            b_dev.copy_from_slice(&b_bf16).unwrap();
+
+            ops.wmma_gemm_bf16_nt_f32(&stream, &a_dev, &b_dev, &c_dev, m as u32, n as u32, k as u32)
+                .unwrap();
+            stream.synchronize().unwrap();
+
+            let mut c_gpu = vec![0.0f32; m * n];
+            c_dev.copy_to_slice(&mut c_gpu).unwrap();
+
+            let mut max_err = 0.0f32;
+            for r in 0..m {
+                for c in 0..n {
+                    let mut acc = 0.0f64;
+                    for kk in 0..k {
+                        acc += bf16_to_f32(a_bf16[r * k + kk]) as f64
+                            * bf16_to_f32(b_bf16[c * k + kk]) as f64;
+                    }
+                    max_err = max_err.max((c_gpu[r * n + c] - acc as f32).abs());
+                }
+            }
+            assert!(max_err < 1e-3, "WMMA BF16 GEMM max_err={max_err}");
+        }
+
+        // Prefill TFLOPS benchmark: M=1024 tokens, N=2048, K=2048
+        {
+            let (m, n, k) = (1024usize, 2048usize, 2048usize);
+            let a_dev = rt.alloc_device(m * k * 2).unwrap();
+            let b_dev = rt.alloc_device(n * k * 2).unwrap();
+            let c_dev = rt.alloc_device(m * n * 4).unwrap();
+            a_dev.zero().unwrap();
+            b_dev.zero().unwrap();
+
+            // Warmup
+            ops.wmma_gemm_bf16_nt_f32(&stream, &a_dev, &b_dev, &c_dev, m as u32, n as u32, k as u32)
+                .unwrap();
+            stream.synchronize().unwrap();
+
+            let ev0 = rt.create_event().unwrap();
+            let ev1 = rt.create_event().unwrap();
+            let iters = 20;
+            stream.record(&ev0).unwrap();
+            for _ in 0..iters {
+                ops.wmma_gemm_bf16_nt_f32(
+                    &stream,
+                    &a_dev,
+                    &b_dev,
+                    &c_dev,
+                    m as u32,
+                    n as u32,
+                    k as u32,
+                )
+                .unwrap();
+            }
+            stream.record(&ev1).unwrap();
+            ev1.synchronize().unwrap();
+
+            let avg_ms = ev0.elapsed_ms(&ev1).unwrap() as f64 / iters as f64;
+            let flops = 2.0 * (m as f64) * (n as f64) * (k as f64);
+            let tflops = (flops / (avg_ms * 1e-3)) / 1e12;
+            println!(
+                "[8060S WMMA BF16 GEMM Bench] 1024x2048x2048: {:.3} ms | {:.2} TFLOPS",
+                avg_ms, tflops
             );
         }
     }

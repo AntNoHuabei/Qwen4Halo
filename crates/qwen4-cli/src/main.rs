@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 use qwen4_core::Qwen4Tokenizer;
 use qwen4_hip::ffi::{HIP_HOST_MALLOC_MAPPED, HIP_HOST_MALLOC_NON_COHERENT};
 use qwen4_hip::{BENCH_HSACO, HipRuntime};
-use qwen4_weights::{Qwen4Config, SafetensorsIndex};
+use qwen4_weights::{PackProfile, Qwen4Config, SafetensorsIndex, pack_safetensors_to_q4halo};
 
 #[derive(Parser)]
 #[command(name = "qwen4-cli", about = "Qwen4Halo — Strix Halo specialized inference engine")]
@@ -42,6 +42,24 @@ enum Commands {
         /// Disallow special tokens
         #[arg(long)]
         no_special: bool,
+    },
+    /// Offline-pack official BF16 safetensors into hardware-aligned `.q4halo` format
+    Pack {
+        /// Source Qwen4-35B-A3B safetensors directory
+        #[arg(default_value = r"D:\models\Qwen4-35B-A3B")]
+        model_dir: PathBuf,
+        /// Output `.q4halo` file path
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Quantization profile: q4-moe-fast | q8-lossless | bf16-ref
+        #[arg(long, default_value = "q4-moe-fast")]
+        profile: String,
+        /// Include Phase 2 Vision Tower weights
+        #[arg(long)]
+        include_vision: bool,
+        /// Include 38 GB N-gram/PLE tables inside the same file
+        #[arg(long)]
+        include_ngram: bool,
     },
 }
 
@@ -427,5 +445,42 @@ fn main() -> Result<()> {
             model_dir,
             no_special,
         } => cmd_tokenize(model_dir, text, no_special),
+        Commands::Pack {
+            model_dir,
+            output,
+            profile,
+            include_vision,
+            include_ngram,
+        } => {
+            let prof = match profile.as_str() {
+                "bf16-ref" => PackProfile::Bf16Ref,
+                "q8-lossless" => PackProfile::Q8Lossless,
+                "q4-moe-fast" => PackProfile::Q4MoeFast,
+                other => anyhow::bail!("Unknown profile `{other}` (use q4-moe-fast | q8-lossless | bf16-ref)"),
+            };
+            let t0 = Instant::now();
+            println!(
+                "Packing {} -> {} (profile={}, vision={}, ngram={})...",
+                model_dir.display(),
+                output.display(),
+                prof.as_str(),
+                include_vision,
+                include_ngram
+            );
+            let manifest = pack_safetensors_to_q4halo(
+                &model_dir,
+                &output,
+                prof,
+                include_vision,
+                include_ngram,
+            )?;
+            println!(
+                "Done in {:.2}s: packed {} tensors for arch {}.",
+                t0.elapsed().as_secs_f64(),
+                manifest.tensors.len(),
+                manifest.arch_target
+            );
+            Ok(())
+        }
     }
 }
