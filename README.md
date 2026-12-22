@@ -1,85 +1,169 @@
 # Qwen4Halo
 
-专为 **AMD Ryzen AI Max (Strix Halo / Radeon 8060S, `gfx1151`, 128GB Unified Memory)** 打造的 **Qwen4-35B-A3B** 专用推理引擎。
+[![Platform](https://img.shields.io/badge/Platform-Windows%2011%20%7C%20ROCm%207.2-blue)]()
+[![Target](https://img.shields.io/badge/GPU-AMD%20Radeon%208060S%20(gfx1151)-red)]()
+[![NPU](https://img.shields.io/badge/NPU-AMD%20XDNA2%2050%20TOPS%20(Ryzen%20AI%201.7.1)-purple)]()
+[![Language](https://img.shields.io/badge/Engine-Rust%20%2B%20Custom%20HIP%20C%2B%2B-orange)]()
+[![Model](https://img.shields.io/badge/Model-Qwen4--35B--A3B%20(Text%20%2B%20Vision)-green)]()
 
-## 核心定位与设计目标
+**Qwen4Halo** 是专为 **AMD Ryzen AI Max+ (Strix Halo / Radeon 8060S, `gfx1151`, 40 CUs, 128 GB 统一内存)** 从零打造的 **Qwen4-35B-A3B** 专用 Rust + 手写 HIP C++ 推理引擎。
 
-- **极致硬件契合**：面向 Windows + ROCm/HIP (`gfx1151`, RDNA 3.5, 40 CUs, 256-bit LPDDR5X 统一内存) 手写定制算子，充分释放带宽与 WMMA 矩阵算力。
-- **专模专用**：针对 `Qwen/Qwen4-35B-A3B` 的混合架构（30 层 Linear Attention + 10 层 Full Attention + Indexer 稀疏注意力 + 256 专家 Top-8 MoE + 4-stream Hyper-Connections + N-gram/PLE + MTP）深度定制，而非通用图执行器。
-- **全指标拉满**：
-  - **Decode 带宽利用率**：Fused Dequant-GEMV + Wave32 128-bit 宽加载 + **HIP Graph** 消除 Windows WDDM Launch 开销 + MTP 推测解码；
-  - **Prefill 吞吐**：RDNA 3.5 **WMMA (`16x16x16`)** Grouped MoE GEMM + FlashAttention；
-  - **超长上下文**：Paged KV Cache（仅 10 层 Full Attention 需要 KV Cache）+ Linear Attention FP32 Recurrent State + Indexer 稀疏注意力。
-- **纯文本先行，天然兼顾多模态**：第一阶段聚焦纯文本推理与 MTP，但在架构层从第一天预留 `InputEmbeddings` 统一入口、3D M-RoPE (`mrope_section: [11, 11, 10]`) 以及分段式权重容器，第二阶段无缝接入 27 层 Vision Tower。
+零外部 BLAS / 推理框架依赖（不依赖 rocBLAS / hipBLASLt / MIOpen / llama.cpp），全链路针对 **RDNA 3.5 原生 W4A8 INT8 WMMA**、**Wave32 宽访存**、**全图 HIP Graph**、**MTP 多步无损推测解码**、**27 层 ViT 硬件 WMMA 多模态** 与 **XDNA2 NPU 异构并发** 深度定制。
 
-## 技术栈
+---
 
-- **主机端语言**：Rust（Workspace 架构，零额外开销、强类型内存与资源管理）
-- **计算后端**：Windows ROCm 7.2 / HIP（Rust 通过 `libloading` 动态加载 `amdhip64*.dll`，不强依赖庞大的 rocBLAS/MIOpen）
-- **自定义 Kernel**：HIP C++（离线 `hipcc --genco --offload-arch=gfx1151` 编译为 `.hsaco` Code Object，由 Rust 运行时加载执行）
-- **权重格式与量化策略**（面向 128GB 统一内存，放弃 GGUF 约束）：
-  - **BF16 基准档**：直接零拷贝读取官方 `safetensors`，用于开发期逐层精度对齐；
-  - **`.q4halo` 自研分段格式**（按 Wave32 / WMMA 硬件布局离线预重排，启动 `mmap` 秒开）：
-    - **Q8 无损主力档**：敏感小层（Norm / Router / HC / Linear-Attn SSM / Indexer / MTP）FP16/FP32，其余全 Q8；
-    - **Q4 极速主力档**：仅 256 个 Routed MoE Experts 使用 Group-INT4 (`G=64`)，其余层保持 Q8/FP16/FP32；
-    - 独立分段存储 `text_core` / `ngram_ple` / `mtp` / `vision`（按需加载）。
+## 核心特性
+
+- **原生 `gfx1151` W4A8 INT8 WMMA Prefill**：基于 `__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32`（2× BF16 硬件算力），`K_tile=64` 1:1 对齐 `Q4_G64` 量化组，配合 SWAR 4 路并行解包、`1×` 激活量化跨投影复用、Batch-2048 `64×64×64` Grouped MoE、四合一跨层融合 Hyper-Connections、全 WMMA Chunk-32 Gated DeltaNet 与 WMMA FlashAttention-2，**纯 GPU Prefill 达 `1,418 tok/s`（单块 `1,452 tok/s`，稠密 WMMA 峰值 `32.46 TFLOPs/s`）**。
+- **全图 HIP Graph + 多步级联 MTP (`K=1 / K=2`) 无损推测解码**：手写专用低 VGPR Batch-2 / Batch-3 Verify 算子与双层无损状态快照回滚（30 层 Linear Attention SSM/Conv1D + Layer 1 PLE），贪心输出与逐 token 100% 逐字等价，**Decode 最高 `69+ tok/s`，代码场景平均 `2.74 tok/verify`**。
+- **全链路 BF16 KV Cache + 零 `__syncthreads()` Wave32 GQA Decode**：仅 10/40 层需要 KV Cache（`10K` 上下文仅占 **200 MB**），Decode 阶段 1 Wave32 负责 1 Q-head + 128-bit `uint4` 合并访存，**12K 超长上下文 Decode 稳跑 `30.00 tok/s`（较 FP32 KV 提速 3.0×）**，8K 大海捞针 100% 精准召回。
+- **Phase 2 原生多模态（Vision + 3D M-RoPE）**：27 层 ViT 全线启用硬件 BF16 WMMA，零重打包懒加载官方 BF16 `safetensors` 视觉权重，完整支持 3D Interleaved M-RoPE (`[11, 11, 10]`)、PNG/JPG/BMP/WebP 与 Base64 `image_url`。
+- **生产级 OpenAI API 服务 + 内置多模态 Web 控制台**：零外部 HTTP 框架依赖原生支持 `/v1/chat/completions`（SSE 流式、多模态、`tools` / `tool_choice` / `<tool_call>` 解析、`json_object` / `json_schema`、Prefix KV Cache 自动复用），浏览器直连 `http://127.0.0.1:8080/` 即可使用内置暗色 Web 控制台。
+- **纯 Rust XDNA2 NPU 异构后端（`crates/qwen4-npu`）**：动态加载 Ryzen AI 1.7.1 `onnxruntime.dll` C API + `VitisAIExecutionProvider` + 零依赖内存 ONNX Protobuf 构建器，**实测与 Radeon 8060S 真并发异构重叠达 `34.13 TFLOPs/s`（`1.63×` 重叠加速比、零驱动冲突）**。
+
+---
+
+## Benchmarks（实测性能数据）
+
+> **测试平台**：AMD Ryzen AI Max+ 395 (`Strix Halo`) · Radeon 8060S (`gfx1151`, 20 WGPs / 40 CUs, 2900 MHz) · XDNA2 NPU (`PCI\VEN_1022&DEV_17F0`, 50 TOPS) · 128 GB LPDDR5X-8000 Unified Memory · Windows 11 · ROCm 7.2 · Ryzen AI 1.7.1  
+> **模型权重**：`Qwen/Qwen4-35B-A3B` 打包为 `q4-ultra`（`19.57 GB`，Routed MoE / 稠密线性层 `Q4_G64`，Norm / Router / SSM / Conv1D / PLE 保持 BF16/FP32，含 MTP 1-Layer Head；未降低专家精度）。
+
+### 1. 端到端 Prefill & Decode 综合表现
+
+| 测试场景 | 上下文长度 | 模式 | Prefill 速度 | Decode 速度 | 精度 / 备注 |
+| :--- | ---: | :--- | ---: | ---: | :--- |
+| 短文本生成（高接受率） | ~200 tok | `--mtp --mtp-steps 2` | — | **`69.20 tok/s`** | MTP `K=1/2` 100% 贪心无损等价 |
+| 单块峰值 Prefill (`B=2048`) | 2,013 tok | 纯 GPU W4A8 WMMA | **`1,384.47 tok/s`** (`1.45s`) | `29.09 tok/s` | 单块 `B=2048` 剖面达 **`1,452.6 tok/s`** |
+| 长文本 Prefill（2 块） | 3,561 tok | 纯 GPU W4A8 WMMA | **`1,418.30 tok/s`** (`2.51s`) | `21.24 tok/s` | 较 M3 初版 `51.4 tok/s` 提速 **27.6×** |
+| 长文本 + MTP K=2 | 3,672 tok | `--mtp --mtp-steps 2` | **`1,199.62 tok/s`** (`3.06s`) | **`29.98 tok/s`** | `d1=70% / d2=50%` (`2.20 tok/verify`) |
+| 8K 大海捞针 (`eval`) | 8,059 tok | `--mtp --mtp-steps 2` | **`1,281.48 tok/s`** (`6.29s`) | **`32.45 tok/s`** | 50% 深度口令 **100% 精准召回 (PASS)** |
+| 12K 超长上下文 | 12,137 tok | BF16 KV + MTP K=2 | **`1,135.57 tok/s`** (`10.69s`) | **`30.00 tok/s`** | 较 FP32 KV (`10.12 tok/s`) 提速 **3.0×**，`2.88 tok/verify` |
+| 多模态图文 (`test_vision.png`) | 189 tok | WMMA ViT + MTP K=2 | **`2.38s`** *(含 0.83 GB 首次懒加载)* | **`68.88 tok/s`** | 形状 / 颜色 / OCR 文本 100% 精准识别 |
+
+### 2. Prefill 演进轨迹（`Qwen4-35B-A3B q4-ultra`，纯 GPU）
+
+| 里程碑 | 核心优化 | Prefill 吞吐 | 相对初版 |
+| :--- | :--- | ---: | ---: |
+| M3 基线 | Batch-1 全图 HIP Graph | `51.38 tok/s` | `1.0×` |
+| M3.5c | Batch-8 权重共享 `prefill_q4.hip` + 算子融合 | `149.97 tok/s` | `2.9×` |
+| M3.5e (Stage 1) | Batch-256 BF16 WMMA + 寄存器驻留 Grouped MoE | `363.94 tok/s` | `7.1×` |
+| M3.5e (Stage 2) | Batch-512 WMMA MoE + Chunk-32 DeltaNet + FlashAttn-2 | `631.39 tok/s` | `12.3×` |
+| M3.5e (Stage 3) | 1-Pass Q4→BF16 `128×64` WMMA + 256-thread `32×64` MoE | `705.48 tok/s` | `13.7×` |
+| M3.5e (Stage 4) | 原生 `gfx1151` W4A8 INT8 WMMA (`K=64` 对齐 `Q4_G64`) | `1,067.15 tok/s` | `20.8×` |
+| **M3.5e Final** | **Batch-2048 `64×64` 2×2 MoE + 四合一跨层 HC + 全 WMMA DeltaNet + 并行 Conv1D** | **`1,418.30 tok/s`** | **`27.6×`** |
+
+### 3. Batch-2048 逐组件 GPU 剖面（`QWEN4_PROFILE_PREFILL=1`，`Total = 1,410.1 ms`）
+
+| 组件 | 40 层总耗时 | 占比 | 说明 |
+| :--- | ---: | ---: | :--- |
+| **MoE (256 专家 Top-8)** | `370.4 ms` | `26.3%` | 18.1 GB Q4 权重 + 4.12 TFLOPs (`64×64×64` 2×2 INT8 WMMA) |
+| **Hyper-Connections (80×)** | `353.2 ms` | `25.0%` | Qwen4 独有 4-stream HC，四合一跨层融合 + BF16 `hc_normed` |
+| **Linear Attention SSM (30 层)** | `232.8 ms` | `16.5%` | Chunk-32 全 WMMA Gated DeltaNet + 40-CU 并行 Conv1D |
+| **Linear Attention Proj (30 层)** | `188.7 ms` | `13.4%` | W4A8 INT8 WMMA，**实测 `21.8 TFLOPs/s`**（单算子峰值 **`32.46 TFLOPs/s`**） |
+| **Full Attention (10 层)** | `98.4 ms` | `7.0%` | WMMA FlashAttention-2 (`Br=16, Bc=32`，直读 BF16 KV) |
+| **Full Attention Proj (10 层)** | `61.8 ms` | `4.4%` | `1×` 激活量化复用 across Q/K/V |
+| **Shared Expert (40 层)** | `53.7 ms` | `3.8%` | 复用 MoE `x_i8` 量化结果 |
+| **Router + PLE** | `51.1 ms` | `3.6%` | BF16 WMMA Router + 256 线程并行 Top-K + Layer 1 N-gram PLE |
+
+### 4. Radeon 8060S GPU + Strix Halo XDNA2 NPU 真并发异构微基准（`qwen4-cli bench-npu`）
+
+| 压测项 | 耗时 | 实测算力 | 说明 |
+| :--- | ---: | ---: | :--- |
+| XDNA2 NPU `quicktest/test_model.onnx` | `1.86 ms` | — | `VitisAIExecutionProvider` 实机直跑 |
+| XDNA2 NPU 动态权重 INT8 `[2048×2048×512]` | `0.72 ms` | **`6.00 TOPS/s`** | 1 个编译 Session 复用于全部 40 层 |
+| XDNA2 NPU 动态权重 INT8 `[2048×2048×4096]` | `5.28 ms` | **`6.51 TOPS/s`** | `in_proj_z` 维度 |
+| XDNA2 NPU 动态权重 INT8 `[2048×2048×8192]` | `9.64 ms` | **`7.13 TOPS/s`** | `in_proj_qkv` 维度 |
+| **Solo GPU**（40× `2048×2048×4096` W4A8 WMMA） | `42.3 ms` | **`32.46 TFLOPs/s`** | Radeon 8060S 满血 INT8 WMMA |
+| **Solo NPU**（40× `2048×2048×512` Dyn-I8） | `31.3 ms` | **`5.49 TOPS/s`** | XDNA2 NPU 独立运行 |
+| **GPU + NPU 真并发重叠** | **`45.3 ms`** | **`34.13 TFLOPs/s`** | 对比串行 `73.6 ms` 达 **`1.63×` 重叠加速比**（GPU 仅 6% PPT 波动，零冲突） |
+
+### 5. M0 底层硬件基线（`qwen4-cli bench`）
+
+| 指标 | 实测结果 | 架构意义 |
+| :--- | :--- | :--- |
+| GPU 规格 | `gfx1151` · 20 WGPs (40 CUs) · Wave32 · 2900 MHz | RDNA 3.5 满血规格，64 KB LDS/CU |
+| `hipMalloc` / `HostMapped` 只读带宽 | **222.23 GB/s** / **219.53 GB/s** | 达到 LPDDR5X-8000 理论带宽 ~87%，UMA 零衰减 |
+| LM Head Q4/Q8 Decode 带宽 | **213.4 GB/s (96.1% 上限)** | 接近物理显存带宽极限 |
+| WDDM Launch vs HIP Graph (200 kernels) | **1.74 µs** vs **1.71 µs** / kernel | 全图 HIP Graph 消除主机调度瓶颈 |
+| 单次 `hipMalloc` 上限 | **72 GB OK**（总可用 `76.79 GB`） | 权重与 64K–128K BF16 KV Cache 轻松常驻 |
+
+---
+
+## 快速开始
+
+### 环境要求
+- **硬件**：AMD Ryzen AI Max / Strix Halo（Radeon 8060S, `gfx1151`）
+- **系统与驱动**：Windows 11 + AMD ROCm 7.2（含 `hipcc` 与 `amdhip64_7.dll`）；可选 AMD Ryzen AI 1.7.1（用于 `bench-npu`）
+- **工具链**：Rust 1.85+（Edition 2024）
+
+### 1. 编译 Release
+```powershell
+cargo build --release -p qwen4-cli
+```
+
+### 2. 打包 `.q4halo` 权重（`q4-ultra`，19.57 GB）
+```powershell
+.\target\release\qwen4-cli.exe pack D:\models\Qwen4-35B-A3B `
+  -o D:\models\qwen4-35b-a3b-q4ultra.q4halo `
+  --profile q4-ultra
+```
+
+### 3. 启动 OpenAI 兼容 API 服务 + 内置多模态 Web 控制台
+```powershell
+.\target\release\qwen4-cli.exe serve `
+  --q4halo D:\models\qwen4-35b-a3b-q4ultra.q4halo `
+  --model-dir D:\models\Qwen4-35B-A3B `
+  --mtp-steps 2 --max-seq-len 16384 --port 8080
+```
+- 浏览器访问 **`http://127.0.0.1:8080/`** 打开内置多模态 Web 控制台（支持流式对话、粘贴/拖拽图片、实时 TTFT / tok/s / Prefix Cache 监控）。
+- OpenAI 客户端（Open WebUI / Cherry Studio / Cline 等）指向 `http://127.0.0.1:8080/v1`，支持 `stream`、`image_url`、`tools` / `tool_choice`、`response_format` (`json_object` / `json_schema`)。
+
+### 4. CLI 推理 / 多模态 / 评测 / 硬件压测
+```powershell
+# 单次文本生成（开启 K=2 MTP 推测解码）
+.\target\release\qwen4-cli.exe generate --q4halo D:\models\qwen4-35b-a3b-q4ultra.q4halo `
+  --mtp --mtp-steps 2 --prompt "用 Rust 写一个无锁环形缓冲区" --max-tokens 256
+
+# 图文多模态推理
+.\target\release\qwen4-cli.exe generate --q4halo D:\models\qwen4-35b-a3b-q4ultra.q4halo `
+  --image .\demo.png --mtp --mtp-steps 2 --prompt "请描述图片中的内容和文字"
+
+# 交互式多轮终端对话
+.\target\release\qwen4-cli.exe chat --q4halo D:\models\qwen4-35b-a3b-q4ultra.q4halo --mtp-steps 2
+
+# 8K 长上下文大海捞针精度回归测试
+.\target\release\qwen4-cli.exe eval --q4halo D:\models\qwen4-35b-a3b-q4ultra.q4halo --needle-ctx 8192
+
+# 硬件微基准（GPU 带宽 / HIP Graph）与 XDNA2 NPU 异构并发压测
+.\target\release\qwen4-cli.exe bench
+.\target\release\qwen4-cli.exe bench-npu
+```
+
+---
 
 ## 工程目录结构
 
 ```text
 Qwen4Halo/
-├── Cargo.toml                  # Rust workspace
+├── Cargo.toml                  # Rust Workspace (6 crates, Edition 2024)
 ├── crates/
-│   ├── qwen4-weights/          # safetensors 零拷贝加载 + .q4halo 离线量化打包与读取
-│   ├── qwen4-hip/              # 动态加载 amdhip64 DLL、UMA 内存池、HIP Graph、.hsaco 加载
-│   ├── qwen4-core/             # Tensor/Buffer、Paged KV Cache、Linear-Attn State、Tokenizer、Sampler
-│   ├── qwen4-model/            # Qwen4-35B-A3B 专用前向引擎（含 3D M-RoPE & InputEmbeddings 视觉预留）
-│   └── qwen4-cli/              # CLI 推理、逐层精度校验、8060S 带宽/延迟 Benchmark
-└── kernels/                    # HIP C++ 自定义算子（编译为 gfx1151 .hsaco）
-    ├── common/                 # Wave32 工具、WMMA 封装、Group-Q4/Q8 解包
-    ├── bench/                  # 8060S 带宽与 WDDM Launch/Graph 延迟微基准算子
-    ├── gemv/                   # Decode 专用 Fused Dequant GEMV / MoE Top-8 GEMV
-    ├── gemm/                   # Prefill 专用 WMMA Grouped GEMM
-    ├── attention/              # Linear Attention (Gated DeltaNet + Conv1d)、Full Attention + Indexer、M-RoPE
-    └── elementwise/            # RMSNorm、Hyper-Connections (4-stream)、SwiGLU、Router TopK
+│   ├── qwen4-hip/              # 动态加载 amdhip64 DLL、UMA 内存池、HIP Graph、gfx1151 .hsaco 加载
+│   ├── qwen4-npu/              # 纯 Rust XDNA2 NPU 后端（Ryzen AI ORT C API + 内存 ONNX 构建器）
+│   ├── qwen4-weights/          # safetensors 零拷贝加载 + .q4halo 离线量化打包与 mmap 读取
+│   ├── qwen4-core/             # BF16 KV Cache、Linear-Attn SSM Pool、Tiktoken BPE、Sampler、算子封装
+│   ├── qwen4-model/            # Qwen4-35B-A3B 专用前向引擎（MTP K=2、Batch-2048 Prefill、27 层 ViT）
+│   └── qwen4-cli/              # CLI、OpenAI API Server（Tool Calling / JSON）、内置 Web 控制台、Eval/Bench
+└── kernels/                    # 手写 HIP C++ 算子（离线编译为 gfx1151 .hsaco）
+    ├── bench/                  # 8060S 带宽与 WDDM/HIP Graph 微基准算子
+    ├── gemv/                   # Decode 专用 Fused Dequant GEMV / Batch-2 / Batch-3 / MoE Top-8 GEMV
+    ├── gemm/                   # Prefill 专用 W4A8 INT8 WMMA、Grouped MoE、跨层 HC、Chunk-32 DeltaNet、FA2
+    ├── attention/              # Zero-Sync Wave32 BF16-KV GQA Decode、M-RoPE、Batch-2/3 Speculative Attn
+    ├── elementwise/            # RMSNorm、Hyper-Connections、SwiGLU、256 线程并行 Router Top-K
+    └── vision/                 # 27 层 ViT 算子（LayerNorm、2D Axial RoPE、PosEmbed、FullAttn、Bias）
 ```
 
-## 开发路线图
-
-- [x] 初始化 Git 仓库与技术栈定型
-- [x] **M0 — 硬件摸底与底座**：搭建 Rust Workspace、`qwen4-hip` 动态绑定与 `gfx1151` `.hsaco` 编译管线；完成 8060S 实测摸底
-- [x] **M1 — 权重与配置解析**：完成 `qwen4-weights`（强类型 `Qwen4Config`、零拷贝 `safetensors` mmap 读取器、`.q4halo` 分段格式规范）与纯 Rust `Qwen4Tokenizer`（与官方 Python `tiktoken` 100% 逐 Token ID 对齐）
-- [x] **M2 — 纯文本端到端跑通**：完成 30 层 Linear Attention (Gated DeltaNet) + 10 层 Full Attention (QK-Norm / 3D M-RoPE / Output Gate) + 256 专家 Top-8 MoE + 4-stream 低秩 Hyper-Connections + Layer 1 PLE 零拷贝 N-gram 查表；已在 Radeon 8060S 上跑通真实中文对话生成
-- [x] **M3 — 量化加速与全图 HIP Graph**：完成 `q4-ultra` (19.57 GB)、多线程打包、128-Block Gated DeltaNet、Half-Wave MoE Q4、Quarter-Wave 融合 Hyper-Connections、融合 Shared Expert、GPU Argmax 与 40 层全图 **HIP Graph** 捕获；Decode 从 26.95 tok/s 飙升至 **48.33 tok/s (+79.3%)**，Prefill 提升至 **51.38 tok/s**
-- [x] **M3.5a — MTP 1-Layer 推测解码**：手写 Batch-2 权重共享 `gemv_batch2.hip` + `spec_attn2.hip`（30 层 LinearAttn/Conv1d + Layer 1 PLE 自动状态快照与无损回滚）、GPU 融合 MTP Head + 40 层 Batch-2 Verify **HIP Graph**；100% 贪心逐字无损等价，无 MTP 单 token 达 **50.49 tok/s**，开启 `--mtp` 达 **69.20 tok/s**（接受率 **90.3%**，平均 1.90 tok/verify，较初版 26.95 tok/s 提升 **2.57×**）
-- [x] **M3.5b — 交互式多轮对话与 OpenAI API 服务**：新增 `qwen4-cli chat`（多轮交互终端，支持 `/clear`、`/system`、UTF-8 安全流式输出与默认 MTP 加速）与 `qwen4-cli serve`（零外部依赖原生 HTTP/1.1 + SSE 服务，完整兼容 `/v1/chat/completions` 流式/非流式、`/v1/models`、`/health` 与 CORS，可直接对接 OpenWebUI / Cherry Studio / Chatbox）
-- [x] **M3.5c — Batch-8 权重共享 Prefill & 核心算子深度融合**：手写 `prefill_q4.hip`（Batch-8 权重共享 Q4 GEMM）、8 路并发预取单归约 MoE Q4、BF16-inject 融合 HC（单 token / Batch-2 / Batch-3 / Batch-8 全覆盖）、4-in-1 融合 `in_proj_qkvzab`、128 线程融合 `gated_deltanet_rmsnorm`（含 Batch-2/Batch-3）及 8 线程并行 mmap 预热加载；Prefill 达 **`149.97 tok/s` (+2.9×)**，模型加载降至 **`7.86s` (-41%)**，LM Head 实测 **`213.4 GB/s` (96.1% 硬件带宽上限)**
-- [x] **M3.5d — 多步级联 MTP (`K=2`) & 专用零溢出 Batch-3 Verify HIP Graph**：实现 `mtp_chain_graph` 两步级联草稿生成、双层无损状态快照/回滚（`ssm_backups1`/`conv_backups1` + Layer 1 PLE 2-level rollback）、7 个独立低 VGPR 专用 Batch-3 kernel（`gemv3_*` / `hc_down_inject3` / `hc_up_gated_mean3` / `lin_in_proj_qkvzab3` / `shared_*3`）与 40 层 `verify3_graph`；`generate` / `chat` / `serve` 全线支持 `--mtp-steps <1|2>`，高接受率代码场景实测 `d1=93.5% / d2=80.6%`（平均 **`2.74 tok/verify`**，100% 贪心逐字无损等价）
-- [x] **M3.5e — 全管线 RDNA 3.5 原生 W4A8 INT8 WMMA Prefill（突破 `1,418 tok/s`！）**：新增 `kernels/gemm/prefill_wmma.hip`，零外部 BLAS 依赖纯手写打通四大硬件 WMMA 引擎：① **原生 W4A8 INT8 WMMA（`__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32`）** + SWAR 4 路并行解包 + `1×` 激活量化跨投影复用 + **Batch-2048 `64×64×64` 2×2 WMMA Grouped MoE**（`K_tile=64` 精准对齐 `Q4_G64` 量化组，稠密投影实测 **`21.8 TFLOPs/s`**）；② **跨层融合 Hyper-Connections**（`hc_broadcast_inject + hc_norm + INT8 quant + block_inject` 四合一单遍融合 + BF16 `hc_normed` 带宽减半 + `64×64` 双倍驻留率融合 `wmma_i8_hc_up_gated_mean_q4g64`）；③ **全 WMMA Chunkwise Parallel Gated DeltaNet**（`chunk=32` WY/UT 全 WMMA 化 + 40-CU 并行 `causal_conv1d_parallel` + 256 线程并行 Router Top-K）；④ **WMMA FlashAttention-2**（`Br=16, Bc=32` 在线 Softmax + 因果早退）；实测 2,013-token Prefill 达 **`1.45s (1,384.47 tok/s)`**，3,561-token 长上下文突破 **`2.51s (1,418.30 tok/s)`**（单块 `B=2048` 达 **`1,452.6 tok/s`**，较 M3 初版 `51.4 tok/s` 暴涨 **27.6×**！10.6K 超长上下文仍稳跑 **`1,028.61 tok/s`**）
-- [x] **M4 — 第二阶段多模态扩展**：手写 `kernels/vision/vision.hip`（27 层 ViT、4-token 权重共享线性层、双线性插值位置编码、2D Axial RoPE、非因果全序列 Self-Attention、Patch Merger），零重打包直接从官方 `safetensors` 懒加载 0.83 GB BF16 Vision Tower；打通原生 3D Interleaved M-RoPE (`[11, 11, 10]`) 与 `--image` / OpenAI `image_url`（支持 PNG/JPG/BMP/WebP 与 Base64）端到端图文推理，支持图文后无缝衔接 HIP Graph + MTP 推测解码（实测图文 Prefill 降至 `2.62s`，图文 Decode 达 **`69.06 tok/s`**，形状/颜色/OCR 100% 精准识别）
-- [x] **M4.5 — Batch-2048 MTP Prefill & XDNA2 NPU 异构后端（`crates/qwen4-npu`）**：
-  - 将 `--mtp` 模式下的 1 层 MTP Draft Head KV 预填充由逐 token 升级为 **Batch-2048 W4A8 INT8 WMMA 批量预填充**，`--mtp --mtp-steps 2` 3,672-token Prefill 提速 **+22%**（`982 → 1,199.62 tok/s`）；
-  - 新增纯 Rust 零外部编译依赖的 **`crates/qwen4-npu`** 异构后端（动态加载 Ryzen AI 1.7.1 `onnxruntime.dll` C API + `VitisAIExecutionProvider` + 零依赖内存 ONNX Protobuf 构建器）与 **`qwen4-cli bench-npu`** 压测命令；实测打通本机 **Strix Halo XDNA2 50 TOPS NPU**（`PCI\VEN_1022&DEV_17F0`）：动态权重 INT8 `[2048×2048×512]` 达 **`0.72 ms (6.00 TOPS/s)`**、`[2048×2048×8192]` 达 **`9.64 ms (7.13 TOPS/s)`**，与 Radeon 8060S W4A8 WMMA（`32.46 TFLOPs/s`）**真并发异构重叠达 `34.13 TFLOPs/s`（`1.63×` 重叠加速比、零驱动冲突）**
-- [x] **M5 — 生产级全面升级（WMMA ViT / BF16 KV / Tool Calling / Web 控制台 / 大海捞针评测）**：
-  - **27 层 Vision Tower 全线切换硬件 BF16 WMMA** + `vision_add_bias_bf16_f32`（图文 Prefill 降至 `2.38s`、含懒加载权重，Decode **`68.88 tok/s`**）；
-  - **全链路 BF16 KV Cache（显存减半，10K 上下文仅 200 MB）+ 零 `__syncthreads()` Wave32 `uint4` GQA Decode + 零转换 FlashAttention-2**：12,137-token 超长上下文 Decode 速度暴涨 **3.0×**（`10.12 → 30.00 tok/s`，MTP `K=2` 接受率 `d1=100% / d2=87.5%`，平均 `2.88 tok/verify`），Prefill 达 **`1,135.57 tok/s`**；
-  - **OpenAI API 生产补齐**：支持标准 `tools` / `tool_choice` / `<tool_call>` 解析输出与 `response_format`（`json_object` / `json_schema`），`qwen4-cli serve` 内置零依赖暗色 **Web 多模态控制台（`GET /`）**（支持流式对话、粘贴/上传图片、实时 TTFT/tok/s/Prefix Cache 监控）；
-  - **自动化精度回归 `qwen4-cli eval`**：实测 8,059-token 50% 深度 **Needle-in-a-Haystack（大海捞针）** 100% 精准召回（Prefill **`1,281.48 tok/s`**，Decode **`32.45 tok/s`**）
-
-## M0 实测硬件基线（Radeon 8060S + Windows ROCm 7.2）
-
-通过 `cargo run --release -p qwen4-cli -- bench` 在本机实测：
-
-| 指标 | 实测结果 | 架构意义 |
-| :--- | :--- | :--- |
-| GPU 架构与规模 | `gfx1151` · 20 WGPs (40 CUs) · Wave32 · 2900 MHz | 确认 RDNA 3.5 满血规格，`cooperativeLaunch = false`（不依赖 grid-wide sync） |
-| `hipMalloc` 只读带宽 (256 MB / 1 GB) | **222.23 / 216.36 GB/s**（Copy: ~190 GB/s） | 达到 256 GB/s 理论带宽的 ~87%，Decode 带宽上限极高 |
-| `HostMapped` UMA 只读带宽 (512 MB) | **219.53 GB/s** | 零拷贝统一内存与 `hipMalloc` **同速无衰减**，非常适合 N-gram/PLE 超大查表与免拷贝加载 |
-| WDDM Launch vs HIP Graph (200 kernels) | **1.74 µs** vs **1.71 µs** / kernel | ROCm 7.2 Windows 调度开销极低，整层 40 层前向调度开销仅亚毫秒级 |
-| 单次 `hipMalloc` 上限探测 | **72 GB OK**（总可用 76.79 GB） | Q8/Q4 权重与超长上下文 KV Cache 可轻松全量常驻 |
-| Fused Top-8 MoE `Q4_G64` (2048×512) | **44.3 µs/层**（相对误差 `1.19e-7`） | 40 层冷主存读取预计仅 ~2.6 ms，支持 100+ tok/s Decode 目标 |
-| Prefill WMMA `16x16x16` BF16 GEMM (1024×2048×2048) | **0.439 ms · 19.56 TFLOPS** | `128x64x32` 8-Wave 2×2 寄存器分块 + LDS 双缓冲（相比初版 3.51× 提速） |
+---
 
 ## License
 
-TBD
+Dual-licensed under **MIT** or **Apache-2.0**.
