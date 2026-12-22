@@ -108,6 +108,27 @@ impl GpuLinear {
         }
         Ok(())
     }
+
+    /// Batch-B (1..=8) weight-sharing GEMM for fast Prefill: `x: [B, K] -> y: [B, M]`.
+    pub fn matvec_batch(
+        &self,
+        ops: &Qwen4Kernels,
+        stream: &HipStream,
+        x: &DeviceBuffer,
+        y: &DeviceBuffer,
+        batch: u32,
+    ) -> Result<()> {
+        match self {
+            Self::Bf16 { w, m, k } => ops.gemm_bf16_batch_f32(stream, w, x, y, batch, *m, *k)?,
+            Self::Q8G32 { qs, scales, m, k } => {
+                ops.gemm_q8g32_batch_f32(stream, qs, scales, x, y, batch, *m, *k)?
+            }
+            Self::Q4G64 { qs, scales, m, k } => {
+                ops.gemm_q4g64_batch_f32(stream, qs, scales, x, y, batch, *m, *k)?
+            }
+        }
+        Ok(())
+    }
 }
 
 /// GPU-resident 3D MoE experts tensor (`gate_up_proj` + `down_proj`).
@@ -549,6 +570,103 @@ pub struct GpuDecoderLayer {
     pub ple: Option<GpuPleLayer>,
 }
 
+const PREFILL_MAX_B: usize = 8;
+
+/// Reusable Batch-8 scratchpad for weight-sharing Prefill (~8 MB VRAM).
+struct PrefillBatchScratch {
+    token_ids: DeviceBuffer,
+    pos_t: DeviceBuffer,
+    pos_h: DeviceBuffer,
+    pos_w: DeviceBuffer,
+    hc_streams: DeviceBuffer,
+    hc_normed: DeviceBuffer,
+    hc_lowrank: DeviceBuffer,
+    hc_inj_logits: DeviceBuffer,
+    block_in: DeviceBuffer,
+    block_out: DeviceBuffer,
+    lin_qkv: DeviceBuffer,
+    lin_conv_out: DeviceBuffer,
+    lin_z: DeviceBuffer,
+    lin_a: DeviceBuffer,
+    lin_b: DeviceBuffer,
+    lin_decay: DeviceBuffer,
+    lin_beta: DeviceBuffer,
+    lin_norm_out: DeviceBuffer,
+    full_q_and_gate: DeviceBuffer,
+    full_q: DeviceBuffer,
+    full_gate: DeviceBuffer,
+    full_k: DeviceBuffer,
+    full_v: DeviceBuffer,
+    full_attn_out: DeviceBuffer,
+    router_logits: DeviceBuffer,
+    topk_indices: DeviceBuffer,
+    topk_weights: DeviceBuffer,
+    moe_inter: DeviceBuffer,
+    shared_act_buf: DeviceBuffer,
+    shared_scalar: DeviceBuffer,
+    ple_embed: DeviceBuffer,
+    ple_key: DeviceBuffer,
+    ple_key_norm: DeviceBuffer,
+    ple_query_norm: DeviceBuffer,
+    ple_val: DeviceBuffer,
+    ple_gated: DeviceBuffer,
+    ple_gated_norm: DeviceBuffer,
+    ple_conv_out: DeviceBuffer,
+}
+
+impl PrefillBatchScratch {
+    fn allocate(rt: &HipRuntime, cfg: &Qwen4Config) -> Result<Self> {
+        let tc = &cfg.text_config;
+        let b = PREFILL_MAX_B;
+        let hc_hidden = tc.hc_count * tc.hidden_size;
+        let q_dim = tc.num_attention_heads * tc.head_dim;
+        let kv_dim = tc.num_key_value_heads * tc.head_dim;
+        let val_dim = tc.linear_num_value_heads * tc.linear_value_head_dim;
+        let conv_channels =
+            tc.linear_num_key_heads * tc.linear_key_head_dim * 2 + val_dim;
+        Ok(Self {
+            token_ids: rt.alloc_device(b * 4)?,
+            pos_t: rt.alloc_device(b * 4)?,
+            pos_h: rt.alloc_device(b * 4)?,
+            pos_w: rt.alloc_device(b * 4)?,
+            hc_streams: rt.alloc_device(b * hc_hidden * 4)?,
+            hc_normed: rt.alloc_device(b * hc_hidden * 4)?,
+            hc_lowrank: rt.alloc_device(b * tc.hc_lowrank * 4)?,
+            hc_inj_logits: rt.alloc_device(b * tc.hc_count * 4)?,
+            block_in: rt.alloc_device(b * tc.hidden_size * 4)?,
+            block_out: rt.alloc_device(b * tc.hidden_size * 4)?,
+            lin_qkv: rt.alloc_device(b * conv_channels * 4)?,
+            lin_conv_out: rt.alloc_device(b * conv_channels * 4)?,
+            lin_z: rt.alloc_device(b * val_dim * 4)?,
+            lin_a: rt.alloc_device(b * tc.linear_num_value_heads * 4)?,
+            lin_b: rt.alloc_device(b * tc.linear_num_value_heads * 4)?,
+            lin_decay: rt.alloc_device(b * tc.linear_num_value_heads * 4)?,
+            lin_beta: rt.alloc_device(b * tc.linear_num_value_heads * 4)?,
+            lin_norm_out: rt.alloc_device(b * val_dim * 4)?,
+            full_q_and_gate: rt.alloc_device(b * q_dim * 2 * 4)?,
+            full_q: rt.alloc_device(b * q_dim * 4)?,
+            full_gate: rt.alloc_device(b * q_dim * 4)?,
+            full_k: rt.alloc_device(b * kv_dim * 4)?,
+            full_v: rt.alloc_device(b * kv_dim * 4)?,
+            full_attn_out: rt.alloc_device(b * q_dim * 4)?,
+            router_logits: rt.alloc_device(b * tc.num_experts * 4)?,
+            topk_indices: rt.alloc_device(b * tc.num_experts_per_tok * 4)?,
+            topk_weights: rt.alloc_device(b * tc.num_experts_per_tok * 4)?,
+            moe_inter: rt.alloc_device(b * tc.num_experts_per_tok * tc.moe_intermediate_size * 4)?,
+            shared_act_buf: rt.alloc_device(b * tc.shared_expert_intermediate_size * 4)?,
+            shared_scalar: rt.alloc_device(b * 4)?,
+            ple_embed: rt.alloc_device(b * tc.ple_embed_dim * 4)?,
+            ple_key: rt.alloc_device(b * hc_hidden * 4)?,
+            ple_key_norm: rt.alloc_device(b * hc_hidden * 4)?,
+            ple_query_norm: rt.alloc_device(b * hc_hidden * 4)?,
+            ple_val: rt.alloc_device(b * tc.hidden_size * 4)?,
+            ple_gated: rt.alloc_device(b * hc_hidden * 4)?,
+            ple_gated_norm: rt.alloc_device(b * hc_hidden * 4)?,
+            ple_conv_out: rt.alloc_device(b * hc_hidden * 4)?,
+        })
+    }
+}
+
 /// Complete GPU-resident Qwen4-35B-A3B inference engine.
 pub struct Qwen4Model {
     pub config: Qwen4Config,
@@ -665,6 +783,7 @@ pub struct Qwen4Model {
     argmax2_out_dev: DeviceBuffer,     // [2] u32
     /// Captured full-model Batch-2 Verify HIP Graph (40 layers + LM Head + Argmax2 in 1 launch!)
     verify2_graph: Option<HipGraphExec>,
+    prefill_scratch: PrefillBatchScratch,
     pub seq_pos: usize,
     /// M-RoPE position offset (`next_3d_pos - seq_pos`) accumulated after multimodal vision tokens.
     pub rope_pos_delta: i32,
@@ -684,6 +803,7 @@ impl Qwen4Model {
         let stream = rt.create_stream()?;
         let ops = Qwen4Kernels::load(&rt)?;
         let file = Q4HaloFile::open(q4halo_path.as_ref())?;
+        file.prefetch_parallel();
 
         let embed_tokens = load_raw_gpu(&rt, &file, "model.language_model.embed_tokens.weight")?;
         let final_hc_mixer =
@@ -851,6 +971,7 @@ impl Qwen4Model {
         let shared_inter = tc.shared_expert_intermediate_size;
         let ple_embed_dim = tc.ple_embed_dim;
         let vocab_size = tc.vocab_size;
+        let prefill_scratch = PrefillBatchScratch::allocate(&rt, &config)?;
 
         Ok(Self {
             config,
@@ -954,6 +1075,7 @@ impl Qwen4Model {
             logits2_dev: rt.alloc_device(2 * vocab_size * 4)?,
             argmax2_out_dev: rt.alloc_device(2 * 4)?,
             verify2_graph: None,
+            prefill_scratch,
             seq_pos: 0,
             rope_pos_delta: 0,
         })
@@ -1005,8 +1127,39 @@ impl Qwen4Model {
             eps,
             1.0,
         )?;
-        match &hc.down {
-            GpuLinear::Q4G64 { qs, scales, m, k } => {
+        let mut ran_inject = false;
+        match (&hc.down, &hc.block_inject) {
+            (
+                GpuLinear::Q4G64 {
+                    qs: dq,
+                    scales: ds,
+                    m: md,
+                    k,
+                },
+                Some(GpuLinear::Q4G64 {
+                    qs: iq,
+                    scales: is,
+                    m: mi,
+                    ..
+                }),
+            ) => {
+                self.ops.hc_down_inject_q4g64_f32(
+                    &self.stream,
+                    dq,
+                    ds,
+                    iq,
+                    is,
+                    &self.hc_normed,
+                    &self.hc_lowrank,
+                    &self.hc_inj_logits,
+                    *md,
+                    *mi,
+                    *k,
+                    1.0 / (tc.hc_count as f32),
+                )?;
+                ran_inject = true;
+            }
+            (GpuLinear::Q4G64 { qs, scales, m, k }, _) => {
                 self.ops.gemv_q4g64_silu_scale_f32(
                     &self.stream,
                     qs,
@@ -1056,7 +1209,9 @@ impl Qwen4Model {
                 )?;
             }
         }
-        if let Some(ref inj) = hc.block_inject {
+        if !ran_inject
+            && let Some(ref inj) = hc.block_inject
+        {
             inj.matvec(&self.ops, &self.stream, &self.hc_normed, &self.hc_inj_logits)?;
         }
         Ok(())
@@ -1254,14 +1409,30 @@ impl Qwen4Model {
                     let conv_ch = (tc.linear_num_key_heads * tc.linear_key_head_dim * 2
                         + tc.linear_num_value_heads * tc.linear_value_head_dim)
                         as u32;
-                    w.in_proj_qkv
-                        .matvec(&self.ops, &self.stream, &self.block_in, &self.lin_qkv)?;
-                    w.in_proj_z
-                        .matvec(&self.ops, &self.stream, &self.block_in, &self.lin_z)?;
-                    w.in_proj_a
-                        .matvec(&self.ops, &self.stream, &self.block_in, &self.lin_a)?;
-                    w.in_proj_b
-                        .matvec(&self.ops, &self.stream, &self.block_in, &self.lin_b)?;
+                    if let (
+                        GpuLinear::Q4G64 { qs: qq, scales: qs, m: mq, k },
+                        GpuLinear::Q4G64 { qs: zq, scales: zs, m: mz, .. },
+                        GpuLinear::Q4G64 { qs: aq, scales: as_, m: ma, .. },
+                        GpuLinear::Q4G64 { qs: bq, scales: bs, m: mb, .. },
+                    ) = (&w.in_proj_qkv, &w.in_proj_z, &w.in_proj_a, &w.in_proj_b)
+                    {
+                        self.ops.lin_in_proj_qkvzab_q4g64_f32(
+                            &self.stream,
+                            qq, qs, zq, zs, aq, as_, bq, bs,
+                            &self.block_in,
+                            &self.lin_qkv, &self.lin_z, &self.lin_a, &self.lin_b,
+                            *mq, *mz, *ma, *mb, *k,
+                        )?;
+                    } else {
+                        w.in_proj_qkv
+                            .matvec(&self.ops, &self.stream, &self.block_in, &self.lin_qkv)?;
+                        w.in_proj_z
+                            .matvec(&self.ops, &self.stream, &self.block_in, &self.lin_z)?;
+                        w.in_proj_a
+                            .matvec(&self.ops, &self.stream, &self.block_in, &self.lin_a)?;
+                        w.in_proj_b
+                            .matvec(&self.ops, &self.stream, &self.block_in, &self.lin_b)?;
+                    }
 
                     self.ops.causal_conv1d_step_f32_bf16w(
                         &self.stream,
@@ -1283,30 +1454,46 @@ impl Qwen4Model {
                         &self.lin_beta,
                         tc.linear_num_value_heads as u32,
                     )?;
-                    self.ops.gated_deltanet_step_packed_qkv_f32(
-                        &self.stream,
-                        &self.lin_conv_out,
-                        &self.lin_decay,
-                        &self.lin_beta,
-                        &self.linear_states.ssm_states[*pool_idx],
-                        &self.lin_attn_out,
-                        tc.linear_num_key_heads as u32,
-                        tc.linear_num_value_heads as u32,
-                        tc.linear_key_head_dim as u32,
-                        tc.linear_value_head_dim as u32,
-                        true,
-                        eps,
-                    )?;
-                    self.ops.rmsnorm_gated_sigmoid_f32_bf16w(
-                        &self.stream,
-                        &self.lin_attn_out,
-                        &self.lin_z,
-                        &w.norm,
-                        &self.lin_norm_out,
-                        tc.linear_num_value_heads as u32,
-                        tc.linear_value_head_dim as u32,
-                        eps,
-                    )?;
+                    if tc.linear_key_head_dim == 128 && tc.linear_value_head_dim == 128 {
+                        self.ops.gated_deltanet_rmsnorm_step_f32(
+                            &self.stream,
+                            &self.lin_conv_out,
+                            &self.lin_decay,
+                            &self.lin_beta,
+                            &self.lin_z,
+                            &w.norm,
+                            &self.linear_states.ssm_states[*pool_idx],
+                            &self.lin_norm_out,
+                            tc.linear_num_key_heads as u32,
+                            tc.linear_num_value_heads as u32,
+                            eps,
+                        )?;
+                    } else {
+                        self.ops.gated_deltanet_step_packed_qkv_f32(
+                            &self.stream,
+                            &self.lin_conv_out,
+                            &self.lin_decay,
+                            &self.lin_beta,
+                            &self.linear_states.ssm_states[*pool_idx],
+                            &self.lin_attn_out,
+                            tc.linear_num_key_heads as u32,
+                            tc.linear_num_value_heads as u32,
+                            tc.linear_key_head_dim as u32,
+                            tc.linear_value_head_dim as u32,
+                            true,
+                            eps,
+                        )?;
+                        self.ops.rmsnorm_gated_sigmoid_f32_bf16w(
+                            &self.stream,
+                            &self.lin_attn_out,
+                            &self.lin_z,
+                            &w.norm,
+                            &self.lin_norm_out,
+                            tc.linear_num_value_heads as u32,
+                            tc.linear_value_head_dim as u32,
+                            eps,
+                        )?;
+                    }
                     w.out_proj
                         .matvec(&self.ops, &self.stream, &self.lin_norm_out, &self.block_out)?;
                 }
@@ -1963,8 +2150,39 @@ impl Qwen4Model {
             eps,
             1.0,
         )?;
-        match &hc.down {
-            GpuLinear::Q4G64 { qs, scales, m, k } => {
+        let mut ran_inject = false;
+        match (&hc.down, &hc.block_inject) {
+            (
+                GpuLinear::Q4G64 {
+                    qs: dq,
+                    scales: ds,
+                    m: md,
+                    k,
+                },
+                Some(GpuLinear::Q4G64 {
+                    qs: iq,
+                    scales: is,
+                    m: mi,
+                    ..
+                }),
+            ) => {
+                self.ops.hc_down_inject2_q4g64_f32(
+                    &self.stream,
+                    dq,
+                    ds,
+                    iq,
+                    is,
+                    &self.hc_normed2,
+                    &self.hc_lowrank2,
+                    &self.hc_inj_logits2,
+                    *md,
+                    *mi,
+                    *k,
+                    1.0 / (tc.hc_count as f32),
+                )?;
+                ran_inject = true;
+            }
+            (GpuLinear::Q4G64 { qs, scales, m, k }, _) => {
                 self.ops.gemv2_q4g64_silu_scale_f32(
                     &self.stream,
                     qs,
@@ -2018,7 +2236,9 @@ impl Qwen4Model {
                 )?;
             }
         }
-        if let Some(ref inj) = hc.block_inject {
+        if !ran_inject
+            && let Some(ref inj) = hc.block_inject
+        {
             inj.matvec2(
                 &self.ops,
                 &self.stream,
@@ -2183,14 +2403,30 @@ impl Qwen4Model {
                     let conv_ch = (tc.linear_num_key_heads * tc.linear_key_head_dim * 2
                         + tc.linear_num_value_heads * tc.linear_value_head_dim)
                         as u32;
-                    w.in_proj_qkv
-                        .matvec2(&self.ops, &self.stream, &self.block_in2, &self.lin_qkv2)?;
-                    w.in_proj_z
-                        .matvec2(&self.ops, &self.stream, &self.block_in2, &self.lin_z2)?;
-                    w.in_proj_a
-                        .matvec2(&self.ops, &self.stream, &self.block_in2, &self.lin_a2)?;
-                    w.in_proj_b
-                        .matvec2(&self.ops, &self.stream, &self.block_in2, &self.lin_b2)?;
+                    if let (
+                        GpuLinear::Q4G64 { qs: qq, scales: qs, m: mq, k },
+                        GpuLinear::Q4G64 { qs: zq, scales: zs, m: mz, .. },
+                        GpuLinear::Q4G64 { qs: aq, scales: as_, m: ma, .. },
+                        GpuLinear::Q4G64 { qs: bq, scales: bs, m: mb, .. },
+                    ) = (&w.in_proj_qkv, &w.in_proj_z, &w.in_proj_a, &w.in_proj_b)
+                    {
+                        self.ops.lin_in_proj_qkvzab2_q4g64_f32(
+                            &self.stream,
+                            qq, qs, zq, zs, aq, as_, bq, bs,
+                            &self.block_in2,
+                            &self.lin_qkv2, &self.lin_z2, &self.lin_a2, &self.lin_b2,
+                            *mq, *mz, *ma, *mb, *k,
+                        )?;
+                    } else {
+                        w.in_proj_qkv
+                            .matvec2(&self.ops, &self.stream, &self.block_in2, &self.lin_qkv2)?;
+                        w.in_proj_z
+                            .matvec2(&self.ops, &self.stream, &self.block_in2, &self.lin_z2)?;
+                        w.in_proj_a
+                            .matvec2(&self.ops, &self.stream, &self.block_in2, &self.lin_a2)?;
+                        w.in_proj_b
+                            .matvec2(&self.ops, &self.stream, &self.block_in2, &self.lin_b2)?;
+                    }
 
                     self.ops.causal_conv1d_step2_spec_f32_bf16w(
                         &self.stream,
@@ -2509,6 +2745,447 @@ impl Qwen4Model {
                 .copy_from_device_region(0, &self.hc_streams2, 0, hc_bytes)?;
             self.seq_pos += 1;
             self.kv_cache.seq_len = self.seq_pos;
+        }
+        Ok(())
+    }
+
+    // ==================== Batch-8 Weight-Sharing Prefill Engine ====================
+
+    fn run_hc_pre_batch(&self, hc: &GpuHyperConnection, batch: u32) -> Result<()> {
+        let tc = &self.config.text_config;
+        let eps = tc.rms_norm_eps as f32;
+        let ps = &self.prefill_scratch;
+        self.ops.rmsnorm_grouped_batch_f32_bf16w(
+            &self.stream,
+            &ps.hc_streams,
+            &hc.hc_norm,
+            &ps.hc_normed,
+            batch,
+            tc.hc_count as u32,
+            tc.hidden_size as u32,
+            eps,
+            1.0,
+        )?;
+        match (&hc.down, &hc.block_inject) {
+            (
+                GpuLinear::Q4G64 { qs: dq, scales: ds, m: md, k },
+                Some(GpuLinear::Q4G64 { qs: iq, scales: is, m: mi, .. }),
+            ) => {
+                self.ops.hc_down_inject_batch_q4g64_f32(
+                    &self.stream,
+                    dq, ds, iq, is,
+                    &ps.hc_normed, &ps.hc_lowrank, &ps.hc_inj_logits,
+                    batch, *md, *mi, *k,
+                    1.0 / (tc.hc_count as f32),
+                )?;
+            }
+            _ => {
+                hc.down.matvec_batch(
+                    &self.ops, &self.stream, &ps.hc_normed, &ps.hc_lowrank, batch,
+                )?;
+                self.ops.silu_div_inplace_f32(
+                    &self.stream,
+                    &ps.hc_lowrank,
+                    1.0 / (tc.hc_count as f32),
+                    batch * tc.hc_lowrank as u32,
+                )?;
+                if let Some(ref inj) = hc.block_inject {
+                    inj.matvec_batch(
+                        &self.ops, &self.stream, &ps.hc_normed, &ps.hc_inj_logits, batch,
+                    )?;
+                }
+            }
+        }
+        match &hc.up {
+            GpuLinear::Q4G64 { qs, scales, .. } => {
+                self.ops.hc_up_gated_mean_batch_q4g64_f32(
+                    &self.stream,
+                    qs, scales,
+                    &ps.hc_lowrank, &ps.hc_normed, &ps.block_in,
+                    batch, tc.hc_count as u32, tc.hidden_size as u32, tc.hc_lowrank as u32,
+                )?;
+            }
+            _ => bail!("Batch Prefill requires Q4_G64 Hyper-Connection up weights"),
+        }
+        Ok(())
+    }
+
+    fn run_prefill_chunk_40_layers(
+        &self,
+        batch: u32,
+        base_kv_pos: u32,
+        has_ple_layer: Option<usize>,
+        lookup_embed: bool,
+    ) -> Result<()> {
+        let tc = &self.config.text_config;
+        let hidden = tc.hidden_size as u32;
+        let hc_count = tc.hc_count as u32;
+        let eps = tc.rms_norm_eps as f32;
+        let ps = &self.prefill_scratch;
+
+        if lookup_embed {
+            self.ops.embed_lookup_bf16_to_f32(
+                &self.stream,
+                &self.embed_tokens,
+                &ps.token_ids,
+                &ps.block_in,
+                batch,
+                hidden,
+            )?;
+        }
+        self.ops.repeat_streams_batch_f32(
+            &self.stream,
+            &ps.block_in,
+            &ps.hc_streams,
+            batch,
+            hc_count,
+            hidden,
+        )?;
+
+        for layer_idx in 0..self.layers.len() {
+            if has_ple_layer == Some(layer_idx) {
+                let ple = self.layers[layer_idx].ple.as_ref().unwrap();
+                ple.key_proj
+                    .matvec_batch(&self.ops, &self.stream, &ps.ple_embed, &ps.ple_key, batch)?;
+                ple.value_proj
+                    .matvec_batch(&self.ops, &self.stream, &ps.ple_embed, &ps.ple_val, batch)?;
+                self.ops.rmsnorm_grouped_batch_f32_bf16w(
+                    &self.stream,
+                    &ps.ple_key, &ple.norm_key, &ps.ple_key_norm,
+                    batch, hc_count, hidden, eps, 1.0,
+                )?;
+                self.ops.rmsnorm_grouped_batch_f32_bf16w(
+                    &self.stream,
+                    &ps.hc_streams, &ple.norm_query, &ps.ple_query_norm,
+                    batch, hc_count, hidden, eps, 1.0,
+                )?;
+                self.ops.ple_gated_value_batch_f32(
+                    &self.stream,
+                    &ps.ple_key_norm, &ps.ple_query_norm, &ps.ple_val, &ps.ple_gated,
+                    batch, hc_count, hidden,
+                )?;
+                self.ops.rmsnorm_grouped_batch_f32_bf16w(
+                    &self.stream,
+                    &ps.ple_gated, &ple.norm_conv, &ps.ple_gated_norm,
+                    batch, hc_count, hidden, eps, 1.0,
+                )?;
+                self.ops.dilated_conv1d_batch_f32_bf16w(
+                    &self.stream,
+                    &ps.ple_gated_norm, &ple.conv_state, &ple.conv1d, &ps.ple_conv_out,
+                    batch, hc_count * hidden,
+                    tc.ple_conv_kernel_size as u32,
+                    tc.ngram_size as u32,
+                )?;
+                self.ops.vec_axpy_f32(
+                    &self.stream, &ps.hc_streams, &ps.ple_gated, 1.0, batch * hc_count * hidden,
+                )?;
+                self.ops.vec_axpy_f32(
+                    &self.stream, &ps.hc_streams, &ps.ple_conv_out, 1.0, batch * hc_count * hidden,
+                )?;
+            }
+
+            self.run_hc_pre_batch(&self.layers[layer_idx].attn_hc, batch)?;
+
+            match &self.layers[layer_idx].attn {
+                GpuAttnWeights::Linear { pool_idx, w } => {
+                    let conv_ch = (tc.linear_num_key_heads * tc.linear_key_head_dim * 2
+                        + tc.linear_num_value_heads * tc.linear_value_head_dim)
+                        as u32;
+                    if let (
+                        GpuLinear::Q4G64 { qs: qq, scales: qs, m: mq, k },
+                        GpuLinear::Q4G64 { qs: zq, scales: zs, m: mz, .. },
+                        GpuLinear::Q4G64 { qs: aq, scales: as_, m: ma, .. },
+                        GpuLinear::Q4G64 { qs: bq, scales: bs, m: mb, .. },
+                    ) = (&w.in_proj_qkv, &w.in_proj_z, &w.in_proj_a, &w.in_proj_b)
+                    {
+                        self.ops.lin_in_proj_qkvzab_batch_q4g64_f32(
+                            &self.stream,
+                            qq, qs, zq, zs, aq, as_, bq, bs,
+                            &ps.block_in,
+                            &ps.lin_qkv, &ps.lin_z, &ps.lin_a, &ps.lin_b,
+                            batch, *mq, *mz, *ma, *mb, *k,
+                        )?;
+                    } else {
+                        w.in_proj_qkv.matvec_batch(&self.ops, &self.stream, &ps.block_in, &ps.lin_qkv, batch)?;
+                        w.in_proj_z.matvec_batch(&self.ops, &self.stream, &ps.block_in, &ps.lin_z, batch)?;
+                        w.in_proj_a.matvec_batch(&self.ops, &self.stream, &ps.block_in, &ps.lin_a, batch)?;
+                        w.in_proj_b.matvec_batch(&self.ops, &self.stream, &ps.block_in, &ps.lin_b, batch)?;
+                    }
+
+                    self.ops.causal_conv1d_batch_f32_bf16w(
+                        &self.stream,
+                        &ps.lin_qkv,
+                        &self.linear_states.conv_states[*pool_idx],
+                        &w.conv1d,
+                        &ps.lin_conv_out,
+                        batch,
+                        conv_ch,
+                    )?;
+                    self.ops.deltanet_decay_beta_batch_f32(
+                        &self.stream,
+                        &ps.lin_a, &ps.lin_b, &w.a_log, &w.dt_bias,
+                        &ps.lin_decay, &ps.lin_beta,
+                        batch, tc.linear_num_value_heads as u32,
+                    )?;
+                    self.ops.gated_deltanet_rmsnorm_batch_f32(
+                        &self.stream,
+                        &ps.lin_conv_out, &ps.lin_decay, &ps.lin_beta,
+                        &ps.lin_z, &w.norm,
+                        &self.linear_states.ssm_states[*pool_idx],
+                        &ps.lin_norm_out,
+                        batch,
+                        tc.linear_num_key_heads as u32,
+                        tc.linear_num_value_heads as u32,
+                        eps,
+                    )?;
+                    w.out_proj.matvec_batch(
+                        &self.ops, &self.stream, &ps.lin_norm_out, &ps.block_out, batch,
+                    )?;
+                }
+                GpuAttnWeights::Full { pool_idx, w } => {
+                    let nqh = tc.num_attention_heads as u32;
+                    let nkvh = tc.num_key_value_heads as u32;
+                    let hd = tc.head_dim as u32;
+                    let rot_dim = ((tc.head_dim as f64) * tc.partial_rotary_factor).round() as u32;
+                    let theta = tc.rope_parameters.rope_theta as f32;
+
+                    w.q_proj.matvec_batch(&self.ops, &self.stream, &ps.block_in, &ps.full_q_and_gate, batch)?;
+                    self.ops.split_q_gate_f32(
+                        &self.stream, &ps.full_q_and_gate, &ps.full_q, &ps.full_gate, batch * nqh, hd,
+                    )?;
+                    w.k_proj.matvec_batch(&self.ops, &self.stream, &ps.block_in, &ps.full_k, batch)?;
+                    w.v_proj.matvec_batch(&self.ops, &self.stream, &ps.block_in, &ps.full_v, batch)?;
+
+                    self.ops.rmsnorm_grouped_f32_bf16w(
+                        &self.stream, &ps.full_q, &w.q_norm, &ps.full_q, batch * nqh, hd, false, eps, 1.0,
+                    )?;
+                    self.ops.rmsnorm_grouped_f32_bf16w(
+                        &self.stream, &ps.full_k, &w.k_norm, &ps.full_k, batch * nkvh, hd, false, eps, 1.0,
+                    )?;
+                    self.ops.mrope_interleaved_f32(
+                        &self.stream, &ps.full_q, &ps.pos_t, &ps.pos_h, &ps.pos_w,
+                        batch, nqh, hd, rot_dim,
+                        tc.rope_parameters.mrope_section[1] as u32,
+                        tc.rope_parameters.mrope_section[2] as u32,
+                        theta,
+                    )?;
+                    self.ops.mrope_interleaved_f32(
+                        &self.stream, &ps.full_k, &ps.pos_t, &ps.pos_h, &ps.pos_w,
+                        batch, nkvh, hd, rot_dim,
+                        tc.rope_parameters.mrope_section[1] as u32,
+                        tc.rope_parameters.mrope_section[2] as u32,
+                        theta,
+                    )?;
+                    self.ops.kv_cache_append_batch_f32(
+                        &self.stream, &ps.full_k, &ps.full_v,
+                        &self.kv_cache.k_caches[*pool_idx],
+                        &self.kv_cache.v_caches[*pool_idx],
+                        base_kv_pos, batch, nkvh * hd,
+                    )?;
+                    self.ops.gqa_causal_attn_batch_f32(
+                        &self.stream, &ps.full_q,
+                        &self.kv_cache.k_caches[*pool_idx],
+                        &self.kv_cache.v_caches[*pool_idx],
+                        &ps.full_attn_out,
+                        base_kv_pos, batch, nqh, nkvh, hd,
+                        1.0 / (hd as f32).sqrt(),
+                    )?;
+                    self.ops.mul_sigmoid_inplace_f32(
+                        &self.stream, &ps.full_attn_out, &ps.full_gate, batch * nqh * hd,
+                    )?;
+                    w.o_proj.matvec_batch(
+                        &self.ops, &self.stream, &ps.full_attn_out, &ps.block_out, batch,
+                    )?;
+                }
+            }
+
+            self.ops.hc_broadcast_inject_batch_f32(
+                &self.stream, &ps.hc_streams, &ps.block_out, &ps.hc_inj_logits, batch, hc_count, hidden,
+            )?;
+
+            self.run_hc_pre_batch(&self.layers[layer_idx].mlp_hc, batch)?;
+
+            let mlp = &self.layers[layer_idx].mlp;
+            mlp.router
+                .matvec_batch(&self.ops, &self.stream, &ps.block_in, &ps.router_logits, batch)?;
+            self.ops.moe_router_softmax_topk_f32(
+                &self.stream,
+                &ps.router_logits, &ps.topk_indices, &ps.topk_weights,
+                batch, tc.num_experts as u32, tc.num_experts_per_tok as u32, true,
+            )?;
+            match &mlp.experts {
+                GpuMoeExperts::Q4G64 { gu_qs, gu_scales, dn_qs, dn_scales } => {
+                    self.ops.moe_topk_gate_up_swiglu_batch_q4g64(
+                        &self.stream, gu_qs, gu_scales, &ps.block_in, &ps.topk_indices, &ps.moe_inter,
+                        batch, tc.num_experts_per_tok as u32, tc.moe_intermediate_size as u32, hidden,
+                    )?;
+                    self.ops.moe_topk_down_accum_batch_q4g64(
+                        &self.stream, dn_qs, dn_scales, &ps.moe_inter, &ps.topk_indices, &ps.topk_weights,
+                        &ps.block_out, batch, tc.num_experts_per_tok as u32, hidden, tc.moe_intermediate_size as u32,
+                    )?;
+                }
+                GpuMoeExperts::Bf16 { .. } => {
+                    bail!("Batch Prefill requires Q4_G64 MoE experts")
+                }
+            }
+
+            if let (
+                GpuLinear::Q4G64 { qs: gq, scales: gs, .. },
+                GpuLinear::Q4G64 { qs: uq, scales: us, .. },
+                GpuLinear::Q4G64 { qs: dq, scales: ds, .. },
+            ) = (&mlp.shared_gate, &mlp.shared_up, &mlp.shared_down)
+            {
+                self.ops.shared_gate_up_swiglu_batch_q4g64_f32(
+                    &self.stream, gq, gs, uq, us, &ps.block_in, &ps.shared_act_buf,
+                    batch, tc.shared_expert_intermediate_size as u32, hidden,
+                )?;
+                mlp.shared_expert_gate.matvec_batch(
+                    &self.ops, &self.stream, &ps.block_in, &ps.shared_scalar, batch,
+                )?;
+                self.ops.shared_down_add_gated_batch_q4g64_f32(
+                    &self.stream, dq, ds, &ps.shared_act_buf, &ps.shared_scalar, &ps.block_out,
+                    batch, hidden, tc.shared_expert_intermediate_size as u32,
+                )?;
+            } else {
+                bail!("Batch Prefill requires Q4_G64 shared_expert weights")
+            }
+
+            self.ops.hc_broadcast_inject_batch_f32(
+                &self.stream, &ps.hc_streams, &ps.block_out, &ps.hc_inj_logits, batch, hc_count, hidden,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Fast Batch-8 weight-sharing Prefill for a slice of text tokens (does not compute LM head;
+    /// caller runs `forward_token_greedy` on the final prompt token).
+    /// If `mtp_next_tokens` is provided (`len == tokens.len()`), populates MTP KV cache for every token.
+    pub fn forward_prefill_tokens(
+        &mut self,
+        tokens: &[u32],
+        mtp_next_tokens: Option<&[u32]>,
+    ) -> Result<()> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        let heads_per_ngram = self.config.text_config.heads_per_ngram;
+        let hc_bytes = self.config.text_config.hc_count * self.config.text_config.hidden_size * 4;
+
+        let mut offset = 0usize;
+        while offset < tokens.len() {
+            let chunk = &tokens[offset..(offset + PREFILL_MAX_B).min(tokens.len())];
+            let b = chunk.len();
+            let base_pos = self.seq_pos;
+
+            let mut has_ple_layer: Option<usize> = None;
+            for (li, layer) in self.layers.iter_mut().enumerate() {
+                if let Some(ref mut ple) = layer.ple {
+                    let mut ple_flat = Vec::with_capacity(b * self.config.text_config.ple_embed_dim);
+                    for &tok in chunk {
+                        ple_flat.extend_from_slice(&ple.lookup_embedding_f32(tok, heads_per_ngram));
+                    }
+                    self.prefill_scratch.ple_embed.copy_from_slice(&ple_flat)?;
+                    has_ple_layer = Some(li);
+                    break;
+                }
+            }
+
+            self.prefill_scratch.token_ids.copy_from_slice(chunk)?;
+            let rpos: Vec<i32> = (0..b)
+                .map(|i| (base_pos + i) as i32 + self.rope_pos_delta)
+                .collect();
+            self.prefill_scratch.pos_t.copy_from_slice(&rpos)?;
+            self.prefill_scratch.pos_h.copy_from_slice(&rpos)?;
+            self.prefill_scratch.pos_w.copy_from_slice(&rpos)?;
+
+            self.run_prefill_chunk_40_layers(b as u32, base_pos as u32, has_ple_layer, true)?;
+            self.seq_pos += b;
+            self.kv_cache.seq_len = self.seq_pos;
+
+            if let Some(next_all) = mtp_next_tokens
+                && self.mtp.is_some()
+            {
+                let next_chunk = &next_all[offset..offset + b];
+                self.stream.synchronize()?;
+                for (i, &ntok) in next_chunk.iter().enumerate() {
+                    self.hc_streams.copy_from_device_region(
+                        0,
+                        &self.prefill_scratch.hc_streams,
+                        i * hc_bytes,
+                        hc_bytes,
+                    )?;
+                    self.mtp_fill_kv_only(ntok, base_pos + i)?;
+                }
+            }
+            offset += b;
+        }
+        Ok(())
+    }
+
+    /// Fast Batch-8 weight-sharing Prefill for precomputed 3D M-RoPE visual embeddings (`[N, hidden]`).
+    pub fn forward_prefill_embeddings_3d(
+        &mut self,
+        embeds_flat: &[f32],
+        ple_token_id: u32,
+        pos_t: &[i32],
+        pos_h: &[i32],
+        pos_w: &[i32],
+        mtp_next_tokens: Option<&[u32]>,
+    ) -> Result<()> {
+        let n = pos_t.len();
+        if n == 0 {
+            return Ok(());
+        }
+        let hidden = self.config.text_config.hidden_size;
+        let heads_per_ngram = self.config.text_config.heads_per_ngram;
+        let hc_bytes = self.config.text_config.hc_count * hidden * 4;
+
+        let mut offset = 0usize;
+        while offset < n {
+            let end = (offset + PREFILL_MAX_B).min(n);
+            let b = end - offset;
+            let base_pos = self.seq_pos;
+
+            let mut has_ple_layer: Option<usize> = None;
+            for (li, layer) in self.layers.iter_mut().enumerate() {
+                if let Some(ref mut ple) = layer.ple {
+                    let mut ple_flat = Vec::with_capacity(b * self.config.text_config.ple_embed_dim);
+                    for _ in 0..b {
+                        ple_flat.extend_from_slice(&ple.lookup_embedding_f32(ple_token_id, heads_per_ngram));
+                    }
+                    self.prefill_scratch.ple_embed.copy_from_slice(&ple_flat)?;
+                    has_ple_layer = Some(li);
+                    break;
+                }
+            }
+
+            self.prefill_scratch
+                .block_in
+                .copy_from_slice(&embeds_flat[offset * hidden..end * hidden])?;
+            self.prefill_scratch.pos_t.copy_from_slice(&pos_t[offset..end])?;
+            self.prefill_scratch.pos_h.copy_from_slice(&pos_h[offset..end])?;
+            self.prefill_scratch.pos_w.copy_from_slice(&pos_w[offset..end])?;
+
+            self.run_prefill_chunk_40_layers(b as u32, base_pos as u32, has_ple_layer, false)?;
+            self.seq_pos += b;
+            self.kv_cache.seq_len = self.seq_pos;
+
+            if let Some(next_all) = mtp_next_tokens
+                && self.mtp.is_some()
+            {
+                let next_chunk = &next_all[offset..end];
+                self.stream.synchronize()?;
+                for (i, &ntok) in next_chunk.iter().enumerate() {
+                    self.hc_streams.copy_from_device_region(
+                        0,
+                        &self.prefill_scratch.hc_streams,
+                        i * hc_bytes,
+                        hc_bytes,
+                    )?;
+                    self.mtp_fill_kv_only(ntok, base_pos + i)?;
+                }
+            }
+            offset = end;
         }
         Ok(())
     }

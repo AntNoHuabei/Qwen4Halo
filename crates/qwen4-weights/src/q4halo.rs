@@ -318,6 +318,28 @@ impl Q4HaloFile {
         self.by_name.get(name).map(|&i| &self.manifest.tensors[i])
     }
 
+    /// Touch all 4 KB pages of the mmapped `.q4halo` file across 8 threads in parallel
+    /// to saturate NVMe read bandwidth before GPU upload.
+    pub fn prefetch_parallel(&self) {
+        let data: &[u8] = &self.mmap;
+        if data.len() < 4 * 1024 * 1024 {
+            return;
+        }
+        let n_threads = 8usize;
+        let chunk_size = data.len().div_ceil(n_threads);
+        std::thread::scope(|s| {
+            for chunk in data.chunks(chunk_size) {
+                s.spawn(move || {
+                    let mut acc = 0u8;
+                    for off in (0..chunk.len()).step_by(4096) {
+                        acc ^= unsafe { *chunk.get_unchecked(off) };
+                    }
+                    std::hint::black_box(acc);
+                });
+            }
+        });
+    }
+
     pub fn tensor_data(&self, name: &str) -> Result<&[u8], Q4HaloError> {
         let e = self
             .entry(name)

@@ -147,3 +147,105 @@ extern "C" __global__ void gated_deltanet_step_f32(
 
     out_all[(uint64_t)vh * v_dim + j] = out_j;
 }
+
+// Fused float4-vectorized Gated DeltaNet + Sigmoid-Gated RMSNorm in ONE Wave32 per v_head!
+// Uses 128-bit `float4` loads/stores on `state_s` (v_dim = 128 = 32 * float4 -> 100% coalesced!)
+// and computes the 128-dim RMSNorm + weight * sigmoid(z) directly in registers (zero global round-trip!).
+// Grid: (num_v_heads, 1, 1), Block: (32, 1, 1).
+extern "C" __global__ void gated_deltanet_rmsnorm_step_f32(
+    const float* __restrict__ mixed_qkv,   // [2*key_dim + val_dim]
+    const float* __restrict__ decay_all,   // [num_v_heads]
+    const float* __restrict__ beta_all,    // [num_v_heads]
+    const float* __restrict__ gate_z,      // [num_v_heads, 128]
+    const uint16_t* __restrict__ norm_w,   // [128] BF16
+    float* __restrict__ state_s,           // [num_v_heads, 128, 128] FP32
+    float* __restrict__ out_normed,        // [num_v_heads, 128]
+    uint32_t num_k_heads,
+    uint32_t num_v_heads,
+    float eps
+) {
+    uint32_t vh = blockIdx.x;
+    uint32_t lane = threadIdx.x; // 0..31 -> handles 4 consecutive v dims: [lane*4 .. lane*4+3]
+    if (vh >= num_v_heads || num_k_heads == 0u) return;
+
+    uint32_t kh = vh / (num_v_heads / num_k_heads);
+    uint64_t key_dim = (uint64_t)num_k_heads * 128u;
+    const float* q_ptr = mixed_qkv + (uint64_t)kh * 128u;
+    const float* k_ptr = mixed_qkv + key_dim + (uint64_t)kh * 128u;
+
+    __shared__ float s_q[128];
+    __shared__ float s_k[128];
+
+    float q_sq = 0.0f, k_sq = 0.0f;
+    for (uint32_t i = lane; i < 128u; i += 32u) {
+        float qv = q_ptr[i], kv = k_ptr[i];
+        s_q[i] = qv; s_k[i] = kv;
+        q_sq = fmaf(qv, qv, q_sq);
+        k_sq = fmaf(kv, kv, k_sq);
+    }
+    float inv_qn = rsqrtf(wave_reduce_sum(q_sq) + eps) * rsqrtf(128.0f);
+    float inv_kn = rsqrtf(wave_reduce_sum(k_sq) + eps);
+    for (uint32_t i = lane; i < 128u; i += 32u) {
+        s_q[i] *= inv_qn;
+        s_k[i] *= inv_kn;
+    }
+
+    float decay = decay_all[vh];
+    float beta = beta_all[vh];
+    const float4* v_f4 = reinterpret_cast<const float4*>(mixed_qkv + key_dim * 2u + (uint64_t)vh * 128u);
+    float4 v_val = v_f4[lane];
+
+    float4* s_head = reinterpret_cast<float4*>(state_s + (uint64_t)vh * 128u * 128u);
+
+    // Pass 1: v_pred (4 floats per lane, 128-bit float4 coalesced loads!)
+    float vp0 = 0.0f, vp1 = 0.0f, vp2 = 0.0f, vp3 = 0.0f;
+    #pragma unroll 4
+    for (uint32_t i = 0; i < 128u; ++i) {
+        float4 sv = s_head[i * 32u + lane];
+        float kd = s_k[i] * decay;
+        vp0 = fmaf(sv.x, kd, vp0);
+        vp1 = fmaf(sv.y, kd, vp1);
+        vp2 = fmaf(sv.z, kd, vp2);
+        vp3 = fmaf(sv.w, kd, vp3);
+    }
+    float d0 = beta * (v_val.x - vp0);
+    float d1 = beta * (v_val.y - vp1);
+    float d2 = beta * (v_val.z - vp2);
+    float d3 = beta * (v_val.w - vp3);
+
+    // Pass 2: update S and accumulate output
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    #pragma unroll 4
+    for (uint32_t i = 0; i < 128u; ++i) {
+        uint32_t idx = i * 32u + lane;
+        float4 sv = s_head[idx];
+        float ki = s_k[i];
+        float qi = s_q[i];
+        float4 sn;
+        sn.x = fmaf(ki, d0, sv.x * decay);
+        sn.y = fmaf(ki, d1, sv.y * decay);
+        sn.z = fmaf(ki, d2, sv.z * decay);
+        sn.w = fmaf(ki, d3, sv.w * decay);
+        s_head[idx] = sn;
+        o0 = fmaf(sn.x, qi, o0);
+        o1 = fmaf(sn.y, qi, o1);
+        o2 = fmaf(sn.z, qi, o2);
+        o3 = fmaf(sn.w, qi, o3);
+    }
+
+    // Fused 128-dim RMSNorm + BF16 weight + sigmoid(z) directly in registers!
+    float sq = o0 * o0 + o1 * o1 + o2 * o2 + o3 * o3;
+    float inv_rms = rsqrtf(wave_reduce_sum(sq) * (1.0f / 128.0f) + eps);
+
+    uint32_t base_j = lane * 4u;
+    const float4* z_f4 = reinterpret_cast<const float4*>(gate_z + (uint64_t)vh * 128u);
+    float4 zv = z_f4[lane];
+    float4 out4;
+    out4.x = o0 * inv_rms * bf16_to_f32(norm_w[base_j + 0u]) / (1.0f + expf(-zv.x));
+    out4.y = o1 * inv_rms * bf16_to_f32(norm_w[base_j + 1u]) / (1.0f + expf(-zv.y));
+    out4.z = o2 * inv_rms * bf16_to_f32(norm_w[base_j + 2u]) / (1.0f + expf(-zv.z));
+    out4.w = o3 * inv_rms * bf16_to_f32(norm_w[base_j + 3u]) / (1.0f + expf(-zv.w));
+
+    float4* dst_f4 = reinterpret_cast<float4*>(out_normed + (uint64_t)vh * 128u);
+    dst_f4[lane] = out4;
+}

@@ -289,14 +289,88 @@ impl ChatSession {
                 }
             };
 
-            for i in 0..steps.len() {
-                let is_last = i + 1 == steps.len();
-                match steps[i] {
+            // Execute all steps except the final token in Batch-8 weight-sharing chunks!
+            let total = steps.len();
+            let all_ple_toks: Vec<u32> = steps.iter().map(step_ple_tok).collect();
+            let mut idx = 0usize;
+            while idx + 1 < total {
+                match steps[idx] {
+                    PrefillStep::Text { rope_pos, .. } => {
+                        let mut end = idx;
+                        let mut toks = Vec::new();
+                        while end + 1 < total {
+                            if let PrefillStep::Text { tok, .. } = steps[end] {
+                                toks.push(tok);
+                                end += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        self.model.rope_pos_delta = rope_pos - (self.model.seq_pos as i32);
+                        let mtp_next = if use_mtp_spec {
+                            Some(&all_ple_toks[idx + 1..end + 1])
+                        } else {
+                            None
+                        };
+                        self.model.forward_prefill_tokens(&toks, mtp_next)?;
+                        idx = end;
+                    }
+                    PrefillStep::Vision { img_idx, .. } => {
+                        let mut end = idx;
+                        let mut pt = Vec::new();
+                        let mut ph = Vec::new();
+                        let mut pw = Vec::new();
+                        let mut start_tok = 0usize;
+                        while end + 1 < total {
+                            if let PrefillStep::Vision {
+                                img_idx: ii,
+                                tok_idx,
+                                pos_t,
+                                pos_h,
+                                pos_w,
+                            } = steps[end]
+                                && ii == img_idx
+                            {
+                                if end == idx {
+                                    start_tok = tok_idx;
+                                }
+                                pt.push(pos_t);
+                                ph.push(pos_h);
+                                pw.push(pos_w);
+                                end += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        let enc = &encoded_images[img_idx];
+                        let hdim = enc.out_hidden_size;
+                        let count = end - idx;
+                        let emb_slice = &enc.embeddings[start_tok * hdim..(start_tok + count) * hdim];
+                        let mtp_next = if use_mtp_spec {
+                            Some(&all_ple_toks[idx + 1..end + 1])
+                        } else {
+                            None
+                        };
+                        self.model.forward_prefill_embeddings_3d(
+                            emb_slice,
+                            image_token_id,
+                            &pt,
+                            &ph,
+                            &pw,
+                            mtp_next,
+                        )?;
+                        idx = end;
+                    }
+                }
+            }
+            // Final prompt token computes first greedy token / logits
+            if let Some(last_step) = steps.last() {
+                match *last_step {
                     PrefillStep::Text { tok, rope_pos } => {
                         self.model.rope_pos_delta = rope_pos - (self.model.seq_pos as i32);
-                        if is_last && params.temperature <= 0.0 {
+                        if params.temperature <= 0.0 {
                             first_greedy_tok = Some(self.model.forward_token_greedy(tok)?);
-                        } else if let Some(l) = self.model.forward_token(tok, is_last)? {
+                        } else if let Some(l) = self.model.forward_token(tok, true)? {
                             logits = l;
                         }
                     }
@@ -316,14 +390,11 @@ impl ChatSession {
                             pos_t,
                             pos_h,
                             pos_w,
-                            is_last,
+                            true,
                         )? {
                             logits = l;
                         }
                     }
-                }
-                if use_mtp_spec && !is_last {
-                    self.model.mtp_fill_kv_only(step_ple_tok(&steps[i + 1]), i)?;
                 }
             }
             // Lock final M-RoPE delta for subsequent text decode steps (compatible with HIP Graph + MTP!)
@@ -366,19 +437,23 @@ impl ChatSession {
             prompt_len = prompt_ids.len();
             cached_prefix_tokens = start_idx;
 
-            for i in start_idx..prompt_ids.len() {
-                let tok = prompt_ids[i];
-                let is_last = i + 1 == prompt_ids.len();
-                if is_last && params.temperature <= 0.0 {
-                    first_greedy_tok = Some(self.model.forward_token_greedy(tok)?);
-                } else if let Some(l) = self.model.forward_token(tok, is_last)? {
+            if start_idx + 1 < prompt_ids.len() {
+                let prefill_slice = &prompt_ids[start_idx..prompt_ids.len() - 1];
+                let mtp_next = if use_mtp_spec {
+                    Some(&prompt_ids[start_idx + 1..])
+                } else {
+                    None
+                };
+                self.model.forward_prefill_tokens(prefill_slice, mtp_next)?;
+                self.cached_tokens.extend_from_slice(prefill_slice);
+            }
+            if let Some(&last_tok) = prompt_ids.last() {
+                if params.temperature <= 0.0 {
+                    first_greedy_tok = Some(self.model.forward_token_greedy(last_tok)?);
+                } else if let Some(l) = self.model.forward_token(last_tok, true)? {
                     logits = l;
                 }
-                self.cached_tokens.push(tok);
-
-                if use_mtp_spec && !is_last {
-                    self.model.mtp_fill_kv_only(prompt_ids[i + 1], i)?;
-                }
+                self.cached_tokens.push(last_tok);
             }
         }
         let prefill_s = t_prefill.elapsed().as_secs_f64();

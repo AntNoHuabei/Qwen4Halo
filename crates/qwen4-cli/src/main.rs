@@ -657,16 +657,19 @@ fn main() -> Result<()> {
             let t_prefill = Instant::now();
             let mut first_greedy_tok: Option<u32> = None;
             let mut logits = Vec::new();
-            for (i, &tok) in prompt_ids.iter().enumerate() {
-                let is_last = i + 1 == prompt_ids.len();
-                if is_last && temperature <= 0.0 && !profile {
-                    first_greedy_tok = Some(model.forward_token_greedy(tok)?);
-                } else if let Some(l) = model.forward_token(tok, is_last)? {
+            if prompt_ids.len() > 1 {
+                let mtp_next = if check_mtp || use_mtp_spec {
+                    Some(&prompt_ids[1..])
+                } else {
+                    None
+                };
+                model.forward_prefill_tokens(&prompt_ids[..prompt_ids.len() - 1], mtp_next)?;
+            }
+            if let Some(&last_tok) = prompt_ids.last() {
+                if temperature <= 0.0 && !profile {
+                    first_greedy_tok = Some(model.forward_token_greedy(last_tok)?);
+                } else if let Some(l) = model.forward_token(last_tok, true)? {
                     logits = l;
-                }
-                if (check_mtp || use_mtp_spec) && !is_last {
-                    // Populate MTP KV cache for prompt tokens 0..N-1 (~0.03 ms/tok!)
-                    model.mtp_fill_kv_only(prompt_ids[i + 1], i)?;
                 }
             }
             let prefill_s = t_prefill.elapsed().as_secs_f64();

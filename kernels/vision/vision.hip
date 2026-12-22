@@ -15,11 +15,9 @@ __device__ __forceinline__ float wave_reduce_sum(float val) {
     return val;
 }
 
-// Batched Linear with BF16 weights + optional BF16 bias:
-//   Y[s, m] = sum_k X[s, k] * bf16(W[m, k]) + bf16(bias[m])
-// Each Wave32 computes 1 output element (s, m) using vectorized 128-bit uint4 BF16 loads
-// (8 BF16 weights per load).
-// Grid: ((m + 7) / 8, seq_len, 1), Block: (256, 1, 1).
+// Batched 4-token weight-sharing Linear with BF16 weights + optional BF16 bias:
+// Reads each BF16 weight ONCE and computes up to 4 sequence tokens simultaneously (4x less weight bandwidth!).
+// Grid: ((m + 7) / 8, (seq_len + 3) / 4, 1), Block: (256, 1, 1).
 extern "C" __global__ void vision_linear_bf16_f32(
     const float* __restrict__ x,          // [seq_len, k]
     const uint16_t* __restrict__ w_bf16,  // [m, k]
@@ -32,40 +30,67 @@ extern "C" __global__ void vision_linear_bf16_f32(
     uint32_t lane = threadIdx.x & 31u;
     uint32_t wave_in_block = threadIdx.x >> 5;
     uint32_t row = blockIdx.x * 8u + wave_in_block;
-    uint32_t s = blockIdx.y;
-    if (row >= m || s >= seq_len) return;
+    uint32_t s0 = blockIdx.y * 4u;
+    if (row >= m || s0 >= seq_len) return;
 
-    const float* x_row = x + (uint64_t)s * k;
+    uint32_t valid = (seq_len - s0 < 4u) ? (seq_len - s0) : 4u;
+    const float* x0 = x + (uint64_t)(s0 + 0u) * k;
+    const float* x1 = (valid > 1u) ? (x + (uint64_t)(s0 + 1u) * k) : x0;
+    const float* x2 = (valid > 2u) ? (x + (uint64_t)(s0 + 2u) * k) : x0;
+    const float* x3 = (valid > 3u) ? (x + (uint64_t)(s0 + 3u) * k) : x0;
+
     const uint16_t* w_row = w_bf16 + (uint64_t)row * k;
-
-    float acc = 0.0f;
-    uint32_t k_u4 = k >> 3; // 8 BF16 elements per uint4
+    uint32_t k_u4 = k >> 3;
     const uint4* w_u4 = reinterpret_cast<const uint4*>(w_row);
-    const float4* x_f4 = reinterpret_cast<const float4*>(x_row);
+    const float4* x0_f4 = reinterpret_cast<const float4*>(x0);
+    const float4* x1_f4 = reinterpret_cast<const float4*>(x1);
+    const float4* x2_f4 = reinterpret_cast<const float4*>(x2);
+    const float4* x3_f4 = reinterpret_cast<const float4*>(x3);
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
     for (uint32_t i = lane; i < k_u4; i += 32u) {
         uint4 wp = w_u4[i];
-        float4 a0 = x_f4[i * 2u];
-        float4 a1 = x_f4[i * 2u + 1u];
-        acc = fmaf(bf16_to_f32((uint16_t)(wp.x & 0xFFFFu)), a0.x, acc);
-        acc = fmaf(bf16_to_f32((uint16_t)(wp.x >> 16)),     a0.y, acc);
-        acc = fmaf(bf16_to_f32((uint16_t)(wp.y & 0xFFFFu)), a0.z, acc);
-        acc = fmaf(bf16_to_f32((uint16_t)(wp.y >> 16)),     a0.w, acc);
-        acc = fmaf(bf16_to_f32((uint16_t)(wp.z & 0xFFFFu)), a1.x, acc);
-        acc = fmaf(bf16_to_f32((uint16_t)(wp.z >> 16)),     a1.y, acc);
-        acc = fmaf(bf16_to_f32((uint16_t)(wp.w & 0xFFFFu)), a1.z, acc);
-        acc = fmaf(bf16_to_f32((uint16_t)(wp.w >> 16)),     a1.w, acc);
+        float w0 = bf16_to_f32((uint16_t)(wp.x & 0xFFFFu));
+        float w1 = bf16_to_f32((uint16_t)(wp.x >> 16));
+        float w2 = bf16_to_f32((uint16_t)(wp.y & 0xFFFFu));
+        float w3 = bf16_to_f32((uint16_t)(wp.y >> 16));
+        float w4 = bf16_to_f32((uint16_t)(wp.z & 0xFFFFu));
+        float w5 = bf16_to_f32((uint16_t)(wp.z >> 16));
+        float w6 = bf16_to_f32((uint16_t)(wp.w & 0xFFFFu));
+        float w7 = bf16_to_f32((uint16_t)(wp.w >> 16));
+
+        #define ACC_TOK(ACC, XF4) do { \
+            float4 a0 = XF4[i * 2u], a1 = XF4[i * 2u + 1u]; \
+            ACC = fmaf(w0, a0.x, ACC); ACC = fmaf(w1, a0.y, ACC); \
+            ACC = fmaf(w2, a0.z, ACC); ACC = fmaf(w3, a0.w, ACC); \
+            ACC = fmaf(w4, a1.x, ACC); ACC = fmaf(w5, a1.y, ACC); \
+            ACC = fmaf(w6, a1.z, ACC); ACC = fmaf(w7, a1.w, ACC); \
+        } while (0)
+
+        ACC_TOK(acc0, x0_f4);
+        ACC_TOK(acc1, x1_f4);
+        ACC_TOK(acc2, x2_f4);
+        ACC_TOK(acc3, x3_f4);
+        #undef ACC_TOK
     }
-    // Tail if k % 8 != 0
     for (uint32_t i = (k_u4 << 3) + lane; i < k; i += 32u) {
-        acc = fmaf(bf16_to_f32(w_row[i]), x_row[i], acc);
+        float w = bf16_to_f32(w_row[i]);
+        acc0 = fmaf(w, x0[i], acc0);
+        acc1 = fmaf(w, x1[i], acc1);
+        acc2 = fmaf(w, x2[i], acc2);
+        acc3 = fmaf(w, x3[i], acc3);
     }
 
-    acc = wave_reduce_sum(acc);
+    acc0 = wave_reduce_sum(acc0);
+    acc1 = wave_reduce_sum(acc1);
+    acc2 = wave_reduce_sum(acc2);
+    acc3 = wave_reduce_sum(acc3);
     if (lane == 0u) {
-        if (b_bf16 != nullptr) {
-            acc += bf16_to_f32(b_bf16[row]);
-        }
-        y[(uint64_t)s * m + row] = acc;
+        float bias = (b_bf16 != nullptr) ? bf16_to_f32(b_bf16[row]) : 0.0f;
+        y[(uint64_t)(s0 + 0u) * m + row] = acc0 + bias;
+        if (valid > 1u) y[(uint64_t)(s0 + 1u) * m + row] = acc1 + bias;
+        if (valid > 2u) y[(uint64_t)(s0 + 2u) * m + row] = acc2 + bias;
+        if (valid > 3u) y[(uint64_t)(s0 + 3u) * m + row] = acc3 + bias;
     }
 }
 
