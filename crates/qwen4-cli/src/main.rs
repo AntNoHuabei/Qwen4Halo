@@ -86,6 +86,12 @@ enum Commands {
         /// Print per-component GPU timing breakdown for a decode step
         #[arg(long)]
         profile: bool,
+        /// Measure 1-layer MTP Draft Head acceptance rate across generated tokens
+        #[arg(long)]
+        check_mtp: bool,
+        /// Enable 1-layer MTP Speculative Decoding (Batch-2 Verify HIP Graph, lossless greedy)
+        #[arg(long)]
+        mtp: bool,
     },
 }
 
@@ -519,6 +525,8 @@ fn main() -> Result<()> {
             max_seq_len,
             temperature,
             profile,
+            check_mtp,
+            mtp,
         } => {
             let t_load = Instant::now();
             let tokenizer = Qwen4Tokenizer::from_model_dir(&model_dir)?;
@@ -535,6 +543,13 @@ fn main() -> Result<()> {
             let prompt_ids = tokenizer.encode(&formatted, true);
             println!("Prompt tokens: {}", prompt_ids.len());
 
+            let use_mtp_spec = mtp && temperature <= 0.0 && !profile && model.mtp.is_some();
+            if mtp && !use_mtp_spec {
+                eprintln!(
+                    "Warning: --mtp requires greedy decoding (--temperature 0) and MTP weights in .q4halo; falling back to standard decode."
+                );
+            }
+
             let t_prefill = Instant::now();
             let mut first_greedy_tok: Option<u32> = None;
             let mut logits = Vec::new();
@@ -544,6 +559,10 @@ fn main() -> Result<()> {
                     first_greedy_tok = Some(model.forward_token_greedy(tok)?);
                 } else if let Some(l) = model.forward_token(tok, is_last)? {
                     logits = l;
+                }
+                if (check_mtp || use_mtp_spec) && !is_last {
+                    // Populate MTP KV cache for prompt tokens 0..N-1 (~0.03 ms/tok!)
+                    model.mtp_fill_kv_only(prompt_ids[i + 1], i)?;
                 }
             }
             let prefill_s = t_prefill.elapsed().as_secs_f64();
@@ -566,6 +585,11 @@ fn main() -> Result<()> {
             });
 
             let mut generated = Vec::new();
+            let mut mtp_hits = 0usize;
+            let mut mtp_total = 0usize;
+            let mut mtp_draft_s = 0.0f64;
+            let mut verify2_s = 0.0f64;
+            let mut commit_s = 0.0f64;
             print!("\nAssistant: ");
             io::stdout().flush()?;
 
@@ -574,21 +598,81 @@ fn main() -> Result<()> {
                 Some(t) => t,
                 None => sampler.sample(&mut logits, &generated),
             };
-            for step in 0..max_tokens {
-                if next_tok == tokenizer.eos_id || next_tok == tokenizer.pad_id {
-                    break;
-                }
-                generated.push(next_tok);
-                let piece = tokenizer.decode(&[next_tok]);
-                print!("{piece}");
-                io::stdout().flush()?;
+            if use_mtp_spec {
+                while generated.len() < max_tokens {
+                    if next_tok == tokenizer.eos_id || next_tok == tokenizer.pad_id {
+                        break;
+                    }
+                    generated.push(next_tok);
+                    print!("{}", tokenizer.decode(&[next_tok]));
+                    io::stdout().flush()?;
 
-                if step + 1 < max_tokens {
-                    if temperature <= 0.0 {
+                    if generated.len() >= max_tokens {
+                        break;
+                    }
+                    if generated.len() + 1 == max_tokens {
                         next_tok = model.forward_token_greedy(next_tok)?;
+                        continue;
+                    }
+
+                    let mtp_pos = model.seq_pos - 1;
+                    let t0 = Instant::now();
+                    let draft = model.mtp_draft_token(next_tok, mtp_pos)?.unwrap();
+                    mtp_draft_s += t0.elapsed().as_secs_f64();
+
+                    let t1 = Instant::now();
+                    let (v0, v1) = model.forward_verify2_greedy(next_tok, draft)?;
+                    verify2_s += t1.elapsed().as_secs_f64();
+
+                    mtp_total += 1;
+                    let accepted = v0 == draft;
+                    let t2 = Instant::now();
+                    model.commit_verify2_step(accepted, draft)?;
+                    commit_s += t2.elapsed().as_secs_f64();
+
+                    if accepted {
+                        mtp_hits += 1;
+                        if draft == tokenizer.eos_id || draft == tokenizer.pad_id {
+                            break;
+                        }
+                        generated.push(draft);
+                        print!("{}", tokenizer.decode(&[draft]));
+                        io::stdout().flush()?;
+                        next_tok = v1;
                     } else {
-                        logits = model.forward_token(next_tok, true)?.unwrap();
-                        next_tok = sampler.sample(&mut logits, &generated);
+                        next_tok = v0;
+                    }
+                }
+            } else {
+                for step in 0..max_tokens {
+                    if next_tok == tokenizer.eos_id || next_tok == tokenizer.pad_id {
+                        break;
+                    }
+                    generated.push(next_tok);
+                    let piece = tokenizer.decode(&[next_tok]);
+                    print!("{piece}");
+                    io::stdout().flush()?;
+
+                    let draft_opt = if check_mtp && step + 1 < max_tokens {
+                        let mtp_pos = model.seq_pos - 1;
+                        model.mtp_draft_token(next_tok, mtp_pos)?
+                    } else {
+                        None
+                    };
+
+                    if step + 1 < max_tokens {
+                        if temperature <= 0.0 {
+                            next_tok = model.forward_token_greedy(next_tok)?;
+                        } else {
+                            logits = model.forward_token(next_tok, true)?.unwrap();
+                            next_tok = sampler.sample(&mut logits, &generated);
+                        }
+                        if let Some(draft) = draft_opt {
+                            mtp_total += 1;
+                            if draft == next_tok {
+                                mtp_hits += 1;
+                            }
+                        }
                     }
                 }
             }
@@ -608,6 +692,24 @@ fn main() -> Result<()> {
                 decode_s,
                 decode_tps
             );
+            if (check_mtp || use_mtp_spec) && mtp_total > 0 {
+                println!(
+                    "MTP Draft Acceptance: {}/{} ({:.1}%, avg {:.2} tok/verify)",
+                    mtp_hits,
+                    mtp_total,
+                    (mtp_hits as f64 / mtp_total as f64) * 100.0,
+                    (mtp_total + mtp_hits) as f64 / mtp_total as f64
+                );
+                if use_mtp_spec {
+                    let n = mtp_total as f64;
+                    println!(
+                        "MTP Timing Breakdown: draft={:.2}ms | verify2={:.2}ms | commit={:.2}ms (per verify)",
+                        mtp_draft_s * 1e3 / n,
+                        verify2_s * 1e3 / n,
+                        commit_s * 1e3 / n
+                    );
+                }
+            }
             Ok(())
         }
     }

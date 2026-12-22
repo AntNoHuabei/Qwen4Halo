@@ -63,6 +63,8 @@ pub struct LinearAttentionStatePool {
     pub conv_kernel_dim: usize,
     pub ssm_states: Vec<DeviceBuffer>,
     pub conv_states: Vec<DeviceBuffer>,
+    pub ssm_backups: Vec<DeviceBuffer>,
+    pub conv_backups: Vec<DeviceBuffer>,
 }
 
 impl LinearAttentionStatePool {
@@ -80,13 +82,21 @@ impl LinearAttentionStatePool {
 
         let mut ssm_states = Vec::with_capacity(num_linear_layers);
         let mut conv_states = Vec::with_capacity(num_linear_layers);
+        let mut ssm_backups = Vec::with_capacity(num_linear_layers);
+        let mut conv_backups = Vec::with_capacity(num_linear_layers);
         for _ in 0..num_linear_layers {
             let s = rt.alloc_device(ssm_bytes)?;
             s.zero()?;
             let c = rt.alloc_device(conv_bytes)?;
             c.zero()?;
+            let sb = rt.alloc_device(ssm_bytes)?;
+            sb.zero()?;
+            let cb = rt.alloc_device(conv_bytes)?;
+            cb.zero()?;
             ssm_states.push(s);
             conv_states.push(c);
+            ssm_backups.push(sb);
+            conv_backups.push(cb);
         }
 
         Ok(Self {
@@ -98,7 +108,19 @@ impl LinearAttentionStatePool {
             conv_kernel_dim,
             ssm_states,
             conv_states,
+            ssm_backups,
+            conv_backups,
         })
+    }
+
+    pub fn restore_from_backup(&self) -> Result<()> {
+        for (dst, src) in self.ssm_states.iter().zip(self.ssm_backups.iter()) {
+            dst.copy_from_device(src)?;
+        }
+        for (dst, src) in self.conv_states.iter().zip(self.conv_backups.iter()) {
+            dst.copy_from_device(src)?;
+        }
+        Ok(())
     }
 
     pub fn reset(&self) -> Result<()> {

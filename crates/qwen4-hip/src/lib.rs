@@ -13,11 +13,13 @@ pub const ELEMENTWISE_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/e
 pub const HC_MISC_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hc_and_misc.hsaco"));
 pub const GEMV_BF16_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemv_bf16.hsaco"));
 pub const GEMV_QUANT_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemv_quant.hsaco"));
+pub const GEMV_BATCH2_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemv_batch2.hsaco"));
 pub const MOE_GEMV_BF16_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moe_gemv_bf16.hsaco"));
 pub const WMMA_GEMM_BF16_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wmma_gemm_bf16.hsaco"));
 pub const MROPE_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mrope.hsaco"));
 pub const LINEAR_ATTN_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/linear_attn.hsaco"));
 pub const FULL_ATTN_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/full_attn.hsaco"));
+pub const SPEC_ATTN2_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spec_attn2.hsaco"));
 
 #[derive(Debug, Clone)]
 pub struct DeviceInfo {
@@ -294,6 +296,44 @@ impl DeviceBuffer {
             )
         };
         self.copy_to_host_bytes(bytes)
+    }
+
+    pub fn copy_from_device(&self, src: &DeviceBuffer) -> Result<()> {
+        self.copy_from_device_region(0, src, 0, src.len)
+    }
+
+    pub fn copy_from_device_region(
+        &self,
+        dst_offset: usize,
+        src: &DeviceBuffer,
+        src_offset: usize,
+        bytes: usize,
+    ) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        assert!(
+            dst_offset + bytes <= self.len,
+            "copy_from_device_region: dst range {}..{} > {}",
+            dst_offset,
+            dst_offset + bytes,
+            self.len
+        );
+        assert!(
+            src_offset + bytes <= src.len,
+            "copy_from_device_region: src range {}..{} > {}",
+            src_offset,
+            src_offset + bytes,
+            src.len
+        );
+        unsafe {
+            let dst_p = (self.ptr as *mut u8).add(dst_offset) as *mut c_void;
+            let src_p = (src.ptr as *const u8).add(src_offset) as *const c_void;
+            self.api.check(
+                "hipMemcpy(D2D)",
+                (self.api.hipMemcpy)(dst_p, src_p, bytes, HIP_MEMCPY_DEVICE_TO_DEVICE),
+            )
+        }
     }
 }
 

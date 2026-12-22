@@ -86,6 +86,26 @@ impl GpuLinear {
         }
         Ok(())
     }
+
+    /// Batch-2 weight-sharing matrix-vector product: `x: [2, K] -> y: [2, M]`.
+    pub fn matvec2(
+        &self,
+        ops: &Qwen4Kernels,
+        stream: &HipStream,
+        x: &DeviceBuffer,
+        y: &DeviceBuffer,
+    ) -> Result<()> {
+        match self {
+            Self::Bf16 { w, m, k } => ops.gemv2_bf16_f32(stream, w, x, y, *m, *k)?,
+            Self::Q8G32 { qs, scales, m, k } => {
+                ops.gemv2_q8g32_f32(stream, qs, scales, x, y, *m, *k)?
+            }
+            Self::Q4G64 { qs, scales, m, k } => {
+                ops.gemv2_q4g64_f32(stream, qs, scales, x, y, *m, *k)?
+            }
+        }
+        Ok(())
+    }
 }
 
 /// GPU-resident 3D MoE experts tensor (`gate_up_proj` + `down_proj`).
@@ -257,6 +277,7 @@ pub struct GpuPleLayer {
     pub norm_conv: DeviceBuffer,
     pub conv1d: DeviceBuffer,
     pub conv_state: DeviceBuffer,
+    pub conv_backup: DeviceBuffer,
     pub multipliers: Vec<i64>,
     pub head_vocab_sizes: Vec<i64>,
     pub head_offsets: Vec<i64>,
@@ -266,6 +287,8 @@ pub struct GpuPleLayer {
     pub eos_id: u32,
     /// Last `ngram_size - 1` (= 2) token IDs for streaming decode
     pub token_history: [u32; 2],
+    /// Snapshot of `token_history` after token 0 in Batch-2 speculative verify
+    pub backup_token_history: [u32; 2],
 }
 
 impl GpuPleLayer {
@@ -283,6 +306,8 @@ impl GpuPleLayer {
 
         let conv_state = rt.alloc_device(hc_hidden * state_len * 4)?;
         conv_state.zero()?;
+        let conv_backup = rt.alloc_device(hc_hidden * state_len * 4)?;
+        conv_backup.zero()?;
 
         let multipliers = load_i64_vec(file, &format!("{p}.ple_embedding.layer_multipliers"))?;
         let head_vocab_sizes =
@@ -310,6 +335,7 @@ impl GpuPleLayer {
             norm_conv: load_raw_gpu(rt, file, &format!("{p}.norm_conv.weight"))?,
             conv1d: load_raw_gpu(rt, file, &format!("{p}.conv1d.weight"))?,
             conv_state,
+            conv_backup,
             multipliers,
             head_vocab_sizes,
             head_offsets,
@@ -318,12 +344,36 @@ impl GpuPleLayer {
             head_dim: tc.ple_embed_dim / ((tc.ngram_size - 1) * tc.heads_per_ngram),
             eos_id,
             token_history: [eos_id, eos_id],
+            backup_token_history: [eos_id, eos_id],
         })
     }
 
     pub fn reset(&mut self) -> Result<()> {
         self.conv_state.zero()?;
+        self.conv_backup.zero()?;
         self.token_history = [self.eos_id, self.eos_id];
+        self.backup_token_history = [self.eos_id, self.eos_id];
+        Ok(())
+    }
+
+    /// Lookup PLE embeddings for two consecutive tokens (`tok0`, `tok1`), saving `backup_token_history`
+    /// right after `tok0` so we can losslessly rollback if `tok1` is rejected.
+    pub fn lookup_embedding2_f32(
+        &mut self,
+        tok0: u32,
+        tok1: u32,
+        heads_per_ngram: usize,
+    ) -> Vec<f32> {
+        let mut v0 = self.lookup_embedding_f32(tok0, heads_per_ngram);
+        self.backup_token_history = self.token_history;
+        let v1 = self.lookup_embedding_f32(tok1, heads_per_ngram);
+        v0.extend_from_slice(&v1);
+        v0
+    }
+
+    pub fn restore_from_backup(&mut self) -> Result<()> {
+        self.conv_state.copy_from_device(&self.conv_backup)?;
+        self.token_history = self.backup_token_history;
         Ok(())
     }
 
@@ -392,6 +442,103 @@ impl GpuPleLayer {
     }
 }
 
+pub struct GpuMtpHead {
+    pub pre_fc_norm_embed: DeviceBuffer,  // [2048] BF16
+    pub pre_fc_norm_hidden: DeviceBuffer, // [8192] BF16
+    pub fc_embedding: GpuLinear,          // [2048, 2048]
+    pub fc_hidden: GpuLinear,             // [2048, 2048]
+    pub attn_hc: GpuHyperConnection,
+    pub attn: GpuFullAttnWeights,
+    pub mlp_hc: GpuHyperConnection,
+    pub mlp: GpuMoeWeights,
+    pub final_hc_mixer: GpuHyperConnection,
+    pub k_cache: DeviceBuffer,
+    pub v_cache: DeviceBuffer,
+    pub embed_norm_buf: DeviceBuffer,     // [2048]
+    pub embed_proj_buf: DeviceBuffer,     // [2048]
+    pub hidden_norm_buf: DeviceBuffer,    // [8192]
+    pub mtp_streams: DeviceBuffer,        // [8192]
+    pub mtp_graph: Option<HipGraphExec>,
+    pub mtp_kv_only_graph: Option<HipGraphExec>,
+    pub seq_pos: usize,
+}
+
+impl GpuMtpHead {
+    fn try_load(
+        rt: &HipRuntime,
+        file: &Q4HaloFile,
+        cfg: &Qwen4Config,
+        max_seq_len: usize,
+    ) -> Result<Option<Self>> {
+        if file.entry("mtp.fc_embedding.weight").is_none() {
+            return Ok(None);
+        }
+        let tc = &cfg.text_config;
+        let kv_bytes = max_seq_len * tc.num_key_value_heads * tc.head_dim * 4;
+        let hc_hidden = tc.hc_count * tc.hidden_size;
+
+        let lp = "mtp.layers.0";
+        let ap = format!("{lp}.self_attn");
+        let mp = format!("{lp}.mlp");
+
+        Ok(Some(Self {
+            pre_fc_norm_embed: load_raw_gpu(rt, file, "mtp.pre_fc_norm_embedding.weight")?,
+            pre_fc_norm_hidden: load_raw_gpu(rt, file, "mtp.pre_fc_norm_hidden.weight")?,
+            fc_embedding: GpuLinear::load_from_q4halo(rt, file, "mtp.fc_embedding.weight")?,
+            fc_hidden: GpuLinear::load_from_q4halo(rt, file, "mtp.fc_hidden.weight")?,
+            attn_hc: GpuHyperConnection::load(rt, file, &format!("{lp}.attn_hyper_connection"), true)?,
+            attn: GpuFullAttnWeights {
+                q_proj: GpuLinear::load_from_q4halo(rt, file, &format!("{ap}.q_proj.weight"))?,
+                k_proj: GpuLinear::load_from_q4halo(rt, file, &format!("{ap}.k_proj.weight"))?,
+                v_proj: GpuLinear::load_from_q4halo(rt, file, &format!("{ap}.v_proj.weight"))?,
+                o_proj: GpuLinear::load_from_q4halo(rt, file, &format!("{ap}.o_proj.weight"))?,
+                q_norm: load_raw_gpu(rt, file, &format!("{ap}.q_norm.weight"))?,
+                k_norm: load_raw_gpu(rt, file, &format!("{ap}.k_norm.weight"))?,
+            },
+            mlp_hc: GpuHyperConnection::load(rt, file, &format!("{lp}.mlp_hyper_connection"), true)?,
+            mlp: GpuMoeWeights {
+                router: GpuLinear::load_from_q4halo(rt, file, &format!("{mp}.gate.weight"))?,
+                experts: GpuMoeExperts::load_from_q4halo(
+                    rt,
+                    file,
+                    &format!("{mp}.experts.gate_up_proj"),
+                    &format!("{mp}.experts.down_proj"),
+                )?,
+                shared_gate: GpuLinear::load_from_q4halo(
+                    rt,
+                    file,
+                    &format!("{mp}.shared_expert.gate_proj.weight"),
+                )?,
+                shared_up: GpuLinear::load_from_q4halo(
+                    rt,
+                    file,
+                    &format!("{mp}.shared_expert.up_proj.weight"),
+                )?,
+                shared_down: GpuLinear::load_from_q4halo(
+                    rt,
+                    file,
+                    &format!("{mp}.shared_expert.down_proj.weight"),
+                )?,
+                shared_expert_gate: GpuLinear::load_from_q4halo(
+                    rt,
+                    file,
+                    &format!("{mp}.shared_expert_gate.weight"),
+                )?,
+            },
+            final_hc_mixer: GpuHyperConnection::load(rt, file, "mtp.hyper_connection_mixer", false)?,
+            k_cache: rt.alloc_device(kv_bytes)?,
+            v_cache: rt.alloc_device(kv_bytes)?,
+            embed_norm_buf: rt.alloc_device(tc.hidden_size * 4)?,
+            embed_proj_buf: rt.alloc_device(tc.hidden_size * 4)?,
+            hidden_norm_buf: rt.alloc_device(hc_hidden * 4)?,
+            mtp_streams: rt.alloc_device(hc_hidden * 4)?,
+            mtp_graph: None,
+            mtp_kv_only_graph: None,
+            seq_pos: 0,
+        }))
+    }
+}
+
 pub struct GpuDecoderLayer {
     pub attn_hc: GpuHyperConnection,
     pub attn: GpuAttnWeights,
@@ -411,6 +558,7 @@ pub struct Qwen4Model {
     pub layers: Vec<GpuDecoderLayer>,
     pub final_hc_mixer: GpuHyperConnection,
     pub lm_head: GpuLinear,
+    pub mtp: Option<GpuMtpHead>,
 
     pub kv_cache: FullAttentionKvCache,
     pub linear_states: LinearAttentionStatePool,
@@ -466,6 +614,50 @@ pub struct Qwen4Model {
     argmax_out_dev: DeviceBuffer,  // [1] u32
     /// Captured full-model decode HIP Graph (40 layers + LM Head + Argmax in 1 launch!)
     decode_graph: Option<HipGraphExec>,
+
+    // Batch-2 Speculative Verify scratchpad buffers (~4 MB total)
+    token_ids2_dev: DeviceBuffer,      // [2] u32
+    pos2_dev: DeviceBuffer,            // [2] i32
+    hc_streams2: DeviceBuffer,         // [2, 4, 2048]
+    hc_normed2: DeviceBuffer,          // [2, 4, 2048]
+    hc_lowrank2: DeviceBuffer,         // [2, 256]
+    hc_up_logits2: DeviceBuffer,       // [2, 4, 2048]
+    hc_inj_logits2: DeviceBuffer,      // [2, 4]
+    block_in2: DeviceBuffer,           // [2, 2048]
+    block_out2: DeviceBuffer,          // [2, 2048]
+    lin_qkv2: DeviceBuffer,            // [2, 8192]
+    lin_conv_out2: DeviceBuffer,       // [2, 8192]
+    lin_z2: DeviceBuffer,              // [2, 4096]
+    lin_a2: DeviceBuffer,              // [2, 32]
+    lin_b2: DeviceBuffer,              // [2, 32]
+    lin_decay2: DeviceBuffer,          // [2, 32]
+    lin_beta2: DeviceBuffer,           // [2, 32]
+    lin_attn_out2: DeviceBuffer,       // [2, 4096]
+    lin_norm_out2: DeviceBuffer,       // [2, 4096]
+    full_q_and_gate2: DeviceBuffer,    // [2, 8192]
+    full_q2: DeviceBuffer,             // [2, 4096]
+    full_gate2: DeviceBuffer,          // [2, 4096]
+    full_k2: DeviceBuffer,             // [2, 512]
+    full_v2: DeviceBuffer,             // [2, 512]
+    full_attn_out2: DeviceBuffer,      // [2, 4096]
+    router_logits2: DeviceBuffer,      // [2, 256]
+    topk_indices2: DeviceBuffer,       // [2, 8] i32
+    topk_weights2: DeviceBuffer,       // [2, 8] f32
+    moe_inter2: DeviceBuffer,          // [2, 8, 512]
+    shared_act_buf2: DeviceBuffer,     // [2, 512]
+    shared_scalar2: DeviceBuffer,      // [2]
+    ple_embed2: DeviceBuffer,          // [2, 2048]
+    ple_key2: DeviceBuffer,            // [2, 8192]
+    ple_key_norm2: DeviceBuffer,       // [2, 8192]
+    ple_query_norm2: DeviceBuffer,     // [2, 8192]
+    ple_val2: DeviceBuffer,            // [2, 2048]
+    ple_gated2: DeviceBuffer,          // [2, 8192]
+    ple_gated_norm2: DeviceBuffer,     // [2, 8192]
+    ple_conv_out2: DeviceBuffer,       // [2, 8192]
+    logits2_dev: DeviceBuffer,         // [2, 248320]
+    argmax2_out_dev: DeviceBuffer,     // [2] u32
+    /// Captured full-model Batch-2 Verify HIP Graph (40 layers + LM Head + Argmax2 in 1 launch!)
+    verify2_graph: Option<HipGraphExec>,
     pub seq_pos: usize,
 }
 
@@ -488,6 +680,7 @@ impl Qwen4Model {
         let final_hc_mixer =
             GpuHyperConnection::load(&rt, &file, "model.language_model.hyper_connection_mixer", false)?;
         let lm_head = GpuLinear::load_from_q4halo(&rt, &file, "lm_head.weight")?;
+        let mtp = GpuMtpHead::try_load(&rt, &file, &config, max_seq_len)?;
 
         let mut layers = Vec::with_capacity(tc.num_hidden_layers);
         let mut linear_idx = 0usize;
@@ -659,6 +852,7 @@ impl Qwen4Model {
             layers,
             final_hc_mixer,
             lm_head,
+            mtp,
             kv_cache,
             linear_states,
             token_id_dev: rt.alloc_device(4)?,
@@ -705,6 +899,47 @@ impl Qwen4Model {
             logits_dev: rt.alloc_device(vocab_size * 4)?,
             argmax_out_dev: rt.alloc_device(4)?,
             decode_graph: None,
+            token_ids2_dev: rt.alloc_device(2 * 4)?,
+            pos2_dev: rt.alloc_device(2 * 4)?,
+            hc_streams2: rt.alloc_device(2 * hc_hidden * 4)?,
+            hc_normed2: rt.alloc_device(2 * hc_hidden * 4)?,
+            hc_lowrank2: rt.alloc_device(2 * hc_lowrank * 4)?,
+            hc_up_logits2: rt.alloc_device(2 * hc_hidden * 4)?,
+            hc_inj_logits2: rt.alloc_device(2 * hc_count * 4)?,
+            block_in2: rt.alloc_device(2 * hidden_size * 4)?,
+            block_out2: rt.alloc_device(2 * hidden_size * 4)?,
+            lin_qkv2: rt.alloc_device(2 * conv_channels * 4)?,
+            lin_conv_out2: rt.alloc_device(2 * conv_channels * 4)?,
+            lin_z2: rt.alloc_device(2 * val_dim * 4)?,
+            lin_a2: rt.alloc_device(2 * lin_v_heads * 4)?,
+            lin_b2: rt.alloc_device(2 * lin_v_heads * 4)?,
+            lin_decay2: rt.alloc_device(2 * lin_v_heads * 4)?,
+            lin_beta2: rt.alloc_device(2 * lin_v_heads * 4)?,
+            lin_attn_out2: rt.alloc_device(2 * val_dim * 4)?,
+            lin_norm_out2: rt.alloc_device(2 * val_dim * 4)?,
+            full_q_and_gate2: rt.alloc_device(2 * q_dim * 2 * 4)?,
+            full_q2: rt.alloc_device(2 * q_dim * 4)?,
+            full_gate2: rt.alloc_device(2 * q_dim * 4)?,
+            full_k2: rt.alloc_device(2 * kv_dim * 4)?,
+            full_v2: rt.alloc_device(2 * kv_dim * 4)?,
+            full_attn_out2: rt.alloc_device(2 * q_dim * 4)?,
+            router_logits2: rt.alloc_device(2 * num_experts * 4)?,
+            topk_indices2: rt.alloc_device(2 * top_k * 4)?,
+            topk_weights2: rt.alloc_device(2 * top_k * 4)?,
+            moe_inter2: rt.alloc_device(2 * top_k * moe_inter * 4)?,
+            shared_act_buf2: rt.alloc_device(2 * shared_inter * 4)?,
+            shared_scalar2: rt.alloc_device(2 * 4)?,
+            ple_embed2: rt.alloc_device(2 * ple_embed_dim * 4)?,
+            ple_key2: rt.alloc_device(2 * hc_hidden * 4)?,
+            ple_key_norm2: rt.alloc_device(2 * hc_hidden * 4)?,
+            ple_query_norm2: rt.alloc_device(2 * hc_hidden * 4)?,
+            ple_val2: rt.alloc_device(2 * hidden_size * 4)?,
+            ple_gated2: rt.alloc_device(2 * hc_hidden * 4)?,
+            ple_gated_norm2: rt.alloc_device(2 * hc_hidden * 4)?,
+            ple_conv_out2: rt.alloc_device(2 * hc_hidden * 4)?,
+            logits2_dev: rt.alloc_device(2 * vocab_size * 4)?,
+            argmax2_out_dev: rt.alloc_device(2 * 4)?,
+            verify2_graph: None,
             seq_pos: 0,
         })
     }
@@ -717,16 +952,23 @@ impl Qwen4Model {
                 ple.reset()?;
             }
         }
+        if let Some(ref mut mtp) = self.mtp {
+            mtp.seq_pos = 0;
+        }
         self.seq_pos = 0;
         Ok(())
     }
 
     fn run_hc_pre(&self, hc: &GpuHyperConnection) -> Result<()> {
+        self.run_hc_pre_on(hc, &self.hc_streams)
+    }
+
+    fn run_hc_pre_on(&self, hc: &GpuHyperConnection, streams: &DeviceBuffer) -> Result<()> {
         let tc = &self.config.text_config;
         let eps = tc.rms_norm_eps as f32;
         self.ops.rmsnorm_grouped_f32_bf16w(
             &self.stream,
-            &self.hc_streams,
+            streams,
             &hc.hc_norm,
             &self.hc_normed,
             tc.hc_count as u32,
@@ -1298,6 +1540,895 @@ impl Qwen4Model {
         let mut next = [0u32; 1];
         self.argmax_out_dev.copy_to_slice(&mut next)?;
         Ok(next[0])
+    }
+
+    /// Enqueue the 1-layer MTP Draft Head onto `self.stream` using fixed device pointers
+    /// (safe for HIP Graph capture!). Reads `self.hc_streams`, `self.token_id_dev`, `self.pos_dev`.
+    fn enqueue_mtp_kernels(&self, kv_only: bool) -> Result<()> {
+        let mtp = self.mtp.as_ref().context("MTP weights not loaded")?;
+        let tc = &self.config.text_config;
+        let hidden = tc.hidden_size as u32;
+        let hc_count = tc.hc_count as u32;
+        let eps = tc.rms_norm_eps as f32;
+        let nqh = tc.num_attention_heads as u32;
+        let nkvh = tc.num_key_value_heads as u32;
+        let hd = tc.head_dim as u32;
+        let rot_dim = ((tc.head_dim as f64) * tc.partial_rotary_factor).round() as u32;
+        let theta = tc.mtp.as_ref().map(|m| m.rope_theta as f32).unwrap_or(10_000_000.0);
+
+        // 1. e_proj = fc_embedding(pre_fc_norm_embed(embed(next_token_id)))
+        self.ops.embed_lookup_bf16_to_f32(
+            &self.stream,
+            &self.embed_tokens,
+            &self.token_id_dev,
+            &self.block_in,
+            1,
+            hidden,
+        )?;
+        self.ops.rmsnorm_grouped_f32_bf16w(
+            &self.stream,
+            &self.block_in,
+            &mtp.pre_fc_norm_embed,
+            &mtp.embed_norm_buf,
+            1,
+            hidden,
+            false,
+            eps,
+            1.0,
+        )?;
+        mtp.fc_embedding
+            .matvec(&self.ops, &self.stream, &mtp.embed_norm_buf, &mtp.embed_proj_buf)?;
+
+        // 2. h_norm = pre_fc_norm_hidden(hc_streams) [4, 2048], then GPU-fused per-stream fc_hidden + e_proj
+        self.ops.rmsnorm_grouped_f32_bf16w(
+            &self.stream,
+            &self.hc_streams,
+            &mtp.pre_fc_norm_hidden,
+            &mtp.hidden_norm_buf,
+            hc_count,
+            hidden,
+            true,
+            eps,
+            1.0,
+        )?;
+        match &mtp.fc_hidden {
+            GpuLinear::Q4G64 { qs, scales, .. } => {
+                self.ops.mtp_fc_hidden_add_embed_q4g64_f32(
+                    &self.stream,
+                    qs,
+                    scales,
+                    &mtp.hidden_norm_buf,
+                    &mtp.embed_proj_buf,
+                    &mtp.mtp_streams,
+                    hc_count,
+                    hidden,
+                )?;
+            }
+            _ => bail!("GPU-fused MTP requires Q4_G64 fc_hidden (pack with --profile q4-ultra)"),
+        }
+
+        // 3. MTP Layer 0 Attention (if kv_only, stop right after kv_cache_append!)
+        self.run_hc_pre_on(&mtp.attn_hc, &mtp.mtp_streams)?;
+        let w = &mtp.attn;
+        w.k_proj
+            .matvec(&self.ops, &self.stream, &self.block_in, &self.full_k)?;
+        w.v_proj
+            .matvec(&self.ops, &self.stream, &self.block_in, &self.full_v)?;
+        self.ops.rmsnorm_grouped_f32_bf16w(
+            &self.stream,
+            &self.full_k,
+            &w.k_norm,
+            &self.full_k,
+            nkvh,
+            hd,
+            false,
+            eps,
+            1.0,
+        )?;
+        self.ops.mrope_interleaved_f32(
+            &self.stream,
+            &self.full_k,
+            &self.pos_dev,
+            &self.pos_dev,
+            &self.pos_dev,
+            1,
+            nkvh,
+            hd,
+            rot_dim,
+            tc.rope_parameters.mrope_section[1] as u32,
+            tc.rope_parameters.mrope_section[2] as u32,
+            theta,
+        )?;
+        self.ops.kv_cache_append_posptr_f32(
+            &self.stream,
+            &self.full_k,
+            &self.full_v,
+            &mtp.k_cache,
+            &mtp.v_cache,
+            &self.pos_dev,
+            nkvh * hd,
+        )?;
+
+        if kv_only {
+            return Ok(());
+        }
+
+        w.q_proj
+            .matvec(&self.ops, &self.stream, &self.block_in, &self.full_q_and_gate)?;
+        self.ops.split_q_gate_f32(
+            &self.stream,
+            &self.full_q_and_gate,
+            &self.full_q,
+            &self.full_gate,
+            nqh,
+            hd,
+        )?;
+        self.ops.rmsnorm_grouped_f32_bf16w(
+            &self.stream,
+            &self.full_q,
+            &w.q_norm,
+            &self.full_q,
+            nqh,
+            hd,
+            false,
+            eps,
+            1.0,
+        )?;
+        self.ops.mrope_interleaved_f32(
+            &self.stream,
+            &self.full_q,
+            &self.pos_dev,
+            &self.pos_dev,
+            &self.pos_dev,
+            1,
+            nqh,
+            hd,
+            rot_dim,
+            tc.rope_parameters.mrope_section[1] as u32,
+            tc.rope_parameters.mrope_section[2] as u32,
+            theta,
+        )?;
+        self.ops.gqa_decode_attn_posptr_f32(
+            &self.stream,
+            &self.full_q,
+            &mtp.k_cache,
+            &mtp.v_cache,
+            &self.full_attn_out,
+            &self.pos_dev,
+            nqh,
+            nkvh,
+            hd,
+            1.0 / (hd as f32).sqrt(),
+        )?;
+        self.ops.mul_sigmoid_inplace_f32(
+            &self.stream,
+            &self.full_attn_out,
+            &self.full_gate,
+            nqh * hd,
+        )?;
+        w.o_proj
+            .matvec(&self.ops, &self.stream, &self.full_attn_out, &self.block_out)?;
+        self.ops.hc_broadcast_inject_f32(
+            &self.stream,
+            &mtp.mtp_streams,
+            &self.block_out,
+            &self.hc_inj_logits,
+            hc_count,
+            hidden,
+        )?;
+
+        self.run_hc_pre_on(&mtp.mlp_hc, &mtp.mtp_streams)?;
+        let mlp = &mtp.mlp;
+        mlp.router
+            .matvec(&self.ops, &self.stream, &self.block_in, &self.router_logits)?;
+        self.ops.moe_router_softmax_topk_f32(
+            &self.stream,
+            &self.router_logits,
+            &self.topk_indices,
+            &self.topk_weights,
+            1,
+            tc.num_experts as u32,
+            tc.num_experts_per_tok as u32,
+            true,
+        )?;
+        match &mlp.experts {
+            GpuMoeExperts::Bf16 { gate_up, down } => {
+                self.ops.moe_topk_gate_up_swiglu_bf16(
+                    &self.stream,
+                    gate_up,
+                    &self.block_in,
+                    &self.topk_indices,
+                    &self.moe_inter,
+                    tc.num_experts_per_tok as u32,
+                    tc.moe_intermediate_size as u32,
+                    hidden,
+                )?;
+                self.ops.moe_topk_down_accum_bf16(
+                    &self.stream,
+                    down,
+                    &self.moe_inter,
+                    &self.topk_indices,
+                    &self.topk_weights,
+                    &self.block_out,
+                    tc.num_experts_per_tok as u32,
+                    hidden,
+                    tc.moe_intermediate_size as u32,
+                )?;
+            }
+            GpuMoeExperts::Q4G64 {
+                gu_qs,
+                gu_scales,
+                dn_qs,
+                dn_scales,
+            } => {
+                self.ops.moe_topk_gate_up_swiglu_q4g64(
+                    &self.stream,
+                    gu_qs,
+                    gu_scales,
+                    &self.block_in,
+                    &self.topk_indices,
+                    &self.moe_inter,
+                    tc.num_experts_per_tok as u32,
+                    tc.moe_intermediate_size as u32,
+                    hidden,
+                )?;
+                self.ops.moe_topk_down_accum_q4g64(
+                    &self.stream,
+                    dn_qs,
+                    dn_scales,
+                    &self.moe_inter,
+                    &self.topk_indices,
+                    &self.topk_weights,
+                    &self.block_out,
+                    tc.num_experts_per_tok as u32,
+                    hidden,
+                    tc.moe_intermediate_size as u32,
+                )?;
+            }
+        }
+        self.run_shared_expert(mlp)?;
+        self.ops.hc_broadcast_inject_f32(
+            &self.stream,
+            &mtp.mtp_streams,
+            &self.block_out,
+            &self.hc_inj_logits,
+            hc_count,
+            hidden,
+        )?;
+
+        self.run_hc_pre_on(&mtp.final_hc_mixer, &mtp.mtp_streams)?;
+        self.lm_head
+            .matvec(&self.ops, &self.stream, &self.block_in, &self.logits_dev)?;
+        self.ops.argmax_f32(
+            &self.stream,
+            &self.logits_dev,
+            &self.argmax_out_dev,
+            tc.vocab_size as u32,
+        )?;
+        Ok(())
+    }
+
+    /// Run the 1-layer MTP Draft Head (captured as a HIP Graph!) using `self.hc_streams`
+    /// and `next_token_id` to draft the following token in <1.8 ms.
+    pub fn mtp_draft_token(&mut self, next_token_id: u32, mtp_pos: usize) -> Result<Option<u32>> {
+        if self.mtp.is_none() {
+            return Ok(None);
+        }
+        self.token_id_dev.copy_from_slice(&[next_token_id])?;
+        self.pos_dev.copy_from_slice(&[mtp_pos as i32])?;
+
+        if self.mtp.as_ref().unwrap().mtp_graph.is_none() {
+            self.stream.synchronize()?;
+            self.stream.begin_capture()?;
+            self.enqueue_mtp_kernels(false)?;
+            let g = self.stream.end_capture()?;
+            self.mtp.as_mut().unwrap().mtp_graph = Some(g);
+        }
+
+        self.mtp
+            .as_ref()
+            .unwrap()
+            .mtp_graph
+            .as_ref()
+            .unwrap()
+            .launch(&self.stream)?;
+        self.stream.synchronize()?;
+        self.mtp.as_mut().unwrap().seq_pos = mtp_pos + 1;
+
+        let mut draft = [0u32; 1];
+        self.argmax_out_dev.copy_to_slice(&mut draft)?;
+        Ok(Some(draft[0]))
+    }
+
+    /// Lightweight (~0.03 ms) MTP KV-cache fill for a skipped position during Prefill or after
+    /// a 2-token speculative accept. Only computes K/V projections and appends to MTP KV cache.
+    pub fn mtp_fill_kv_only(&mut self, next_token_id: u32, mtp_pos: usize) -> Result<()> {
+        if self.mtp.is_none() {
+            return Ok(());
+        }
+        self.token_id_dev.copy_from_slice(&[next_token_id])?;
+        self.pos_dev.copy_from_slice(&[mtp_pos as i32])?;
+
+        if self.mtp.as_ref().unwrap().mtp_kv_only_graph.is_none() {
+            self.stream.synchronize()?;
+            self.stream.begin_capture()?;
+            self.enqueue_mtp_kernels(true)?;
+            let g = self.stream.end_capture()?;
+            self.mtp.as_mut().unwrap().mtp_kv_only_graph = Some(g);
+        }
+
+        self.mtp
+            .as_ref()
+            .unwrap()
+            .mtp_kv_only_graph
+            .as_ref()
+            .unwrap()
+            .launch(&self.stream)?;
+        self.mtp.as_mut().unwrap().seq_pos = mtp_pos + 1;
+        Ok(())
+    }
+
+    // ==================== Batch-2 Speculative Verify (Full 40-Layer HIP Graph) ====================
+
+    fn run_hc_pre2(&self, hc: &GpuHyperConnection) -> Result<()> {
+        let tc = &self.config.text_config;
+        let eps = tc.rms_norm_eps as f32;
+        self.ops.rmsnorm_grouped2_f32_bf16w(
+            &self.stream,
+            &self.hc_streams2,
+            &hc.hc_norm,
+            &self.hc_normed2,
+            tc.hc_count as u32,
+            tc.hidden_size as u32,
+            eps,
+            1.0,
+        )?;
+        match &hc.down {
+            GpuLinear::Q4G64 { qs, scales, m, k } => {
+                self.ops.gemv2_q4g64_silu_scale_f32(
+                    &self.stream,
+                    qs,
+                    scales,
+                    &self.hc_normed2,
+                    &self.hc_lowrank2,
+                    *m,
+                    *k,
+                    1.0 / (tc.hc_count as f32),
+                )?;
+            }
+            _ => {
+                hc.down
+                    .matvec2(&self.ops, &self.stream, &self.hc_normed2, &self.hc_lowrank2)?;
+                self.ops.silu_div_inplace_f32(
+                    &self.stream,
+                    &self.hc_lowrank2,
+                    1.0 / (tc.hc_count as f32),
+                    (2 * tc.hc_lowrank) as u32,
+                )?;
+            }
+        }
+        match &hc.up {
+            GpuLinear::Q4G64 { qs, scales, .. } => {
+                self.ops.hc_up_gated_mean2_q4g64_f32(
+                    &self.stream,
+                    qs,
+                    scales,
+                    &self.hc_lowrank2,
+                    &self.hc_normed2,
+                    &self.block_in2,
+                    tc.hc_count as u32,
+                    tc.hidden_size as u32,
+                    tc.hc_lowrank as u32,
+                )?;
+            }
+            _ => {
+                hc.up.matvec2(
+                    &self.ops,
+                    &self.stream,
+                    &self.hc_lowrank2,
+                    &self.hc_up_logits2,
+                )?;
+                self.ops.hc_gated_mean2_f32(
+                    &self.stream,
+                    &self.hc_normed2,
+                    &self.hc_up_logits2,
+                    &self.block_in2,
+                    tc.hc_count as u32,
+                    tc.hidden_size as u32,
+                )?;
+            }
+        }
+        if let Some(ref inj) = hc.block_inject {
+            inj.matvec2(
+                &self.ops,
+                &self.stream,
+                &self.hc_normed2,
+                &self.hc_inj_logits2,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn run_shared_expert2(&self, mlp: &GpuMoeWeights) -> Result<()> {
+        let tc = &self.config.text_config;
+        let hidden = tc.hidden_size as u32;
+        let inter = tc.shared_expert_intermediate_size as u32;
+
+        if let (
+            GpuLinear::Q4G64 {
+                qs: gq, scales: gs, ..
+            },
+            GpuLinear::Q4G64 {
+                qs: uq, scales: us, ..
+            },
+            GpuLinear::Q4G64 {
+                qs: dq, scales: ds, ..
+            },
+        ) = (&mlp.shared_gate, &mlp.shared_up, &mlp.shared_down)
+        {
+            self.ops.shared_gate_up_swiglu2_q4g64_f32(
+                &self.stream,
+                gq,
+                gs,
+                uq,
+                us,
+                &self.block_in2,
+                &self.shared_act_buf2,
+                inter,
+                hidden,
+            )?;
+            mlp.shared_expert_gate.matvec2(
+                &self.ops,
+                &self.stream,
+                &self.block_in2,
+                &self.shared_scalar2,
+            )?;
+            self.ops.shared_down_add_gated2_q4g64_f32(
+                &self.stream,
+                dq,
+                ds,
+                &self.shared_act_buf2,
+                &self.shared_scalar2,
+                &self.block_out2,
+                hidden,
+                inter,
+            )?;
+            Ok(())
+        } else {
+            bail!("Batch-2 speculative verify requires Q4_G64 shared_expert weights")
+        }
+    }
+
+    fn enqueue_verify2_kernels(&self, has_ple_layer: Option<usize>) -> Result<()> {
+        let tc = &self.config.text_config;
+        let hidden = tc.hidden_size as u32;
+        let hc_count = tc.hc_count as u32;
+        let eps = tc.rms_norm_eps as f32;
+
+        // 1. Batch-2 embedding lookup -> repeat across 4 HC streams
+        self.ops.embed_lookup_bf16_to_f32(
+            &self.stream,
+            &self.embed_tokens,
+            &self.token_ids2_dev,
+            &self.block_in2,
+            2,
+            hidden,
+        )?;
+        self.ops.repeat_streams2_f32(
+            &self.stream,
+            &self.block_in2,
+            &self.hc_streams2,
+            hc_count,
+            hidden,
+        )?;
+
+        // 2. 40 Decoder layers (weight-sharing Batch-2 + state snapshot after token 0!)
+        for layer_idx in 0..self.layers.len() {
+            if has_ple_layer == Some(layer_idx) {
+                let ple = self.layers[layer_idx].ple.as_ref().unwrap();
+                ple.key_proj
+                    .matvec2(&self.ops, &self.stream, &self.ple_embed2, &self.ple_key2)?;
+                ple.value_proj
+                    .matvec2(&self.ops, &self.stream, &self.ple_embed2, &self.ple_val2)?;
+                self.ops.rmsnorm_grouped2_f32_bf16w(
+                    &self.stream,
+                    &self.ple_key2,
+                    &ple.norm_key,
+                    &self.ple_key_norm2,
+                    hc_count,
+                    hidden,
+                    eps,
+                    1.0,
+                )?;
+                self.ops.rmsnorm_grouped2_f32_bf16w(
+                    &self.stream,
+                    &self.hc_streams2,
+                    &ple.norm_query,
+                    &self.ple_query_norm2,
+                    hc_count,
+                    hidden,
+                    eps,
+                    1.0,
+                )?;
+                self.ops.ple_gated_value2_f32(
+                    &self.stream,
+                    &self.ple_key_norm2,
+                    &self.ple_query_norm2,
+                    &self.ple_val2,
+                    &self.ple_gated2,
+                    hc_count,
+                    hidden,
+                )?;
+                self.ops.rmsnorm_grouped2_f32_bf16w(
+                    &self.stream,
+                    &self.ple_gated2,
+                    &ple.norm_conv,
+                    &self.ple_gated_norm2,
+                    hc_count,
+                    hidden,
+                    eps,
+                    1.0,
+                )?;
+                self.ops.dilated_conv1d_step2_spec_f32_bf16w(
+                    &self.stream,
+                    &self.ple_gated_norm2,
+                    &ple.conv_state,
+                    &ple.conv_backup,
+                    &ple.conv1d,
+                    &self.ple_conv_out2,
+                    hc_count * hidden,
+                    tc.ple_conv_kernel_size as u32,
+                    tc.ngram_size as u32,
+                )?;
+                self.ops.vec_axpy_f32(
+                    &self.stream,
+                    &self.hc_streams2,
+                    &self.ple_gated2,
+                    1.0,
+                    2 * hc_count * hidden,
+                )?;
+                self.ops.vec_axpy_f32(
+                    &self.stream,
+                    &self.hc_streams2,
+                    &self.ple_conv_out2,
+                    1.0,
+                    2 * hc_count * hidden,
+                )?;
+            }
+
+            self.run_hc_pre2(&self.layers[layer_idx].attn_hc)?;
+
+            match &self.layers[layer_idx].attn {
+                GpuAttnWeights::Linear { pool_idx, w } => {
+                    let conv_ch = (tc.linear_num_key_heads * tc.linear_key_head_dim * 2
+                        + tc.linear_num_value_heads * tc.linear_value_head_dim)
+                        as u32;
+                    w.in_proj_qkv
+                        .matvec2(&self.ops, &self.stream, &self.block_in2, &self.lin_qkv2)?;
+                    w.in_proj_z
+                        .matvec2(&self.ops, &self.stream, &self.block_in2, &self.lin_z2)?;
+                    w.in_proj_a
+                        .matvec2(&self.ops, &self.stream, &self.block_in2, &self.lin_a2)?;
+                    w.in_proj_b
+                        .matvec2(&self.ops, &self.stream, &self.block_in2, &self.lin_b2)?;
+
+                    self.ops.causal_conv1d_step2_spec_f32_bf16w(
+                        &self.stream,
+                        &self.lin_qkv2,
+                        &self.linear_states.conv_states[*pool_idx],
+                        &self.linear_states.conv_backups[*pool_idx],
+                        &w.conv1d,
+                        &self.lin_conv_out2,
+                        conv_ch,
+                        tc.linear_conv_kernel_dim as u32,
+                    )?;
+                    self.ops.deltanet_decay_beta2_f32(
+                        &self.stream,
+                        &self.lin_a2,
+                        &self.lin_b2,
+                        &w.a_log,
+                        &w.dt_bias,
+                        &self.lin_decay2,
+                        &self.lin_beta2,
+                        tc.linear_num_value_heads as u32,
+                    )?;
+                    self.ops.gated_deltanet_step2_spec_f32(
+                        &self.stream,
+                        &self.lin_conv_out2,
+                        &self.lin_decay2,
+                        &self.lin_beta2,
+                        &self.linear_states.ssm_states[*pool_idx],
+                        &self.linear_states.ssm_backups[*pool_idx],
+                        &self.lin_attn_out2,
+                        tc.linear_num_key_heads as u32,
+                        tc.linear_num_value_heads as u32,
+                        tc.linear_key_head_dim as u32,
+                        tc.linear_value_head_dim as u32,
+                        eps,
+                    )?;
+                    self.ops.rmsnorm_gated_sigmoid_f32_bf16w(
+                        &self.stream,
+                        &self.lin_attn_out2,
+                        &self.lin_z2,
+                        &w.norm,
+                        &self.lin_norm_out2,
+                        2 * tc.linear_num_value_heads as u32,
+                        tc.linear_value_head_dim as u32,
+                        eps,
+                    )?;
+                    w.out_proj.matvec2(
+                        &self.ops,
+                        &self.stream,
+                        &self.lin_norm_out2,
+                        &self.block_out2,
+                    )?;
+                }
+                GpuAttnWeights::Full { pool_idx, w } => {
+                    let nqh = tc.num_attention_heads as u32;
+                    let nkvh = tc.num_key_value_heads as u32;
+                    let hd = tc.head_dim as u32;
+                    let rot_dim = ((tc.head_dim as f64) * tc.partial_rotary_factor).round() as u32;
+                    let theta = tc.rope_parameters.rope_theta as f32;
+
+                    w.q_proj.matvec2(
+                        &self.ops,
+                        &self.stream,
+                        &self.block_in2,
+                        &self.full_q_and_gate2,
+                    )?;
+                    self.ops.split_q_gate_f32(
+                        &self.stream,
+                        &self.full_q_and_gate2,
+                        &self.full_q2,
+                        &self.full_gate2,
+                        2 * nqh,
+                        hd,
+                    )?;
+                    w.k_proj
+                        .matvec2(&self.ops, &self.stream, &self.block_in2, &self.full_k2)?;
+                    w.v_proj
+                        .matvec2(&self.ops, &self.stream, &self.block_in2, &self.full_v2)?;
+
+                    self.ops.rmsnorm_grouped_f32_bf16w(
+                        &self.stream,
+                        &self.full_q2,
+                        &w.q_norm,
+                        &self.full_q2,
+                        2 * nqh,
+                        hd,
+                        false,
+                        eps,
+                        1.0,
+                    )?;
+                    self.ops.rmsnorm_grouped_f32_bf16w(
+                        &self.stream,
+                        &self.full_k2,
+                        &w.k_norm,
+                        &self.full_k2,
+                        2 * nkvh,
+                        hd,
+                        false,
+                        eps,
+                        1.0,
+                    )?;
+
+                    self.ops.mrope_interleaved_f32(
+                        &self.stream,
+                        &self.full_q2,
+                        &self.pos2_dev,
+                        &self.pos2_dev,
+                        &self.pos2_dev,
+                        2,
+                        nqh,
+                        hd,
+                        rot_dim,
+                        tc.rope_parameters.mrope_section[1] as u32,
+                        tc.rope_parameters.mrope_section[2] as u32,
+                        theta,
+                    )?;
+                    self.ops.mrope_interleaved_f32(
+                        &self.stream,
+                        &self.full_k2,
+                        &self.pos2_dev,
+                        &self.pos2_dev,
+                        &self.pos2_dev,
+                        2,
+                        nkvh,
+                        hd,
+                        rot_dim,
+                        tc.rope_parameters.mrope_section[1] as u32,
+                        tc.rope_parameters.mrope_section[2] as u32,
+                        theta,
+                    )?;
+
+                    self.ops.kv_cache_append2_posptr_f32(
+                        &self.stream,
+                        &self.full_k2,
+                        &self.full_v2,
+                        &self.kv_cache.k_caches[*pool_idx],
+                        &self.kv_cache.v_caches[*pool_idx],
+                        &self.pos2_dev,
+                        nkvh * hd,
+                    )?;
+                    self.ops.gqa_decode_attn2_posptr_f32(
+                        &self.stream,
+                        &self.full_q2,
+                        &self.kv_cache.k_caches[*pool_idx],
+                        &self.kv_cache.v_caches[*pool_idx],
+                        &self.full_attn_out2,
+                        &self.pos2_dev,
+                        nqh,
+                        nkvh,
+                        hd,
+                        1.0 / (hd as f32).sqrt(),
+                    )?;
+                    self.ops.mul_sigmoid_inplace_f32(
+                        &self.stream,
+                        &self.full_attn_out2,
+                        &self.full_gate2,
+                        2 * nqh * hd,
+                    )?;
+                    w.o_proj.matvec2(
+                        &self.ops,
+                        &self.stream,
+                        &self.full_attn_out2,
+                        &self.block_out2,
+                    )?;
+                }
+            }
+
+            self.ops.hc_broadcast_inject2_f32(
+                &self.stream,
+                &self.hc_streams2,
+                &self.block_out2,
+                &self.hc_inj_logits2,
+                hc_count,
+                hidden,
+            )?;
+
+            self.run_hc_pre2(&self.layers[layer_idx].mlp_hc)?;
+
+            let mlp = &self.layers[layer_idx].mlp;
+            mlp.router
+                .matvec2(&self.ops, &self.stream, &self.block_in2, &self.router_logits2)?;
+            self.ops.moe_router_softmax_topk_f32(
+                &self.stream,
+                &self.router_logits2,
+                &self.topk_indices2,
+                &self.topk_weights2,
+                2,
+                tc.num_experts as u32,
+                tc.num_experts_per_tok as u32,
+                true,
+            )?;
+            match &mlp.experts {
+                GpuMoeExperts::Q4G64 {
+                    gu_qs,
+                    gu_scales,
+                    dn_qs,
+                    dn_scales,
+                } => {
+                    self.ops.moe_topk_gate_up_swiglu2_q4g64(
+                        &self.stream,
+                        gu_qs,
+                        gu_scales,
+                        &self.block_in2,
+                        &self.topk_indices2,
+                        &self.moe_inter2,
+                        tc.num_experts_per_tok as u32,
+                        tc.moe_intermediate_size as u32,
+                        hidden,
+                    )?;
+                    self.ops.moe_topk_down_accum2_q4g64(
+                        &self.stream,
+                        dn_qs,
+                        dn_scales,
+                        &self.moe_inter2,
+                        &self.topk_indices2,
+                        &self.topk_weights2,
+                        &self.block_out2,
+                        tc.num_experts_per_tok as u32,
+                        hidden,
+                        tc.moe_intermediate_size as u32,
+                    )?;
+                }
+                GpuMoeExperts::Bf16 { .. } => {
+                    bail!("Batch-2 speculative verify requires Q4_G64 MoE experts")
+                }
+            }
+
+            self.run_shared_expert2(mlp)?;
+
+            self.ops.hc_broadcast_inject2_f32(
+                &self.stream,
+                &self.hc_streams2,
+                &self.block_out2,
+                &self.hc_inj_logits2,
+                hc_count,
+                hidden,
+            )?;
+        }
+
+        self.run_hc_pre2(&self.final_hc_mixer)?;
+        self.lm_head
+            .matvec2(&self.ops, &self.stream, &self.block_in2, &self.logits2_dev)?;
+        self.ops.argmax2_f32(
+            &self.stream,
+            &self.logits2_dev,
+            &self.argmax2_out_dev,
+            tc.vocab_size as u32,
+        )?;
+        Ok(())
+    }
+
+    /// Execute Batch-2 weight-sharing speculative verification for `(tok0, draft)` in a single
+    /// captured HIP Graph launch. Returns `(v0, v1)` where:
+    /// - `v0` is the exact greedy prediction after `tok0`
+    /// - `v1` is the exact greedy prediction after `(tok0, draft)` (valid if `v0 == draft`)
+    ///
+    /// Caller MUST follow up with `commit_verify2_step(v0 == draft, draft)`.
+    pub fn forward_verify2_greedy(&mut self, tok0: u32, draft: u32) -> Result<(u32, u32)> {
+        let heads_per_ngram = self.config.text_config.heads_per_ngram;
+        let mut has_ple_layer: Option<usize> = None;
+        for (li, layer) in self.layers.iter_mut().enumerate() {
+            if let Some(ref mut ple) = layer.ple {
+                let ple_vec2 = ple.lookup_embedding2_f32(tok0, draft, heads_per_ngram);
+                self.ple_embed2.copy_from_slice(&ple_vec2)?;
+                has_ple_layer = Some(li);
+                break;
+            }
+        }
+        self.token_ids2_dev.copy_from_slice(&[tok0, draft])?;
+        let p = self.seq_pos as i32;
+        self.pos2_dev.copy_from_slice(&[p, p + 1])?;
+
+        if self.verify2_graph.is_none() {
+            self.stream.synchronize()?;
+            self.stream.begin_capture()?;
+            self.enqueue_verify2_kernels(has_ple_layer)?;
+            self.verify2_graph = Some(self.stream.end_capture()?);
+        }
+
+        self.verify2_graph.as_ref().unwrap().launch(&self.stream)?;
+        self.stream.synchronize()?;
+
+        let mut out = [0u32; 2];
+        self.argmax2_out_dev.copy_to_slice(&mut out)?;
+        Ok((out[0], out[1]))
+    }
+
+    /// Commit or rollback states after `forward_verify2_greedy(tok0, draft)`.
+    /// Also prepares `self.hc_streams` for the next `mtp_draft_token` call!
+    pub fn commit_verify2_step(&mut self, accepted: bool, draft_tok: u32) -> Result<()> {
+        let tc = &self.config.text_config;
+        let hc_bytes = tc.hc_count * tc.hidden_size * 4;
+        if accepted {
+            // Fill skipped MTP KV slot at `self.seq_pos` using tok0's hidden state & draft_tok (~0.03 ms)
+            if self.mtp.is_some() {
+                self.hc_streams
+                    .copy_from_device_region(0, &self.hc_streams2, 0, hc_bytes)?;
+                self.mtp_fill_kv_only(draft_tok, self.seq_pos)?;
+            }
+            // Copy tok1's hidden state into `self.hc_streams` for next MTP draft
+            self.hc_streams
+                .copy_from_device_region(0, &self.hc_streams2, hc_bytes, hc_bytes)?;
+            self.seq_pos += 2;
+            self.kv_cache.seq_len = self.seq_pos;
+        } else {
+            // Losslessly restore recurrent states (30x LinearAttn + Layer-1 PLE) to after tok0
+            self.linear_states.restore_from_backup()?;
+            for layer in &mut self.layers {
+                if let Some(ref mut ple) = layer.ple {
+                    ple.restore_from_backup()?;
+                }
+            }
+            // Copy tok0's hidden state into `self.hc_streams` for next MTP draft
+            self.hc_streams
+                .copy_from_device_region(0, &self.hc_streams2, 0, hc_bytes)?;
+            self.seq_pos += 1;
+            self.kv_cache.seq_len = self.seq_pos;
+        }
+        Ok(())
     }
 
     /// Profile a single decode step with HIP Events to pinpoint exact per-component latency (ms).

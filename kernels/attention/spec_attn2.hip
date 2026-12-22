@@ -1,0 +1,623 @@
+#include <hip/hip_runtime.h>
+#include <stdint.h>
+#include <math.h>
+
+__device__ __forceinline__ float bf16_to_f32(uint16_t bits) {
+    return __uint_as_float(((uint32_t)bits) << 16);
+}
+
+__device__ __forceinline__ float silu_f32(float x) {
+    return x / (1.0f + expf(-x));
+}
+
+__device__ __forceinline__ float sigmoid_f32(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+__device__ __forceinline__ float wave_reduce_sum(float val) {
+    val += __shfl_xor(val, 16, 32);
+    val += __shfl_xor(val, 8, 32);
+    val += __shfl_xor(val, 4, 32);
+    val += __shfl_xor(val, 2, 32);
+    val += __shfl_xor(val, 1, 32);
+    return val;
+}
+
+// Batch-2 causal Conv1d with snapshot of state after token 0 into `conv_backup` (for lossless rollback).
+// x_new: [2, channels], out: [2, channels], conv_state/conv_backup: [channels, kernel_dim - 1].
+extern "C" __global__ void causal_conv1d_step2_spec_f32_bf16w(
+    const float* __restrict__ x_new,
+    float* __restrict__ conv_state,
+    float* __restrict__ conv_backup,
+    const uint16_t* __restrict__ weight_bf16,
+    float* __restrict__ out,
+    uint32_t channels,
+    uint32_t kernel_dim
+) {
+    uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels || kernel_dim == 0u) return;
+
+    uint32_t state_len = kernel_dim - 1u;
+    float* st = conv_state + (uint64_t)c * state_len;
+    float* bk = conv_backup + (uint64_t)c * state_len;
+    const uint16_t* w = weight_bf16 + (uint64_t)c * kernel_dim;
+
+    // Load weights & state into registers (kernel_dim = 4)
+    float w0 = bf16_to_f32(w[0]);
+    float w1 = bf16_to_f32(w[1]);
+    float w2 = bf16_to_f32(w[2]);
+    float w3 = bf16_to_f32(w[3]);
+
+    float s0 = st[0], s1 = st[1], s2 = st[2];
+    float x0 = x_new[c];
+    float x1 = x_new[channels + c];
+
+    // Step 0
+    float a0 = fmaf(s0, w0, fmaf(s1, w1, fmaf(s2, w2, x0 * w3)));
+    out[c] = silu_f32(a0);
+    // Snapshot state after token 0: [s1, s2, x0]
+    bk[0] = s1;
+    bk[1] = s2;
+    bk[2] = x0;
+
+    // Step 1
+    float a1 = fmaf(s1, w0, fmaf(s2, w1, fmaf(x0, w2, x1 * w3)));
+    out[channels + c] = silu_f32(a1);
+    // Final state after token 1: [s2, x0, x1]
+    st[0] = s2;
+    st[1] = x0;
+    st[2] = x1;
+}
+
+// Batch-2 Gated DeltaNet FP32 recurrent update with zero-overhead snapshot of S_after_0 into `state_backup`!
+// Reads `state_s` once, computes token 0 -> writes S_after_0 to `state_backup`, computes token 1 -> writes S_after_1 to `state_s`.
+// Grid: (num_v_heads, v_dim/32, 1), Block: (32, 1, 1).
+extern "C" __global__ void gated_deltanet_step2_spec_f32(
+    const float* __restrict__ mixed_qkv, // [2, 2*key_dim + value_dim]
+    const float* __restrict__ decay_all, // [2, num_v_heads]
+    const float* __restrict__ beta_all,  // [2, num_v_heads]
+    float* __restrict__ state_s,         // [num_v_heads, k_dim, v_dim]
+    float* __restrict__ state_backup,    // [num_v_heads, k_dim, v_dim]
+    float* __restrict__ out_all,         // [2, num_v_heads, v_dim]
+    uint32_t num_k_heads,
+    uint32_t num_v_heads,
+    uint32_t k_dim,
+    uint32_t v_dim,
+    float eps
+) {
+    uint32_t vh = blockIdx.x;
+    uint32_t v_tile = blockIdx.y;
+    uint32_t lane = threadIdx.x;
+    if (vh >= num_v_heads || num_k_heads == 0u) return;
+
+    uint32_t kh = vh / (num_v_heads / num_k_heads);
+    uint64_t key_dim = (uint64_t)num_k_heads * k_dim;
+    uint64_t val_dim = (uint64_t)num_v_heads * v_dim;
+    uint64_t qkv_stride = key_dim * 2u + val_dim;
+
+    __shared__ float s_q0[128], s_k0[128];
+    __shared__ float s_q1[128], s_k1[128];
+
+    float q_scale = rsqrtf((float)k_dim);
+
+    // Load & L2-normalize Q0, K0, Q1, K1
+    const float* q0_ptr = mixed_qkv + (uint64_t)kh * k_dim;
+    const float* k0_ptr = mixed_qkv + key_dim + (uint64_t)kh * k_dim;
+    const float* q1_ptr = mixed_qkv + qkv_stride + (uint64_t)kh * k_dim;
+    const float* k1_ptr = mixed_qkv + qkv_stride + key_dim + (uint64_t)kh * k_dim;
+
+    float q0_sq = 0.0f, k0_sq = 0.0f, q1_sq = 0.0f, k1_sq = 0.0f;
+    for (uint32_t i = lane; i < k_dim; i += 32u) {
+        float q0 = q0_ptr[i], k0 = k0_ptr[i], q1 = q1_ptr[i], k1 = k1_ptr[i];
+        s_q0[i] = q0; s_k0[i] = k0; s_q1[i] = q1; s_k1[i] = k1;
+        q0_sq = fmaf(q0, q0, q0_sq); k0_sq = fmaf(k0, k0, k0_sq);
+        q1_sq = fmaf(q1, q1, q1_sq); k1_sq = fmaf(k1, k1, k1_sq);
+    }
+    float iq0 = rsqrtf(wave_reduce_sum(q0_sq) + eps) * q_scale;
+    float ik0 = rsqrtf(wave_reduce_sum(k0_sq) + eps);
+    float iq1 = rsqrtf(wave_reduce_sum(q1_sq) + eps) * q_scale;
+    float ik1 = rsqrtf(wave_reduce_sum(k1_sq) + eps);
+    for (uint32_t i = lane; i < k_dim; i += 32u) {
+        s_q0[i] *= iq0; s_k0[i] *= ik0;
+        s_q1[i] *= iq1; s_k1[i] *= ik1;
+    }
+
+    uint32_t j = v_tile * 32u + lane;
+    if (j >= v_dim) return;
+
+    float d0 = decay_all[vh], b0 = beta_all[vh];
+    float d1 = decay_all[num_v_heads + vh], b1 = beta_all[num_v_heads + vh];
+    float v0 = mixed_qkv[key_dim * 2u + (uint64_t)vh * v_dim + j];
+    float v1 = mixed_qkv[qkv_stride + key_dim * 2u + (uint64_t)vh * v_dim + j];
+
+    float* s_head = state_s + (uint64_t)vh * k_dim * v_dim;
+    float* b_head = state_backup + (uint64_t)vh * k_dim * v_dim;
+
+    // Pass 1 (Token 0): v_pred0 = sum_i (d0 * S[i,j]) * k0[i]
+    float vp0 = 0.0f;
+    #pragma unroll 4
+    for (uint32_t i = 0; i < k_dim; ++i) {
+        vp0 = fmaf(s_head[(uint64_t)i * v_dim + j] * d0, s_k0[i], vp0);
+    }
+    float delta0 = b0 * (v0 - vp0);
+
+    // Pass 2 (Token 0 write backup + Token 1 v_pred1 fused!):
+    // Computes S_after_0, saves it to b_head, accumulates out0 AND vp1 in a single pass!
+    float out0 = 0.0f;
+    float vp1 = 0.0f;
+    #pragma unroll 4
+    for (uint32_t i = 0; i < k_dim; ++i) {
+        uint64_t idx = (uint64_t)i * v_dim + j;
+        float s_mid = fmaf(s_k0[i], delta0, s_head[idx] * d0);
+        b_head[idx] = s_mid;
+        out0 = fmaf(s_mid, s_q0[i], out0);
+        vp1 = fmaf(s_mid * d1, s_k1[i], vp1);
+    }
+    float delta1 = b1 * (v1 - vp1);
+
+    // Pass 3 (Token 1 write final S_after_1 + out1):
+    float out1 = 0.0f;
+    #pragma unroll 4
+    for (uint32_t i = 0; i < k_dim; ++i) {
+        uint64_t idx = (uint64_t)i * v_dim + j;
+        float s_fin = fmaf(s_k1[i], delta1, b_head[idx] * d1);
+        s_head[idx] = s_fin;
+        out1 = fmaf(s_fin, s_q1[i], out1);
+    }
+
+    out_all[(uint64_t)vh * v_dim + j] = out0;
+    out_all[val_dim + (uint64_t)vh * v_dim + j] = out1;
+}
+
+// Batch-2 causal KV append at pos and pos+1 (reads pos from pos_ptr[0]).
+extern "C" __global__ void kv_cache_append2_posptr_f32(
+    const float* __restrict__ k_new, // [2, kv_dim]
+    const float* __restrict__ v_new, // [2, kv_dim]
+    float* __restrict__ k_cache,
+    float* __restrict__ v_cache,
+    const int32_t* __restrict__ pos_ptr,
+    uint32_t kv_dim
+) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= kv_dim) return;
+    uint32_t pos = (uint32_t)pos_ptr[0];
+    uint64_t dst0 = (uint64_t)pos * kv_dim + i;
+    uint64_t dst1 = (uint64_t)(pos + 1u) * kv_dim + i;
+    k_cache[dst0] = k_new[i];
+    v_cache[dst0] = v_new[i];
+    k_cache[dst1] = k_new[kv_dim + i];
+    v_cache[dst1] = v_new[kv_dim + i];
+}
+
+// Batch-2 causal GQA Decode Attention:
+//   tok = 0 attends to [0 ..= pos]
+//   tok = 1 attends to [0 ..= pos + 1]
+// Grid: (num_q_heads, 2, 1), Block: (head_dim=256, 1, 1).
+extern "C" __global__ void gqa_decode_attn2_posptr_f32(
+    const float* __restrict__ q,       // [2, num_q_heads, head_dim]
+    const float* __restrict__ k_cache,
+    const float* __restrict__ v_cache,
+    float* __restrict__ out,           // [2, num_q_heads, head_dim]
+    const int32_t* __restrict__ pos_ptr,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t head_dim,
+    float attn_scale
+) {
+    uint32_t qh = blockIdx.x;
+    uint32_t tok = blockIdx.y; // 0 or 1
+    uint32_t d = threadIdx.x;
+    if (qh >= num_q_heads || tok >= 2u || num_kv_heads == 0u) return;
+
+    uint32_t seq_len = (uint32_t)(pos_ptr[0] + 1 + (int32_t)tok);
+    uint32_t lane = d & 31u;
+    uint32_t wave = d >> 5;
+    uint32_t num_waves = blockDim.x >> 5;
+
+    uint32_t kvh = qh / (num_q_heads / num_kv_heads);
+    uint64_t q_stride = (uint64_t)num_q_heads * head_dim;
+    float q_val = (d < head_dim) ? q[tok * q_stride + (uint64_t)qh * head_dim + d] : 0.0f;
+
+    __shared__ float s_wave[8];
+    __shared__ float s_score;
+
+    float m_running = -1e30f;
+    float l_running = 0.0f;
+    float acc_v = 0.0f;
+
+    uint64_t kv_stride = (uint64_t)num_kv_heads * head_dim;
+    uint64_t head_off = (uint64_t)kvh * head_dim + d;
+
+    for (uint32_t t = 0; t < seq_len; ++t) {
+        uint64_t idx = (uint64_t)t * kv_stride + head_off;
+        float k_val = (d < head_dim) ? k_cache[idx] : 0.0f;
+        float wsum = wave_reduce_sum(q_val * k_val);
+        if (lane == 0) s_wave[wave] = wsum;
+        __syncthreads();
+
+        if (wave == 0) {
+            float tot = (lane < num_waves) ? s_wave[lane] : 0.0f;
+            tot = wave_reduce_sum(tot);
+            if (lane == 0) s_score = tot * attn_scale;
+        }
+        __syncthreads();
+
+        float score = s_score;
+        float v_val = (d < head_dim) ? v_cache[idx] : 0.0f;
+        if (t == 0u) {
+            m_running = score;
+            l_running = 1.0f;
+            acc_v = v_val;
+        } else {
+            float m_new = fmaxf(m_running, score);
+            float alpha = expf(m_running - m_new);
+            float p = expf(score - m_new);
+            l_running = l_running * alpha + p;
+            acc_v = fmaf(p, v_val, acc_v * alpha);
+            m_running = m_new;
+        }
+    }
+
+    if (d < head_dim) {
+        out[tok * q_stride + (uint64_t)qh * head_dim + d] =
+            (l_running > 0.0f) ? (acc_v / l_running) : 0.0f;
+    }
+}
+
+// Batch-2 GPU Argmax over logits[2, n] -> out_idx[2].
+// Grid: (2, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void argmax2_f32(
+    const float* __restrict__ logits,
+    uint32_t* __restrict__ out_idx,
+    uint32_t n
+) {
+    uint32_t tok = blockIdx.x;
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t wave = tid >> 5;
+    const float* row = logits + (uint64_t)tok * n;
+
+    float best_v = -1e30f;
+    uint32_t best_i = 0u;
+    for (uint32_t i = tid; i < n; i += blockDim.x) {
+        float v = row[i];
+        if (v > best_v) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        float ov = __shfl_xor(best_v, offset, 32);
+        uint32_t oi = __shfl_xor(best_i, offset, 32);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    __shared__ float s_val[8];
+    __shared__ uint32_t s_idx[8];
+    if (lane == 0u) {
+        s_val[wave] = best_v;
+        s_idx[wave] = best_i;
+    }
+    __syncthreads();
+    if (wave == 0u) {
+        float v = (lane < 8u) ? s_val[lane] : -1e30f;
+        uint32_t idx = (lane < 8u) ? s_idx[lane] : 0u;
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            float ov = __shfl_xor(v, offset, 32);
+            uint32_t oi = __shfl_xor(idx, offset, 32);
+            if (ov > v || (ov == v && oi < idx)) {
+                v = ov;
+                idx = oi;
+            }
+        }
+        if (lane == 0u) out_idx[tok] = idx;
+    }
+}
+
+// Batch-2 helper: repeat_streams2 [2, hidden] -> [2, hc_count, hidden]
+extern "C" __global__ void repeat_streams2_f32(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    uint32_t hc_count,
+    uint32_t hidden
+) {
+    uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t tok = blockIdx.y;
+    if (d >= hidden || tok >= 2u) return;
+    float v = src[(uint64_t)tok * hidden + d];
+    uint64_t base = (uint64_t)tok * hc_count * hidden;
+    for (uint32_t s = 0; s < hc_count; ++s) {
+        dst[base + (uint64_t)s * hidden + d] = v;
+    }
+}
+
+// Batch-2 helper: hc_broadcast_inject2 [2, hc_count, hidden] += 2*sigmoid(inj[2, hc_count]/hc) * block_out[2, hidden]
+extern "C" __global__ void hc_broadcast_inject2_f32(
+    float* __restrict__ hyper_streams,
+    const float* __restrict__ block_out,
+    const float* __restrict__ inj_logits,
+    uint32_t hc_count,
+    uint32_t hidden
+) {
+    uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t tok = blockIdx.y;
+    if (d >= hidden || tok >= 2u) return;
+    float bo = block_out[(uint64_t)tok * hidden + d];
+    uint64_t h_base = (uint64_t)tok * hc_count * hidden;
+    const float* inj = inj_logits + (uint64_t)tok * hc_count;
+    for (uint32_t s = 0; s < hc_count; ++s) {
+        float w = 2.0f * sigmoid_f32(inj[s] / (float)hc_count);
+        hyper_streams[h_base + (uint64_t)s * hidden + d] =
+            fmaf(w, bo, hyper_streams[h_base + (uint64_t)s * hidden + d]);
+    }
+}
+
+// Batch-2 helper: deltanet_decay_beta2 [2, num_v_heads]
+extern "C" __global__ void deltanet_decay_beta2_f32(
+    const float* __restrict__ a_in,
+    const float* __restrict__ b_in,
+    const uint16_t* __restrict__ a_log_bf16,
+    const uint16_t* __restrict__ dt_bias_bf16,
+    float* __restrict__ decay_out,
+    float* __restrict__ beta_out,
+    uint32_t num_v_heads
+) {
+    uint32_t h = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t tok = blockIdx.y;
+    if (h >= num_v_heads || tok >= 2u) return;
+    uint32_t idx = tok * num_v_heads + h;
+    float a = a_in[idx];
+    float b = b_in[idx];
+    float a_log = bf16_to_f32(a_log_bf16[h]);
+    float dt_b = bf16_to_f32(dt_bias_bf16[h]);
+    float sp = (a + dt_b > 20.0f) ? (a + dt_b) : log1pf(expf(a + dt_b));
+    decay_out[idx] = expf(-expf(a_log) * sp);
+    beta_out[idx] = sigmoid_f32(b);
+}
+
+// Batch-2 PLE dilated Conv1d with snapshot after token 0 into `conv_backup`.
+extern "C" __global__ void dilated_conv1d_step2_spec_f32_bf16w(
+    const float* __restrict__ x_new,      // [2, channels]
+    float* __restrict__ conv_state,       // [channels, state_len=9]
+    float* __restrict__ conv_backup,      // [channels, state_len=9]
+    const uint16_t* __restrict__ weight_bf16, // [channels, 4]
+    float* __restrict__ out,              // [2, channels]
+    uint32_t channels,
+    uint32_t kernel_dim,
+    uint32_t dilation
+) {
+    uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels || kernel_dim == 0u || dilation == 0u) return;
+    uint32_t state_len = (kernel_dim - 1u) * dilation;
+    float* st = conv_state + (uint64_t)c * state_len;
+    float* bk = conv_backup + (uint64_t)c * state_len;
+    const uint16_t* w = weight_bf16 + (uint64_t)c * kernel_dim;
+
+    // Step 0
+    float acc0 = 0.0f;
+    for (uint32_t k = 0; k + 1u < kernel_dim; ++k) {
+        acc0 = fmaf(st[k * dilation], bf16_to_f32(w[k]), acc0);
+    }
+    float x0 = x_new[c];
+    acc0 = fmaf(x0, bf16_to_f32(w[kernel_dim - 1u]), acc0);
+    out[c] = silu_f32(acc0);
+
+    // Save rolled state after step 0 into bk
+    for (uint32_t i = 0; i + 1u < state_len; ++i) {
+        bk[i] = st[i + 1u];
+    }
+    if (state_len > 0u) bk[state_len - 1u] = x0;
+
+    // Step 1 using bk
+    float acc1 = 0.0f;
+    for (uint32_t k = 0; k + 1u < kernel_dim; ++k) {
+        acc1 = fmaf(bk[k * dilation], bf16_to_f32(w[k]), acc1);
+    }
+    float x1 = x_new[channels + c];
+    acc1 = fmaf(x1, bf16_to_f32(w[kernel_dim - 1u]), acc1);
+    out[channels + c] = silu_f32(acc1);
+
+    // Final rolled state after step 1 into st
+    for (uint32_t i = 0; i + 1u < state_len; ++i) {
+        st[i] = bk[i + 1u];
+    }
+    if (state_len > 0u) st[state_len - 1u] = x1;
+}
+
+// GPU-only 4-stream MTP fc_hidden + fc_embedding fusion (zero CPU round-trip!):
+// Applies `fc_hidden` (Q4_G64 [hidden, hidden]) to each of 4 streams in `h_norm [4, hidden]`
+// and adds `e_proj [hidden]`, writing `mtp_streams [4, hidden]`.
+// Grid: ((hidden + 7) / 8, 4, 1), Block: (256, 1, 1).
+extern "C" __global__ void mtp_fc_hidden_add_embed_q4g64_f32(
+    const uint8_t* __restrict__ w_qs,
+    const float* __restrict__ w_scales,
+    const float* __restrict__ h_norm, // [4, hidden]
+    const float* __restrict__ e_proj, // [hidden]
+    float* __restrict__ out_streams,  // [4, hidden]
+    uint32_t hc_count,
+    uint32_t hidden
+) {
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t wave_in_block = threadIdx.x >> 5;
+    uint32_t row = blockIdx.x * 8u + wave_in_block;
+    uint32_t s = blockIdx.y;
+    if (row >= hidden || s >= hc_count) return;
+
+    const uint4* w_u4 = reinterpret_cast<const uint4*>(w_qs + (uint64_t)row * (hidden >> 1));
+    const float* s_row = w_scales + (uint64_t)row * (hidden >> 6);
+    const float4* x_f4 = reinterpret_cast<const float4*>(h_norm + (uint64_t)s * hidden);
+
+    uint32_t num_u4 = hidden >> 5;
+    float acc = 0.0f;
+    for (uint32_t i = lane; i < num_u4; i += 32u) {
+        uint4 wv = w_u4[i];
+        float scale = s_row[i >> 1];
+        float sub = (float)((int)(wv.x & 0xFu) - 8) * x_f4[i * 8u + 0u].x;
+        sub = fmaf((float)((int)((wv.x >> 4) & 0xFu) - 8),  x_f4[i * 8u + 0u].y, sub);
+        sub = fmaf((float)((int)((wv.x >> 8) & 0xFu) - 8),  x_f4[i * 8u + 0u].z, sub);
+        sub = fmaf((float)((int)((wv.x >> 12) & 0xFu) - 8), x_f4[i * 8u + 0u].w, sub);
+        sub = fmaf((float)((int)((wv.x >> 16) & 0xFu) - 8), x_f4[i * 8u + 1u].x, sub);
+        sub = fmaf((float)((int)((wv.x >> 20) & 0xFu) - 8), x_f4[i * 8u + 1u].y, sub);
+        sub = fmaf((float)((int)((wv.x >> 24) & 0xFu) - 8), x_f4[i * 8u + 1u].z, sub);
+        sub = fmaf((float)((int)((wv.x >> 28) & 0xFu) - 8), x_f4[i * 8u + 1u].w, sub);
+
+        sub = fmaf((float)((int)(wv.y & 0xFu) - 8),         x_f4[i * 8u + 2u].x, sub);
+        sub = fmaf((float)((int)((wv.y >> 4) & 0xFu) - 8),  x_f4[i * 8u + 2u].y, sub);
+        sub = fmaf((float)((int)((wv.y >> 8) & 0xFu) - 8),  x_f4[i * 8u + 2u].z, sub);
+        sub = fmaf((float)((int)((wv.y >> 12) & 0xFu) - 8), x_f4[i * 8u + 2u].w, sub);
+        sub = fmaf((float)((int)((wv.y >> 16) & 0xFu) - 8), x_f4[i * 8u + 3u].x, sub);
+        sub = fmaf((float)((int)((wv.y >> 20) & 0xFu) - 8), x_f4[i * 8u + 3u].y, sub);
+        sub = fmaf((float)((int)((wv.y >> 24) & 0xFu) - 8), x_f4[i * 8u + 3u].z, sub);
+        sub = fmaf((float)((int)((wv.y >> 28) & 0xFu) - 8), x_f4[i * 8u + 3u].w, sub);
+
+        sub = fmaf((float)((int)(wv.z & 0xFu) - 8),         x_f4[i * 8u + 4u].x, sub);
+        sub = fmaf((float)((int)((wv.z >> 4) & 0xFu) - 8),  x_f4[i * 8u + 4u].y, sub);
+        sub = fmaf((float)((int)((wv.z >> 8) & 0xFu) - 8),  x_f4[i * 8u + 4u].z, sub);
+        sub = fmaf((float)((int)((wv.z >> 12) & 0xFu) - 8), x_f4[i * 8u + 4u].w, sub);
+        sub = fmaf((float)((int)((wv.z >> 16) & 0xFu) - 8), x_f4[i * 8u + 5u].x, sub);
+        sub = fmaf((float)((int)((wv.z >> 20) & 0xFu) - 8), x_f4[i * 8u + 5u].y, sub);
+        sub = fmaf((float)((int)((wv.z >> 24) & 0xFu) - 8), x_f4[i * 8u + 5u].z, sub);
+        sub = fmaf((float)((int)((wv.z >> 28) & 0xFu) - 8), x_f4[i * 8u + 5u].w, sub);
+
+        sub = fmaf((float)((int)(wv.w & 0xFu) - 8),         x_f4[i * 8u + 6u].x, sub);
+        sub = fmaf((float)((int)((wv.w >> 4) & 0xFu) - 8),  x_f4[i * 8u + 6u].y, sub);
+        sub = fmaf((float)((int)((wv.w >> 8) & 0xFu) - 8),  x_f4[i * 8u + 6u].z, sub);
+        sub = fmaf((float)((int)((wv.w >> 12) & 0xFu) - 8), x_f4[i * 8u + 6u].w, sub);
+        sub = fmaf((float)((int)((wv.w >> 16) & 0xFu) - 8), x_f4[i * 8u + 7u].x, sub);
+        sub = fmaf((float)((int)((wv.w >> 20) & 0xFu) - 8), x_f4[i * 8u + 7u].y, sub);
+        sub = fmaf((float)((int)((wv.w >> 24) & 0xFu) - 8), x_f4[i * 8u + 7u].z, sub);
+        sub = fmaf((float)((int)((wv.w >> 28) & 0xFu) - 8), x_f4[i * 8u + 7u].w, sub);
+
+        acc = fmaf(sub, scale, acc);
+    }
+    acc = wave_reduce_sum(acc);
+    if (lane == 0u) {
+        out_streams[(uint64_t)s * hidden + row] = acc + e_proj[row];
+    }
+}
+
+// Batch-2 Grouped RMSNorm with per-group BF16 weights shared across the 2 tokens.
+// x: [2, num_groups, group_size], weight: [num_groups, group_size], out: [2, num_groups, group_size].
+// Grid: (num_groups, 2, 1), Block: (256, 1, 1).
+extern "C" __global__ void rmsnorm_grouped2_f32_bf16w(
+    const float* __restrict__ x,
+    const uint16_t* __restrict__ weight_bf16,
+    float* __restrict__ out,
+    uint32_t num_groups,
+    uint32_t group_size,
+    float eps,
+    float weight_offset
+) {
+    uint32_t g = blockIdx.x;
+    uint32_t tok = blockIdx.y;
+    if (g >= num_groups || tok >= 2u) return;
+
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t wave = tid >> 5;
+
+    uint64_t offset = ((uint64_t)tok * num_groups + g) * group_size;
+    const float* x_g = x + offset;
+    float* o_g = out + offset;
+    const uint16_t* w_g = weight_bf16 + (uint64_t)g * group_size;
+
+    float sum_sq = 0.0f;
+    for (uint32_t i = tid; i < group_size; i += blockDim.x) {
+        float v = x_g[i];
+        sum_sq += v * v;
+    }
+    sum_sq = wave_reduce_sum(sum_sq);
+
+    __shared__ float s_wave[8];
+    if (lane == 0u) s_wave[wave] = sum_sq;
+    __syncthreads();
+
+    if (wave == 0u) {
+        float tot = (lane < (blockDim.x >> 5)) ? s_wave[lane] : 0.0f;
+        tot = wave_reduce_sum(tot);
+        if (lane == 0u) s_wave[0] = rsqrtf(tot / (float)group_size + eps);
+    }
+    __syncthreads();
+
+    float inv_rms = s_wave[0];
+    for (uint32_t i = tid; i < group_size; i += blockDim.x) {
+        o_g[i] = x_g[i] * inv_rms * (weight_offset + bf16_to_f32(w_g[i]));
+    }
+}
+
+// Batch-2 PLE gated value:
+// key_normed/query_normed/out: [2, hc_count, hidden], value: [2, hidden].
+// Grid: (hc_count, 2, 1), Block: (256, 1, 1).
+extern "C" __global__ void ple_gated_value2_f32(
+    const float* __restrict__ key_normed,
+    const float* __restrict__ query_normed,
+    const float* __restrict__ value,
+    float* __restrict__ out,
+    uint32_t hc_count,
+    uint32_t hidden
+) {
+    uint32_t s = blockIdx.x;
+    uint32_t tok = blockIdx.y;
+    if (s >= hc_count || tok >= 2u) return;
+
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t wave = tid >> 5;
+
+    uint64_t off = ((uint64_t)tok * hc_count + s) * hidden;
+    const float* k_s = key_normed + off;
+    const float* q_s = query_normed + off;
+    const float* v_t = value + (uint64_t)tok * hidden;
+    float* o_s = out + off;
+
+    float dot = 0.0f;
+    for (uint32_t d = tid; d < hidden; d += blockDim.x) {
+        dot = fmaf(k_s[d], q_s[d], dot);
+    }
+    dot = wave_reduce_sum(dot);
+
+    __shared__ float s_wave[8];
+    if (lane == 0u) s_wave[wave] = dot;
+    __syncthreads();
+
+    if (wave == 0u) {
+        float tot = (lane < (blockDim.x >> 5)) ? s_wave[lane] : 0.0f;
+        tot = wave_reduce_sum(tot);
+        if (lane == 0u) {
+            float g = tot * rsqrtf((float)hidden);
+            float sign = (g > 0.0f) ? 1.0f : ((g < 0.0f) ? -1.0f : 0.0f);
+            float gs = sqrtf(fmaxf(fabsf(g), 1e-6f)) * sign;
+            s_wave[0] = sigmoid_f32(gs);
+        }
+    }
+    __syncthreads();
+
+    float gate_s = s_wave[0];
+    for (uint32_t d = tid; d < hidden; d += blockDim.x) {
+        o_s[d] = gate_s * v_t[d];
+    }
+}
+
+// Batch-2 HC gated mean (fallback when up_proj is not Q4_G64):
+// h_norm/up_logits: [2, hc_count, hidden], mixed_out: [2, hidden].
+// Grid: ((hidden + 255)/256, 2, 1), Block: (256, 1, 1).
+extern "C" __global__ void hc_gated_mean2_f32(
+    const float* __restrict__ h_norm,
+    const float* __restrict__ up_logits,
+    float* __restrict__ mixed_out,
+    uint32_t hc_count,
+    uint32_t hidden
+) {
+    uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t tok = blockIdx.y;
+    if (d >= hidden || tok >= 2u) return;
+    uint64_t base = (uint64_t)tok * hc_count * hidden;
+    float acc = 0.0f;
+    for (uint32_t s = 0; s < hc_count; ++s) {
+        uint64_t idx = base + (uint64_t)s * hidden + d;
+        acc = fmaf(sigmoid_f32(up_logits[idx]), h_norm[idx], acc);
+    }
+    mixed_out[(uint64_t)tok * hidden + d] = acc / (float)hc_count;
+}
