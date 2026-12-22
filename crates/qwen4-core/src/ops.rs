@@ -1117,9 +1117,10 @@ impl Qwen4Kernels {
             &mut hd as *mut _ as *mut c_void,
             &mut sc as *mut _ as *mut c_void,
         ];
+        let blk = if head_dim == 256 { 32 } else { head_dim };
         unsafe {
             self.fn_gqa_decode_attn
-                .launch([num_q_heads, 1, 1], [head_dim, 1, 1], 0, stream, &mut params)
+                .launch([num_q_heads, 1, 1], [blk, 1, 1], 0, stream, &mut params)
         }
     }
 
@@ -2038,9 +2039,10 @@ impl Qwen4Kernels {
             &mut hd as *mut _ as *mut c_void,
             &mut sc as *mut _ as *mut c_void,
         ];
+        let blk = if head_dim == 256 { 32 } else { head_dim };
         unsafe {
             self.fn_gqa_decode_attn_posptr
-                .launch([num_q_heads, 1, 1], [head_dim, 1, 1], 0, stream, &mut params)
+                .launch([num_q_heads, 1, 1], [blk, 1, 1], 0, stream, &mut params)
         }
     }
 
@@ -2593,9 +2595,10 @@ impl Qwen4Kernels {
             &mut hd as *mut _ as *mut c_void,
             &mut sc as *mut _ as *mut c_void,
         ];
+        let blk = if head_dim == 256 { 32 } else { head_dim };
         unsafe {
             self.fn_gqa_decode_attn2_posptr
-                .launch([num_q_heads, 2, 1], [head_dim, 1, 1], 0, stream, &mut params)
+                .launch([num_q_heads, 2, 1], [blk, 1, 1], 0, stream, &mut params)
         }
     }
 
@@ -5357,9 +5360,10 @@ impl Qwen4Kernels {
             &mut hd as *mut _ as *mut c_void,
             &mut sc as *mut _ as *mut c_void,
         ];
+        let blk = if head_dim == 256 { 32 } else { head_dim };
         unsafe {
             self.fn_gqa_decode_attn3_posptr
-                .launch([num_q_heads, 3, 1], [head_dim, 1, 1], 0, stream, &mut params)
+                .launch([num_q_heads, 3, 1], [blk, 1, 1], 0, stream, &mut params)
         }
     }
 
@@ -5773,14 +5777,16 @@ mod tests {
             let q_host: Vec<f32> = (0..nqh * hd).map(|i| det_val(i + 707)).collect();
             let k_host: Vec<f32> = (0..seq_len * nkvh * hd).map(|i| det_val(i + 808)).collect();
             let v_host: Vec<f32> = (0..seq_len * nkvh * hd).map(|i| det_val(i + 909)).collect();
+            let k_bf16: Vec<u16> = k_host.iter().map(|&v| f32_to_bf16(v)).collect();
+            let v_bf16: Vec<u16> = v_host.iter().map(|&v| f32_to_bf16(v)).collect();
 
             let q_dev = rt.alloc_device(q_host.len() * 4).unwrap();
-            let k_dev = rt.alloc_device(k_host.len() * 4).unwrap();
-            let v_dev = rt.alloc_device(v_host.len() * 4).unwrap();
+            let k_dev = rt.alloc_device(k_bf16.len() * 2).unwrap();
+            let v_dev = rt.alloc_device(v_bf16.len() * 2).unwrap();
             let o_dev = rt.alloc_device(q_host.len() * 4).unwrap();
             q_dev.copy_from_slice(&q_host).unwrap();
-            k_dev.copy_from_slice(&k_host).unwrap();
-            v_dev.copy_from_slice(&v_host).unwrap();
+            k_dev.copy_from_slice(&k_bf16).unwrap();
+            v_dev.copy_from_slice(&v_bf16).unwrap();
 
             ops.gqa_decode_attn_f32(
                 &stream,
@@ -5824,7 +5830,7 @@ mod tests {
                     max_err = max_err.max((o_gpu[qh * hd + d] - acc as f32).abs());
                 }
             }
-            assert!(max_err < 1e-5, "GQA Decode Attn max_err={max_err}");
+            assert!(max_err < 1e-2, "GQA Decode Attn max_err={max_err}");
         }
 
         // 9. Fused Top-8 MoE (Gate+Up+SwiGLU -> Down+WeightedAccum)

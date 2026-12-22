@@ -803,12 +803,19 @@ extern "C" __global__ void gated_deltanet_rmsnorm_batch_f32(
     }
 }
 
-// Batch-B KV cache append at [base_pos .. base_pos + batch).
+__device__ __forceinline__ uint16_t prefill_f32_to_bf16_rn(float x) {
+    uint32_t u = __float_as_uint(x);
+    uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return (uint16_t)(u >> 16);
+}
+
+// Batch-B BF16 KV cache append at [base_pos .. base_pos + batch).
 extern "C" __global__ void kv_cache_append_batch_f32(
     const float* __restrict__ k_new,
     const float* __restrict__ v_new,
-    float* __restrict__ k_cache,
-    float* __restrict__ v_cache,
+    uint16_t* __restrict__ k_cache,
+    uint16_t* __restrict__ v_cache,
     uint32_t base_pos,
     uint32_t batch,
     uint32_t kv_dim
@@ -818,16 +825,16 @@ extern "C" __global__ void kv_cache_append_batch_f32(
     if (i >= kv_dim || b >= batch) return;
     uint64_t dst = (uint64_t)(base_pos + b) * kv_dim + i;
     uint64_t src = (uint64_t)b * kv_dim + i;
-    k_cache[dst] = k_new[src];
-    v_cache[dst] = v_new[src];
+    k_cache[dst] = prefill_f32_to_bf16_rn(k_new[src]);
+    v_cache[dst] = prefill_f32_to_bf16_rn(v_new[src]);
 }
 
-// Batch-B Causal GQA Attention: tok b attends to [0 ..= base_pos + b].
+// Batch-B Causal BF16-KV GQA Attention: tok b attends to [0 ..= base_pos + b].
 // Grid: (num_q_heads, batch, 1), Block: (head_dim=256, 1, 1).
 extern "C" __global__ void gqa_causal_attn_batch_f32(
     const float* __restrict__ q,
-    const float* __restrict__ k_cache,
-    const float* __restrict__ v_cache,
+    const uint16_t* __restrict__ k_cache,
+    const uint16_t* __restrict__ v_cache,
     float* __restrict__ out,
     uint32_t base_pos,
     uint32_t batch,
@@ -859,7 +866,7 @@ extern "C" __global__ void gqa_causal_attn_batch_f32(
 
     for (uint32_t t = 0; t < seq_len; ++t) {
         uint64_t idx = (uint64_t)t * kv_stride + head_off;
-        float k_val = (d < head_dim) ? k_cache[idx] : 0.0f;
+        float k_val = (d < head_dim) ? bf16_to_f32(k_cache[idx]) : 0.0f;
         float wsum = wave_reduce_sum(q_val * k_val);
         if (lane == 0u) s_wave[wave] = wsum;
         __syncthreads();
@@ -870,7 +877,7 @@ extern "C" __global__ void gqa_causal_attn_batch_f32(
         }
         __syncthreads();
         float score = s_score;
-        float v_val = (d < head_dim) ? v_cache[idx] : 0.0f;
+        float v_val = (d < head_dim) ? bf16_to_f32(v_cache[idx]) : 0.0f;
         if (t == 0u) {
             m_run = score; l_run = 1.0f; acc_v = v_val;
         } else {

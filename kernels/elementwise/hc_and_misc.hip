@@ -61,28 +61,35 @@ extern "C" __global__ void repeat_streams_f32(
     }
 }
 
-// Append single-step K and V into KV cache at position `pos`.
+__device__ __forceinline__ uint16_t kv_f32_to_bf16_rn(float x) {
+    uint32_t u = __float_as_uint(x);
+    uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return (uint16_t)(u >> 16);
+}
+
+// Append single-step K and V into BF16 KV cache at position `pos`.
 extern "C" __global__ void kv_cache_append_f32(
     const float* __restrict__ k_new,
     const float* __restrict__ v_new,
-    float* __restrict__ k_cache,
-    float* __restrict__ v_cache,
+    uint16_t* __restrict__ k_cache,
+    uint16_t* __restrict__ v_cache,
     uint32_t pos,
     uint32_t kv_dim
 ) {
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= kv_dim) return;
     uint64_t dst_idx = (uint64_t)pos * kv_dim + i;
-    k_cache[dst_idx] = k_new[i];
-    v_cache[dst_idx] = v_new[i];
+    k_cache[dst_idx] = kv_f32_to_bf16_rn(k_new[i]);
+    v_cache[dst_idx] = kv_f32_to_bf16_rn(v_new[i]);
 }
 
 // HIP-Graph friendly variant reading `pos` from device pointer `pos_ptr[0]`.
 extern "C" __global__ void kv_cache_append_posptr_f32(
     const float* __restrict__ k_new,
     const float* __restrict__ v_new,
-    float* __restrict__ k_cache,
-    float* __restrict__ v_cache,
+    uint16_t* __restrict__ k_cache,
+    uint16_t* __restrict__ v_cache,
     const int32_t* __restrict__ pos_ptr,
     uint32_t kv_dim
 ) {
@@ -90,8 +97,8 @@ extern "C" __global__ void kv_cache_append_posptr_f32(
     if (i >= kv_dim) return;
     uint32_t pos = (uint32_t)pos_ptr[0];
     uint64_t dst_idx = (uint64_t)pos * kv_dim + i;
-    k_cache[dst_idx] = k_new[i];
-    v_cache[dst_idx] = v_new[i];
+    k_cache[dst_idx] = kv_f32_to_bf16_rn(k_new[i]);
+    v_cache[dst_idx] = kv_f32_to_bf16_rn(v_new[i]);
 }
 
 // Elementwise residual add: dst[i] += alpha * src[i]

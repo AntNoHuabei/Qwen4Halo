@@ -1944,10 +1944,10 @@ __device__ __forceinline__ float wave_reduce_max(float val) {
 // Grid: (num_q_heads, (batch + 15) / 16, 1), Block: (256, 1, 1).
 // ============================================================================
 extern "C" __global__ void gqa_flash_attn_prefill_wmma_f32(
-    const float* __restrict__ q,       // [B, num_q_heads, 256]
-    const float* __restrict__ k_cache, // [max_seq, num_kv_heads, 256]
-    const float* __restrict__ v_cache, // [max_seq, num_kv_heads, 256]
-    float* __restrict__ out,           // [B, num_q_heads, 256]
+    const float* __restrict__ q,          // [B, num_q_heads, 256]
+    const uint16_t* __restrict__ k_cache, // [max_seq, num_kv_heads, 256] BF16
+    const uint16_t* __restrict__ v_cache, // [max_seq, num_kv_heads, 256] BF16
+    float* __restrict__ out,              // [B, num_q_heads, 256]
     uint32_t base_kv_pos,
     uint32_t batch,
     uint32_t num_q_heads,
@@ -2021,15 +2021,13 @@ extern "C" __global__ void gqa_flash_attn_prefill_wmma_f32(
             uint32_t col = (idx & 63u) * 4u;
             if (r < kv_rem) {
                 uint64_t off = (uint64_t)(kv0 + r) * kv_stride + (uint64_t)kvh * 256u + col;
-                float4 kv = *reinterpret_cast<const float4*>(k_cache + off);
-                float4 vv = *reinterpret_cast<const float4*>(v_cache + off);
-                *reinterpret_cast<uint2*>(&s_k[r][col]) = make_uint2(
-                    pack_bf16x2(kv.x, kv.y), pack_bf16x2(kv.z, kv.w)
-                );
-                s_vt[col + 0u][r] = f32_to_bf16_rn(vv.x);
-                s_vt[col + 1u][r] = f32_to_bf16_rn(vv.y);
-                s_vt[col + 2u][r] = f32_to_bf16_rn(vv.z);
-                s_vt[col + 3u][r] = f32_to_bf16_rn(vv.w);
+                uint2 kv = *reinterpret_cast<const uint2*>(k_cache + off);
+                uint2 vv = *reinterpret_cast<const uint2*>(v_cache + off);
+                *reinterpret_cast<uint2*>(&s_k[r][col]) = kv;
+                s_vt[col + 0u][r] = (uint16_t)(vv.x & 0xFFFFu);
+                s_vt[col + 1u][r] = (uint16_t)(vv.x >> 16);
+                s_vt[col + 2u][r] = (uint16_t)(vv.y & 0xFFFFu);
+                s_vt[col + 3u][r] = (uint16_t)(vv.y >> 16);
             } else {
                 *reinterpret_cast<uint2*>(&s_k[r][col]) = make_uint2(0u, 0u);
                 s_vt[col + 0u][r] = (uint16_t)0u;

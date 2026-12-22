@@ -22,7 +22,7 @@ impl FullAttentionKvCache {
         num_kv_heads: usize,
         head_dim: usize,
     ) -> Result<Self> {
-        let per_layer_bytes = max_seq_len * num_kv_heads * head_dim * std::mem::size_of::<f32>();
+        let per_layer_bytes = max_seq_len * num_kv_heads * head_dim * std::mem::size_of::<u16>();
         let mut k_caches = Vec::with_capacity(num_full_layers);
         let mut v_caches = Vec::with_capacity(num_full_layers);
         for _ in 0..num_full_layers {

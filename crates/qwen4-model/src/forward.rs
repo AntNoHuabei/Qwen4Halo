@@ -531,7 +531,7 @@ impl GpuMtpHead {
             return Ok(None);
         }
         let tc = &cfg.text_config;
-        let kv_bytes = max_seq_len * tc.num_key_value_heads * tc.head_dim * 4;
+        let kv_bytes = max_seq_len * tc.num_key_value_heads * tc.head_dim * 2;
         let hc_hidden = tc.hc_count * tc.hidden_size;
 
         let lp = "mtp.layers.0";
