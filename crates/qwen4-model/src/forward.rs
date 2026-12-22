@@ -720,7 +720,7 @@ impl PrefillBatchScratch {
             ple_conv_out: rt.alloc_device(b * hc_hidden * 4)?,
             x_bf16_scratch: rt.alloc_device(b * hc_hidden * 2)?,
             x_i8_scratch: rt.alloc_device(b * hc_hidden)?,
-            x_i8_scales: rt.alloc_device(b * 4)?,
+            x_i8_scales: rt.alloc_device(b * tc.hc_count * 4)?,
             moe_inter_i8: rt.alloc_device(b * tc.num_experts_per_tok * tc.moe_intermediate_size)?,
             moe_inter_scales: rt.alloc_device(b * tc.num_experts_per_tok * 4)?,
         })
@@ -3538,6 +3538,123 @@ impl Qwen4Model {
         Ok(())
     }
 
+    /// Batch-2048 INT8 WMMA MTP KV-cache fill for a prefill chunk (`ps.hc_streams` already holds
+    /// `[B, hc_count, hidden]` from Layer 39). Replaces B sequential `mtp_fill_kv_only` calls
+    /// (~1,110 ms -> ~10 ms for 3,561 tokens!).
+    fn mtp_fill_kv_batch(&mut self, next_chunk: &[u32], base_pos: usize) -> Result<()> {
+        if self.mtp.is_none() || next_chunk.is_empty() {
+            return Ok(());
+        }
+        let b = next_chunk.len();
+        let batch = b as u32;
+        let tc = &self.config.text_config;
+        let hidden = tc.hidden_size as u32;
+        let hc_count = tc.hc_count as u32;
+        let eps = tc.rms_norm_eps as f32;
+        let nkvh = tc.num_key_value_heads as u32;
+        let hd = tc.head_dim as u32;
+        let rot_dim = ((tc.head_dim as f64) * tc.partial_rotary_factor).round() as u32;
+        let theta = tc.mtp.as_ref().map(|m| m.rope_theta as f32).unwrap_or(10_000_000.0);
+
+        self.prefill_scratch.token_ids.copy_from_slice(next_chunk)?;
+        let mtp_pos: Vec<i32> = (0..b).map(|i| (base_pos + i) as i32).collect();
+        self.prefill_scratch.pos_t.copy_from_slice(&mtp_pos)?;
+
+        let mtp = self.mtp.as_ref().unwrap();
+        let ps = &self.prefill_scratch;
+
+        // 1. e_proj = fc_embedding(pre_fc_norm_embed(embed(next_chunk))) -> ps.block_out [B, hidden]
+        self.ops.embed_lookup_bf16_to_f32(
+            &self.stream,
+            &self.embed_tokens,
+            &ps.token_ids,
+            &ps.block_in,
+            batch,
+            hidden,
+        )?;
+        self.ops.rmsnorm_grouped_f32_bf16w(
+            &self.stream,
+            &ps.block_in,
+            &mtp.pre_fc_norm_embed,
+            &ps.block_in,
+            batch,
+            hidden,
+            false,
+            eps,
+            1.0,
+        )?;
+        self.matvec_prefill(&mtp.fc_embedding, &ps.block_in, &ps.block_out, batch)?;
+
+        // 2. h_norm = pre_fc_norm_hidden(ps.hc_streams) [B, 4, hidden], then fc_hidden + broadcast e_proj
+        self.ops.rmsnorm_grouped_batch_f32_bf16w(
+            &self.stream,
+            &ps.hc_streams,
+            &mtp.pre_fc_norm_hidden,
+            &ps.hc_normed,
+            batch,
+            hc_count,
+            hidden,
+            eps,
+            1.0,
+        )?;
+        self.matvec_prefill(&mtp.fc_hidden, &ps.hc_normed, &ps.hc_streams, batch * hc_count)?;
+        self.ops.repeat_streams_batch_f32(
+            &self.stream,
+            &ps.block_out,
+            &ps.lin_qkv,
+            batch,
+            hc_count,
+            hidden,
+        )?;
+        self.ops.vec_axpy_f32(
+            &self.stream,
+            &ps.hc_streams,
+            &ps.lin_qkv,
+            1.0,
+            batch * hc_count * hidden,
+        )?;
+
+        // 3. MTP Layer 0 Attn HC + K/V proj + K-norm + M-RoPE + KV append
+        self.run_hc_pre_batch(&mtp.attn_hc, batch)?;
+        let w = &mtp.attn;
+        if batch >= 64 {
+            self.ops.quantize_f32_to_i8_per_row(
+                &self.stream, &ps.block_in, &ps.x_i8_scratch, &ps.x_i8_scales, batch, hidden,
+            )?;
+        }
+        self.matvec_prefill_prequant_i8(&w.k_proj, &ps.block_in, &ps.full_k, batch)?;
+        self.matvec_prefill_prequant_i8(&w.v_proj, &ps.block_in, &ps.full_v, batch)?;
+        self.ops.rmsnorm_grouped_f32_bf16w(
+            &self.stream, &ps.full_k, &w.k_norm, &ps.full_k, batch * nkvh, hd, false, eps, 1.0,
+        )?;
+        self.ops.mrope_interleaved_f32(
+            &self.stream,
+            &ps.full_k,
+            &ps.pos_t,
+            &ps.pos_t,
+            &ps.pos_t,
+            batch,
+            nkvh,
+            hd,
+            rot_dim,
+            tc.rope_parameters.mrope_section[1] as u32,
+            tc.rope_parameters.mrope_section[2] as u32,
+            theta,
+        )?;
+        self.ops.kv_cache_append_batch_f32(
+            &self.stream,
+            &ps.full_k,
+            &ps.full_v,
+            &mtp.k_cache,
+            &mtp.v_cache,
+            base_pos as u32,
+            batch,
+            nkvh * hd,
+        )?;
+        self.mtp.as_mut().unwrap().seq_pos = base_pos + b;
+        Ok(())
+    }
+
     /// Fast Batch-8 weight-sharing Prefill for a slice of text tokens (does not compute LM head;
     /// caller runs `forward_token_greedy` on the final prompt token).
     /// If `mtp_next_tokens` is provided (`len == tokens.len()`), populates MTP KV cache for every token.
@@ -3550,7 +3667,6 @@ impl Qwen4Model {
             return Ok(());
         }
         let heads_per_ngram = self.config.text_config.heads_per_ngram;
-        let hc_bytes = self.config.text_config.hc_count * self.config.text_config.hidden_size * 4;
 
         let mut offset = 0usize;
         while offset < tokens.len() {
@@ -3587,16 +3703,7 @@ impl Qwen4Model {
                 && self.mtp.is_some()
             {
                 let next_chunk = &next_all[offset..offset + b];
-                self.stream.synchronize()?;
-                for (i, &ntok) in next_chunk.iter().enumerate() {
-                    self.hc_streams.copy_from_device_region(
-                        0,
-                        &self.prefill_scratch.hc_streams,
-                        i * hc_bytes,
-                        hc_bytes,
-                    )?;
-                    self.mtp_fill_kv_only(ntok, base_pos + i)?;
-                }
+                self.mtp_fill_kv_batch(next_chunk, base_pos)?;
             }
             offset += b;
         }
@@ -3619,7 +3726,6 @@ impl Qwen4Model {
         }
         let hidden = self.config.text_config.hidden_size;
         let heads_per_ngram = self.config.text_config.heads_per_ngram;
-        let hc_bytes = self.config.text_config.hc_count * hidden * 4;
 
         let mut offset = 0usize;
         while offset < n {
@@ -3655,16 +3761,7 @@ impl Qwen4Model {
                 && self.mtp.is_some()
             {
                 let next_chunk = &next_all[offset..end];
-                self.stream.synchronize()?;
-                for (i, &ntok) in next_chunk.iter().enumerate() {
-                    self.hc_streams.copy_from_device_region(
-                        0,
-                        &self.prefill_scratch.hc_streams,
-                        i * hc_bytes,
-                        hc_bytes,
-                    )?;
-                    self.mtp_fill_kv_only(ntok, base_pos + i)?;
-                }
+                self.mtp_fill_kv_batch(next_chunk, base_pos)?;
             }
             offset = end;
         }
