@@ -656,7 +656,10 @@ struct PrefillBatchScratch {
     ple_gated_norm: DeviceBuffer,
     ple_conv_out: DeviceBuffer,
     x_bf16_scratch: DeviceBuffer,
-    w_bf16_scratch: DeviceBuffer,
+    x_i8_scratch: DeviceBuffer,
+    x_i8_scales: DeviceBuffer,
+    moe_inter_i8: DeviceBuffer,
+    moe_inter_scales: DeviceBuffer,
 }
 
 impl PrefillBatchScratch {
@@ -716,7 +719,10 @@ impl PrefillBatchScratch {
             ple_gated_norm: rt.alloc_device(b * hc_hidden * 4)?,
             ple_conv_out: rt.alloc_device(b * hc_hidden * 4)?,
             x_bf16_scratch: rt.alloc_device(b * hc_hidden * 2)?,
-            w_bf16_scratch: rt.alloc_device(32 * 1024 * 1024)?,
+            x_i8_scratch: rt.alloc_device(b * hc_hidden)?,
+            x_i8_scales: rt.alloc_device(b * 4)?,
+            moe_inter_i8: rt.alloc_device(b * tc.num_experts_per_tok * tc.moe_intermediate_size)?,
+            moe_inter_scales: rt.alloc_device(b * tc.num_experts_per_tok * 4)?,
         })
     }
 }
@@ -2872,24 +2878,21 @@ impl Qwen4Model {
         if batch >= 64 {
             let ps = &self.prefill_scratch;
             match lin {
-                GpuLinear::Q4G64 { qs, scales, m, k }
-                    if k.is_multiple_of(64)
-                        && ((*m as usize) * (*k as usize) * 2 <= 32 * 1024 * 1024) =>
-                {
-                    self.ops
-                        .f32_to_bf16_vec4(&self.stream, x, &ps.x_bf16_scratch, batch * *k)?;
-                    self.ops.dequant_q4g64_to_bf16(
+                GpuLinear::Q4G64 { qs, scales, m, k } if k.is_multiple_of(64) => {
+                    self.ops.quantize_f32_to_i8_per_row(
+                        &self.stream,
+                        x,
+                        &ps.x_i8_scratch,
+                        &ps.x_i8_scales,
+                        batch,
+                        *k,
+                    )?;
+                    self.ops.wmma_i8_gemm_q4g64_f32(
                         &self.stream,
                         qs,
                         scales,
-                        &ps.w_bf16_scratch,
-                        *m,
-                        *k,
-                    )?;
-                    self.ops.wmma_gemm_bf16_nt_f32(
-                        &self.stream,
-                        &ps.x_bf16_scratch,
-                        &ps.w_bf16_scratch,
+                        &ps.x_i8_scratch,
+                        &ps.x_i8_scales,
                         y,
                         batch,
                         *m,
@@ -3221,11 +3224,20 @@ impl Qwen4Model {
                             tc.num_experts as u32,
                             PREFILL_MAX_B as u32,
                         )?;
-                        self.ops.moe_grouped_gate_up_swiglu_q4g64(
+                        self.ops.quantize_f32_to_i8_per_row(
+                            &self.stream,
+                            &ps.block_in,
+                            &ps.x_i8_scratch,
+                            &ps.x_i8_scales,
+                            batch,
+                            hidden,
+                        )?;
+                        self.ops.moe_grouped_gate_up_swiglu_i8_q4g64(
                             &self.stream,
                             gu_qs,
                             gu_scales,
-                            &ps.block_in,
+                            &ps.x_i8_scratch,
+                            &ps.x_i8_scales,
                             &ps.moe_exp_counts,
                             &ps.moe_exp_tokens,
                             &ps.moe_exp_slots,
@@ -3236,12 +3248,21 @@ impl Qwen4Model {
                             hidden,
                             PREFILL_MAX_B as u32,
                         )?;
+                        self.ops.quantize_f32_to_i8_per_row(
+                            &self.stream,
+                            &ps.moe_inter,
+                            &ps.moe_inter_i8,
+                            &ps.moe_inter_scales,
+                            batch * tc.num_experts_per_tok as u32,
+                            tc.moe_intermediate_size as u32,
+                        )?;
                         self.ops.zero_f32(&self.stream, &ps.block_out, batch * hidden)?;
-                        self.ops.moe_grouped_down_accum_q4g64(
+                        self.ops.moe_grouped_down_accum_i8_q4g64(
                             &self.stream,
                             dn_qs,
                             dn_scales,
-                            &ps.moe_inter,
+                            &ps.moe_inter_i8,
+                            &ps.moe_inter_scales,
                             &ps.moe_exp_counts,
                             &ps.moe_exp_tokens,
                             &ps.moe_exp_slots,
