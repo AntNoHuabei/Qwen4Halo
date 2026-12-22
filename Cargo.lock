@@ -193,6 +193,8 @@ dependencies = [
  "qwen4-hip",
  "qwen4-model",
  "qwen4-weights",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

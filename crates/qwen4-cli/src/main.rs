@@ -1,5 +1,8 @@
+mod server;
+mod session;
+
 use std::ffi::c_void;
-use std::io::{self, Write};
+use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -10,6 +13,7 @@ use qwen4_hip::ffi::{HIP_HOST_MALLOC_MAPPED, HIP_HOST_MALLOC_NON_COHERENT};
 use qwen4_hip::{BENCH_HSACO, HipRuntime};
 use qwen4_model::Qwen4Model;
 use qwen4_weights::{PackProfile, Qwen4Config, SafetensorsIndex, pack_safetensors_to_q4halo};
+use session::{ChatMessage, ChatSession, GenerationParams};
 
 #[derive(Parser)]
 #[command(name = "qwen4-cli", about = "Qwen4Halo — Strix Halo specialized inference engine")]
@@ -92,6 +96,57 @@ enum Commands {
         /// Enable 1-layer MTP Speculative Decoding (Batch-2 Verify HIP Graph, lossless greedy)
         #[arg(long)]
         mtp: bool,
+    },
+    /// Interactive multi-turn terminal chat with automatic KV prefix reuse and MTP acceleration
+    Chat {
+        /// Path to packed `.q4halo` weight file
+        #[arg(long, default_value = r"D:\models\qwen4-35b-a3b-q4ultra.q4halo")]
+        q4halo: PathBuf,
+        /// Path to Qwen4-35B-A3B model directory
+        #[arg(long, default_value = r"D:\models\Qwen4-35B-A3B")]
+        model_dir: PathBuf,
+        /// Optional system prompt
+        #[arg(long, default_value = "You are Qwen4 running natively on AMD Strix Halo.")]
+        system: String,
+        /// Max new tokens per assistant turn
+        #[arg(long, default_value_t = 1024)]
+        max_tokens: usize,
+        /// Max context length for KV cache allocation
+        #[arg(long, default_value_t = 8192)]
+        max_seq_len: usize,
+        /// Sampling temperature (0 = greedy, required for --mtp)
+        #[arg(long, default_value_t = 0.0)]
+        temperature: f32,
+        /// Enable chain-of-thought `<think>` output
+        #[arg(long)]
+        thinking: bool,
+        /// Disable 1-layer MTP speculative decoding (enabled by default when temperature=0)
+        #[arg(long)]
+        no_mtp: bool,
+    },
+    /// Start an OpenAI-compatible HTTP/SSE API server (`/v1/chat/completions`, `/v1/models`, `/health`)
+    Serve {
+        /// Path to packed `.q4halo` weight file
+        #[arg(long, default_value = r"D:\models\qwen4-35b-a3b-q4ultra.q4halo")]
+        q4halo: PathBuf,
+        /// Path to Qwen4-35B-A3B model directory
+        #[arg(long, default_value = r"D:\models\Qwen4-35B-A3B")]
+        model_dir: PathBuf,
+        /// Bind host address
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// Bind TCP port
+        #[arg(long, default_value_t = 8080)]
+        port: u16,
+        /// Max context length for KV cache allocation
+        #[arg(long, default_value_t = 8192)]
+        max_seq_len: usize,
+        /// Enable chain-of-thought `<think>` output by default
+        #[arg(long)]
+        thinking: bool,
+        /// Disable 1-layer MTP speculative decoding (enabled by default when temperature=0)
+        #[arg(long)]
+        no_mtp: bool,
     },
 }
 
@@ -711,6 +766,143 @@ fn main() -> Result<()> {
                 }
             }
             Ok(())
+        }
+        Commands::Chat {
+            q4halo,
+            model_dir,
+            system,
+            max_tokens,
+            max_seq_len,
+            temperature,
+            thinking,
+            no_mtp,
+        } => {
+            let t_load = Instant::now();
+            let tokenizer = Qwen4Tokenizer::from_model_dir(&model_dir)?;
+            let model = Qwen4Model::load_q4halo(&q4halo, &model_dir, max_seq_len)?;
+            let use_mtp = !no_mtp && temperature <= 0.0 && model.mtp.is_some();
+            println!(
+                "Loaded Qwen4-35B-A3B ({}) in {:.2}s | ctx={} | MTP={}",
+                q4halo.display(),
+                t_load.elapsed().as_secs_f64(),
+                max_seq_len,
+                if use_mtp { "ON" } else { "OFF" }
+            );
+            println!("Commands: /clear (reset history), /system <prompt>, /exit\n");
+
+            let mut session = ChatSession::new(model, tokenizer);
+            let mut history: Vec<ChatMessage> = Vec::new();
+            if !system.trim().is_empty() {
+                history.push(ChatMessage {
+                    role: "system".to_string(),
+                    content: system,
+                });
+            }
+
+            let params = GenerationParams {
+                max_tokens,
+                temperature,
+                top_p: 0.9,
+                enable_thinking: thinking,
+                use_mtp: !no_mtp,
+                stop: Vec::new(),
+            };
+
+            let stdin = io::stdin();
+            let mut line = String::new();
+            loop {
+                print!("User> ");
+                io::stdout().flush()?;
+                line.clear();
+                if stdin.lock().read_line(&mut line)? == 0 {
+                    break;
+                }
+                let input = line.trim();
+                if input.is_empty() {
+                    continue;
+                }
+                if input == "/exit" || input == "/quit" {
+                    break;
+                }
+                if input == "/clear" {
+                    session.reset()?;
+                    let sys = history.first().filter(|m| m.role == "system").cloned();
+                    history.clear();
+                    if let Some(s) = sys {
+                        history.push(s);
+                    }
+                    println!("[Conversation and KV cache cleared]\n");
+                    continue;
+                }
+                if let Some(new_sys) = input.strip_prefix("/system ") {
+                    session.reset()?;
+                    history.clear();
+                    history.push(ChatMessage {
+                        role: "system".to_string(),
+                        content: new_sys.trim().to_string(),
+                    });
+                    println!("[System prompt updated & KV cache cleared]\n");
+                    continue;
+                }
+
+                history.push(ChatMessage {
+                    role: "user".to_string(),
+                    content: input.to_string(),
+                });
+
+                print!("Assistant> ");
+                io::stdout().flush()?;
+                let (reply, stats) = session.generate_messages(&history, &params, |piece| {
+                    print!("{piece}");
+                    io::stdout().flush()?;
+                    Ok(true)
+                })?;
+
+                history.push(ChatMessage {
+                    role: "assistant".to_string(),
+                    content: reply,
+                });
+
+                println!(
+                    "\n[{} tok | {:.2} tok/s | prefill {:.2}s (cached {} tok){}]\n",
+                    stats.completion_tokens,
+                    stats.decode_tps(),
+                    stats.prefill_s,
+                    stats.cached_prefix_tokens,
+                    if stats.mtp_total > 0 {
+                        format!(
+                            " | MTP {}/{} ({:.1}%)",
+                            stats.mtp_hits,
+                            stats.mtp_total,
+                            stats.mtp_hits as f64 / stats.mtp_total as f64 * 100.0
+                        )
+                    } else {
+                        String::new()
+                    }
+                );
+            }
+            Ok(())
+        }
+        Commands::Serve {
+            q4halo,
+            model_dir,
+            host,
+            port,
+            max_seq_len,
+            thinking,
+            no_mtp,
+        } => {
+            let t_load = Instant::now();
+            let tokenizer = Qwen4Tokenizer::from_model_dir(&model_dir)?;
+            let model = Qwen4Model::load_q4halo(&q4halo, &model_dir, max_seq_len)?;
+            println!(
+                "Loaded Qwen4-35B-A3B ({}) in {:.2}s | ctx={}",
+                q4halo.display(),
+                t_load.elapsed().as_secs_f64(),
+                max_seq_len
+            );
+            let session = ChatSession::new(model, tokenizer);
+            server::run_openai_server(session, &host, port, !no_mtp, thinking)
         }
     }
 }

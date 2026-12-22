@@ -10,3 +10,5 @@ qwen4-core = { path = "../qwen4-core" }
 qwen4-hip = { path = "../qwen4-hip" }
 qwen4-model = { path = "../qwen4-model" }
 qwen4-weights = { path = "../qwen4-weights" }
+serde.workspace = true
+serde_json.workspace = true
