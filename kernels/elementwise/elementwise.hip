@@ -113,8 +113,11 @@ extern "C" __global__ void moe_router_softmax_topk_f32(
 
     const float* row = logits + (uint64_t)tok * num_experts;
 
-    __shared__ float s_probs[256];
     __shared__ float s_wave_buf[8];
+    __shared__ int32_t s_wave_idx[8];
+    __shared__ int32_t s_best_i;
+    __shared__ int32_t s_out_idx[16];
+    __shared__ float s_out_w[16];
 
     float val = (tid < num_experts) ? row[tid] : -1e30f;
     float wmax = wave_reduce_max(val);
@@ -141,34 +144,59 @@ extern "C" __global__ void moe_router_softmax_topk_f32(
     }
     __syncthreads();
 
-    float prob = exp_v / s_wave_buf[0];
-    if (tid < 256) {
-        s_probs[tid] = (tid < num_experts) ? prob : -1.0f;
-    }
-    __syncthreads();
+    float p = (tid < num_experts) ? (exp_v / s_wave_buf[0]) : -2.0f;
+    int32_t my_idx = (int32_t)tid;
 
-    // Thread 0 performs deterministic top-k extraction (k=8 over 256 items is ~2048 ops in LDS, <1 us)
+    // Parallel 256-thread deterministic top-k extraction (32x faster than serial tid==0 loop!)
+    for (uint32_t k = 0; k < top_k; ++k) {
+        float mv = p;
+        int32_t mi = my_idx;
+        #pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) {
+            float ov = __shfl_xor(mv, off, 32);
+            int32_t oi = __shfl_xor(mi, off, 32);
+            if (ov > mv || (ov == mv && oi < mi)) {
+                mv = ov;
+                mi = oi;
+            }
+        }
+        if (lane == 0) {
+            s_wave_buf[wave] = mv;
+            s_wave_idx[wave] = mi;
+        }
+        __syncthreads();
+
+        if (wave == 0) {
+            float bv = (lane < 8) ? s_wave_buf[lane] : -2.0f;
+            int32_t bi = (lane < 8) ? s_wave_idx[lane] : 1000000;
+            #pragma unroll
+            for (int off = 4; off >= 1; off >>= 1) {
+                float ov = __shfl_xor(bv, off, 32);
+                int32_t oi = __shfl_xor(bi, off, 32);
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            if (lane == 0) {
+                s_out_idx[k] = bi;
+                s_out_w[k] = bv;
+                s_best_i = bi;
+            }
+        }
+        __syncthreads();
+        if (my_idx == s_best_i) p = -2.0f;
+    }
+
     if (tid == 0) {
         int32_t* out_idx = topk_indices + (uint64_t)tok * top_k;
         float* out_w = topk_weights + (uint64_t)tok * top_k;
         float sum_top = 0.0f;
-
         for (uint32_t k = 0; k < top_k; ++k) {
-            int32_t best_i = 0;
-            float best_v = -2.0f;
-            for (uint32_t e = 0; e < num_experts; ++e) {
-                float p = s_probs[e];
-                if (p > best_v) {
-                    best_v = p;
-                    best_i = (int32_t)e;
-                }
-            }
-            out_idx[k] = best_i;
-            out_w[k] = best_v;
-            sum_top += best_v;
-            s_probs[best_i] = -2.0f;
+            out_idx[k] = s_out_idx[k];
+            out_w[k] = s_out_w[k];
+            sum_top += s_out_w[k];
         }
-
         if (renormalize != 0 && sum_top > 0.0f) {
             float inv = 1.0f / sum_top;
             for (uint32_t k = 0; k < top_k; ++k) {

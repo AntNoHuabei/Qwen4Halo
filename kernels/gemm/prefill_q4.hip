@@ -632,6 +632,71 @@ extern "C" __global__ void causal_conv1d_batch_f32_bf16w(
     st[0] = s0; st[1] = s1; st[2] = s2;
 }
 
+// Parallel Batch Causal Conv1D (k=4, 16 tokens/block across batch -> 4096 blocks on 40 CUs!).
+// Read-only on conv_state so all batch tiles run 100% in parallel with zero data race.
+// Grid: ((channels + 255) / 256, (batch + 15) / 16, 1), Block: (256, 1, 1).
+extern "C" __global__ void causal_conv1d_parallel_f32_bf16w(
+    const float* __restrict__ x_new,
+    const float* __restrict__ conv_state,
+    const uint16_t* __restrict__ weight_bf16,
+    float* __restrict__ out,
+    uint32_t batch,
+    uint32_t channels
+) {
+    uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t b0 = blockIdx.y * 16u;
+    if (c >= channels || b0 >= batch) return;
+
+    const uint16_t* w = weight_bf16 + (uint64_t)c * 4u;
+    float w0 = bf16_to_f32(w[0]);
+    float w1 = bf16_to_f32(w[1]);
+    float w2 = bf16_to_f32(w[2]);
+    float w3 = bf16_to_f32(w[3]);
+
+    float s0, s1, s2;
+    if (b0 == 0u) {
+        const float* st = conv_state + (uint64_t)c * 3u;
+        s0 = st[0]; s1 = st[1]; s2 = st[2];
+    } else {
+        s0 = x_new[(uint64_t)(b0 - 3u) * channels + c];
+        s1 = x_new[(uint64_t)(b0 - 2u) * channels + c];
+        s2 = x_new[(uint64_t)(b0 - 1u) * channels + c];
+    }
+
+    uint32_t b_end = b0 + 16u;
+    if (b_end > batch) b_end = batch;
+    for (uint32_t b = b0; b < b_end; ++b) {
+        float x = x_new[(uint64_t)b * channels + c];
+        float a = fmaf(s0, w0, fmaf(s1, w1, fmaf(s2, w2, x * w3)));
+        out[(uint64_t)b * channels + c] = silu_f32(a);
+        s0 = s1; s1 = s2; s2 = x;
+    }
+}
+
+extern "C" __global__ void causal_conv1d_update_state_f32(
+    const float* __restrict__ x_new,
+    float* __restrict__ conv_state,
+    uint32_t batch,
+    uint32_t channels
+) {
+    uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels || batch == 0u) return;
+    float* st = conv_state + (uint64_t)c * 3u;
+    if (batch >= 3u) {
+        st[0] = x_new[(uint64_t)(batch - 3u) * channels + c];
+        st[1] = x_new[(uint64_t)(batch - 2u) * channels + c];
+        st[2] = x_new[(uint64_t)(batch - 1u) * channels + c];
+    } else if (batch == 2u) {
+        st[0] = st[2];
+        st[1] = x_new[c];
+        st[2] = x_new[(uint64_t)channels + c];
+    } else {
+        st[0] = st[1];
+        st[1] = st[2];
+        st[2] = x_new[c];
+    }
+}
+
 // Batch-B Fused float4 Gated DeltaNet + Sigmoid-Gated RMSNorm across B tokens in ONE launch!
 // Keeps state_s hot in L2 cache across all B steps!
 // Grid: (num_v_heads, 1, 1), Block: (32, 1, 1).
@@ -838,16 +903,34 @@ extern "C" __global__ void hc_broadcast_inject_batch_f32(
     float* __restrict__ hyper_streams, const float* __restrict__ block_out, const float* __restrict__ inj_logits,
     uint32_t batch, uint32_t hc_count, uint32_t hidden
 ) {
-    uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t d4 = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t d = d4 * 4u;
     uint32_t tok = blockIdx.y;
     if (d >= hidden || tok >= batch) return;
-    float bo = block_out[(uint64_t)tok * hidden + d];
     uint64_t h_base = (uint64_t)tok * hc_count * hidden;
     const float* inj = inj_logits + (uint64_t)tok * hc_count;
-    for (uint32_t s = 0; s < hc_count; ++s) {
-        float w = 2.0f * sigmoid_f32(inj[s] / (float)hc_count);
-        hyper_streams[h_base + (uint64_t)s * hidden + d] =
-            fmaf(w, bo, hyper_streams[h_base + (uint64_t)s * hidden + d]);
+    float inv_hc = 1.0f / (float)hc_count;
+    if (d + 3u < hidden) {
+        float4 bo = *reinterpret_cast<const float4*>(block_out + (uint64_t)tok * hidden + d);
+        for (uint32_t s = 0; s < hc_count; ++s) {
+            float w = 2.0f * sigmoid_f32(inj[s] * inv_hc);
+            float4* dst = reinterpret_cast<float4*>(hyper_streams + h_base + (uint64_t)s * hidden + d);
+            float4 hs = *dst;
+            hs.x = fmaf(w, bo.x, hs.x);
+            hs.y = fmaf(w, bo.y, hs.y);
+            hs.z = fmaf(w, bo.z, hs.z);
+            hs.w = fmaf(w, bo.w, hs.w);
+            *dst = hs;
+        }
+    } else {
+        for (uint32_t i = d; i < hidden && i < d + 4u; ++i) {
+            float bo = block_out[(uint64_t)tok * hidden + i];
+            for (uint32_t s = 0; s < hc_count; ++s) {
+                float w = 2.0f * sigmoid_f32(inj[s] * inv_hc);
+                hyper_streams[h_base + (uint64_t)s * hidden + i] =
+                    fmaf(w, bo, hyper_streams[h_base + (uint64_t)s * hidden + i]);
+            }
+        }
     }
 }
 

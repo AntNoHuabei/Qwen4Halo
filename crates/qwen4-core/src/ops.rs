@@ -120,6 +120,8 @@ pub struct Qwen4Kernels {
     fn_moe_gate_up_swiglu_batch_q4: HipFunction,
     fn_moe_down_accum_batch_q4: HipFunction,
     fn_causal_conv1d_batch: HipFunction,
+    fn_causal_conv1d_parallel: HipFunction,
+    fn_causal_conv1d_update_state: HipFunction,
     fn_kv_append_batch: HipFunction,
     fn_gqa_causal_attn_batch: HipFunction,
     fn_repeat_streams_batch: HipFunction,
@@ -155,6 +157,8 @@ pub struct Qwen4Kernels {
     fn_wmma_i8_gemm_q4g64: HipFunction,
     fn_moe_grouped_gate_up_swiglu_i8_q4: HipFunction,
     fn_moe_grouped_down_accum_i8_q4: HipFunction,
+    fn_hc_norm_quant_inject_batch: HipFunction,
+    fn_wmma_i8_hc_up_gated_mean_q4: HipFunction,
 }
 
 impl Qwen4Kernels {
@@ -341,12 +345,20 @@ impl Qwen4Kernels {
             mod_prefill_wmma.get_function("moe_grouped_gate_up_swiglu_i8_q4g64")?;
         let fn_moe_grouped_down_accum_i8_q4 =
             mod_prefill_wmma.get_function("moe_grouped_down_accum_i8_q4g64")?;
+        let fn_hc_norm_quant_inject_batch =
+            mod_prefill_wmma.get_function("hc_norm_quant_inject_batch_f32")?;
+        let fn_wmma_i8_hc_up_gated_mean_q4 =
+            mod_prefill_wmma.get_function("wmma_i8_hc_up_gated_mean_q4g64")?;
         let fn_moe_gate_up_swiglu_batch_q4 =
             mod_prefill_q4.get_function("moe_topk_gate_up_swiglu_batch_q4g64")?;
         let fn_moe_down_accum_batch_q4 =
             mod_prefill_q4.get_function("moe_topk_down_accum_batch_q4g64")?;
         let fn_causal_conv1d_batch =
             mod_prefill_q4.get_function("causal_conv1d_batch_f32_bf16w")?;
+        let fn_causal_conv1d_parallel =
+            mod_prefill_q4.get_function("causal_conv1d_parallel_f32_bf16w")?;
+        let fn_causal_conv1d_update_state =
+            mod_prefill_q4.get_function("causal_conv1d_update_state_f32")?;
         let fn_kv_append_batch = mod_prefill_q4.get_function("kv_cache_append_batch_f32")?;
         let fn_gqa_causal_attn_batch =
             mod_prefill_q4.get_function("gqa_causal_attn_batch_f32")?;
@@ -466,6 +478,8 @@ impl Qwen4Kernels {
             fn_moe_gate_up_swiglu_batch_q4,
             fn_moe_down_accum_batch_q4,
             fn_causal_conv1d_batch,
+            fn_causal_conv1d_parallel,
+            fn_causal_conv1d_update_state,
             fn_kv_append_batch,
             fn_gqa_causal_attn_batch,
             fn_repeat_streams_batch,
@@ -499,6 +513,8 @@ impl Qwen4Kernels {
             fn_wmma_i8_gemm_q4g64,
             fn_moe_grouped_gate_up_swiglu_i8_q4,
             fn_moe_grouped_down_accum_i8_q4,
+            fn_hc_norm_quant_inject_batch,
+            fn_wmma_i8_hc_up_gated_mean_q4,
         })
     }
 
@@ -4080,6 +4096,32 @@ impl Qwen4Kernels {
             &mut bb as *mut _ as *mut c_void,
             &mut ch as *mut _ as *mut c_void,
         ];
+        if batch >= 64 {
+            unsafe {
+                self.fn_causal_conv1d_parallel.launch(
+                    [channels.div_ceil(256), batch.div_ceil(16), 1],
+                    [256, 1, 1],
+                    0,
+                    stream,
+                    &mut params,
+                )?;
+            }
+            let mut upd_params = [
+                &mut xp as *mut _ as *mut c_void,
+                &mut sp as *mut _ as *mut c_void,
+                &mut bb as *mut _ as *mut c_void,
+                &mut ch as *mut _ as *mut c_void,
+            ];
+            return unsafe {
+                self.fn_causal_conv1d_update_state.launch(
+                    [channels.div_ceil(256), 1, 1],
+                    [256, 1, 1],
+                    0,
+                    stream,
+                    &mut upd_params,
+                )
+            };
+        }
         unsafe {
             self.fn_causal_conv1d_batch.launch(
                 [channels.div_ceil(256), 1, 1],
@@ -4242,6 +4284,102 @@ impl Qwen4Kernels {
         unsafe {
             self.fn_quantize_f32_to_i8_per_row.launch(
                 [rows, 1, 1],
+                [256, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_norm_quant_inject_batch_f32(
+        &self,
+        stream: &HipStream,
+        hc_streams: &DeviceBuffer,
+        prev_block_out: Option<&DeviceBuffer>,
+        prev_inj_logits: Option<&DeviceBuffer>,
+        norm_w: &DeviceBuffer,
+        inj_w: Option<&DeviceBuffer>,
+        hc_normed_bf16: &DeviceBuffer,
+        x_i8: &DeviceBuffer,
+        x_scales: &DeviceBuffer,
+        inj_out: &DeviceBuffer,
+        batch: u32,
+        eps: f32,
+    ) -> Result<()> {
+        let mut sp = hc_streams.as_ptr();
+        let mut pbop = prev_block_out.map_or(std::ptr::null_mut(), |b| b.as_ptr());
+        let mut pip = prev_inj_logits.map_or(std::ptr::null_mut(), |b| b.as_ptr());
+        let mut nwp = norm_w.as_ptr();
+        let mut iwp = inj_w.map_or(std::ptr::null_mut(), |b| b.as_ptr());
+        let mut hnp = hc_normed_bf16.as_ptr();
+        let mut xip = x_i8.as_ptr();
+        let mut xsp = x_scales.as_ptr();
+        let mut iop = inj_out.as_ptr();
+        let mut bb = batch;
+        let mut ep = eps;
+        let mut params = [
+            &mut sp as *mut _ as *mut c_void,
+            &mut pbop as *mut _ as *mut c_void,
+            &mut pip as *mut _ as *mut c_void,
+            &mut nwp as *mut _ as *mut c_void,
+            &mut iwp as *mut _ as *mut c_void,
+            &mut hnp as *mut _ as *mut c_void,
+            &mut xip as *mut _ as *mut c_void,
+            &mut xsp as *mut _ as *mut c_void,
+            &mut iop as *mut _ as *mut c_void,
+            &mut bb as *mut _ as *mut c_void,
+            &mut ep as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_hc_norm_quant_inject_batch.launch(
+                [batch, 1, 1],
+                [256, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn wmma_i8_hc_up_gated_mean_q4g64(
+        &self,
+        stream: &HipStream,
+        w_qs: &DeviceBuffer,
+        w_scales: &DeviceBuffer,
+        x_i8: &DeviceBuffer,
+        x_scales: &DeviceBuffer,
+        h_norm: &DeviceBuffer,
+        mixed_out: &DeviceBuffer,
+        batch: u32,
+        hc_count: u32,
+        hidden: u32,
+    ) -> Result<()> {
+        let mut qp = w_qs.as_ptr();
+        let mut wsp = w_scales.as_ptr();
+        let mut xp = x_i8.as_ptr();
+        let mut xsp = x_scales.as_ptr();
+        let mut hnp = h_norm.as_ptr();
+        let mut mop = mixed_out.as_ptr();
+        let mut bb = batch;
+        let mut hc = hc_count;
+        let mut hd = hidden;
+        let mut params = [
+            &mut qp as *mut _ as *mut c_void,
+            &mut wsp as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut xsp as *mut _ as *mut c_void,
+            &mut hnp as *mut _ as *mut c_void,
+            &mut mop as *mut _ as *mut c_void,
+            &mut bb as *mut _ as *mut c_void,
+            &mut hc as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_wmma_i8_hc_up_gated_mean_q4.launch(
+                [hidden.div_ceil(64), batch.div_ceil(64), 1],
                 [256, 1, 1],
                 0,
                 stream,
@@ -4802,7 +4940,7 @@ impl Qwen4Kernels {
         ];
         unsafe {
             self.fn_hc_broadcast_inject_batch.launch(
-                [hidden.div_ceil(256), batch, 1],
+                [hidden.div_ceil(1024), batch, 1],
                 [256, 1, 1],
                 0,
                 stream,
