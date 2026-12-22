@@ -124,7 +124,7 @@ impl Qwen4Tokenizer {
             specials_sorted.push((content, id));
         }
         // Longest match first
-        specials_sorted.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        specials_sorted.sort_by_key(|b| std::cmp::Reverse(b.0.len()));
 
         let pad_id = *special_to_id.get("<|endoftext|>").unwrap_or(&248_044);
         let im_start_id = *special_to_id.get("<|im_start|>").unwrap_or(&248_045);
@@ -336,10 +336,7 @@ fn match_contraction(rest: &str) -> Option<usize> {
     }
     if b.len() >= 3 {
         let c2 = b[2].to_ascii_lowercase();
-        if (c1 == b'r' && c2 == b'e')
-            || (c1 == b'v' && c2 == b'e')
-            || (c1 == b'l' && c2 == b'l')
-        {
+        if ((c1 == b'r' || c1 == b'v') && c2 == b'e') || (c1 == b'l' && c2 == b'l') {
             return Some(3);
         }
     }
@@ -372,21 +369,23 @@ fn next_pretoken_end(text: &str, start: usize) -> usize {
         }
         return start + end;
     }
-    if c0 != '\r' && c0 != '\n' && !is_letter(c0) && !is_number(c0) {
-        if let Some((idx1, c1)) = iter.clone().next() {
-            if is_letter_or_mark(c1) {
-                let tail_base = idx1 + c1.len_utf8();
-                let mut end = tail_base;
-                for (idx, ch) in rest[tail_base..].char_indices() {
-                    if is_letter_or_mark(ch) {
-                        end = tail_base + idx + ch.len_utf8();
-                    } else {
-                        break;
-                    }
-                }
-                return start + end;
+    if c0 != '\r'
+        && c0 != '\n'
+        && !is_letter(c0)
+        && !is_number(c0)
+        && let Some((idx1, c1)) = iter.clone().next()
+        && is_letter_or_mark(c1)
+    {
+        let tail_base = idx1 + c1.len_utf8();
+        let mut end = tail_base;
+        for (idx, ch) in rest[tail_base..].char_indices() {
+            if is_letter_or_mark(ch) {
+                end = tail_base + idx + ch.len_utf8();
+            } else {
+                break;
             }
         }
+        return start + end;
     }
 
     // Branch 3: \p{N} (single digit)

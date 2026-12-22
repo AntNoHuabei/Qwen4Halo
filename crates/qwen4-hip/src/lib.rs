@@ -234,6 +234,9 @@ impl DeviceBuffer {
     }
 
     pub fn copy_from_host_bytes(&self, src: &[u8]) -> Result<()> {
+        if src.is_empty() {
+            return Ok(());
+        }
         assert!(
             src.len() <= self.len,
             "copy_from_host_bytes: src len {} > device buf len {}",
@@ -254,6 +257,9 @@ impl DeviceBuffer {
     }
 
     pub fn copy_to_host_bytes(&self, dst: &mut [u8]) -> Result<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
         assert!(
             dst.len() <= self.len,
             "copy_to_host_bytes: dst len {} > device buf len {}",

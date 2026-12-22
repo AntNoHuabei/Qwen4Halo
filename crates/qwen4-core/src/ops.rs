@@ -1,3 +1,5 @@
+#![allow(clippy::too_many_arguments)]
+
 use std::ffi::c_void;
 
 use qwen4_hip::{
@@ -115,6 +117,10 @@ impl Qwen4Kernels {
         eps: f32,
         weight_offset: f32,
     ) -> Result<()> {
+        assert!(dim > 0, "rmsnorm requires dim > 0");
+        if num_rows == 0 {
+            return Ok(());
+        }
         let mut x_ptr = x.as_ptr();
         let mut w_ptr = weight_bf16.as_ptr();
         let mut out_ptr = out.as_ptr();
@@ -143,6 +149,9 @@ impl Qwen4Kernels {
         num_rows: u32,
         inter_dim: u32,
     ) -> Result<()> {
+        if num_rows == 0 || inter_dim == 0 {
+            return Ok(());
+        }
         let mut gu_ptr = gate_up.as_ptr();
         let mut out_ptr = out.as_ptr();
         let mut rows = num_rows;
@@ -173,7 +182,17 @@ impl Qwen4Kernels {
         top_k: u32,
         renormalize: bool,
     ) -> Result<()> {
-        assert!(num_experts <= 256, "kernel supports up to 256 experts");
+        assert!(
+            num_experts > 0 && num_experts <= 256,
+            "kernel supports 1..=256 experts, got {num_experts}"
+        );
+        assert!(
+            top_k > 0 && top_k <= num_experts,
+            "top_k ({top_k}) must be in 1..={num_experts}"
+        );
+        if num_tokens == 0 {
+            return Ok(());
+        }
         let mut l_ptr = logits.as_ptr();
         let mut i_ptr = topk_indices.as_ptr();
         let mut w_ptr = topk_weights.as_ptr();
@@ -203,7 +222,10 @@ impl Qwen4Kernels {
         m: u32,
         k: u32,
     ) -> Result<()> {
-        assert!(k % 8 == 0, "gemv_bf16_f32 requires k % 8 == 0, got {k}");
+        assert!(k.is_multiple_of(8), "gemv_bf16_f32 requires k % 8 == 0, got {k}");
+        if m == 0 || k == 0 {
+            return Ok(());
+        }
         let mut w_ptr = w_bf16.as_ptr();
         let mut x_ptr = x.as_ptr();
         let mut y_ptr = y.as_ptr();
@@ -239,7 +261,10 @@ impl Qwen4Kernels {
         m: u32,
         k: u32,
     ) -> Result<()> {
-        assert!(k % 32 == 0, "gemv_q8g32_f32 requires k % 32 == 0, got {k}");
+        assert!(k.is_multiple_of(32), "gemv_q8g32_f32 requires k % 32 == 0, got {k}");
+        if m == 0 || k == 0 {
+            return Ok(());
+        }
         let mut qp = w_qs.as_ptr();
         let mut sp = w_scales.as_ptr();
         let mut xp = x.as_ptr();
@@ -277,7 +302,10 @@ impl Qwen4Kernels {
         m: u32,
         k: u32,
     ) -> Result<()> {
-        assert!(k % 64 == 0, "gemv_q4g64_f32 requires k % 64 == 0, got {k}");
+        assert!(k.is_multiple_of(64), "gemv_q4g64_f32 requires k % 64 == 0, got {k}");
+        if m == 0 || k == 0 {
+            return Ok(());
+        }
         let mut qp = w_qs.as_ptr();
         let mut sp = w_scales.as_ptr();
         let mut xp = x.as_ptr();
@@ -318,7 +346,10 @@ impl Qwen4Kernels {
         inter_dim: u32,
         hidden: u32,
     ) -> Result<()> {
-        assert!(hidden % 64 == 0);
+        assert!(hidden.is_multiple_of(64));
+        if top_k == 0 || inter_dim == 0 || hidden == 0 {
+            return Ok(());
+        }
         let mut qp = w_qs.as_ptr();
         let mut sp = w_scales.as_ptr();
         let mut xp = x.as_ptr();
@@ -364,7 +395,10 @@ impl Qwen4Kernels {
         hidden: u32,
         inter_dim: u32,
     ) -> Result<()> {
-        assert!(inter_dim % 64 == 0);
+        assert!(inter_dim.is_multiple_of(64));
+        if top_k == 0 || hidden == 0 || inter_dim == 0 {
+            return Ok(());
+        }
         let mut qp = w_qs.as_ptr();
         let mut sp = w_scales.as_ptr();
         let mut hp = h.as_ptr();
@@ -414,6 +448,13 @@ impl Qwen4Kernels {
         sec_w: u32,
         rope_theta: f32,
     ) -> Result<()> {
+        assert!(
+            rotary_dim.is_multiple_of(2) && rotary_dim > 0 && rotary_dim <= head_dim,
+            "invalid rotary_dim={rotary_dim} for head_dim={head_dim}"
+        );
+        if num_tokens == 0 || num_heads == 0 {
+            return Ok(());
+        }
         let mut x_ptr = x.as_ptr();
         let mut pt_ptr = pos_t.as_ptr();
         let mut ph_ptr = pos_h.as_ptr();
@@ -462,6 +503,10 @@ impl Qwen4Kernels {
         kernel_dim: u32,
         apply_silu: bool,
     ) -> Result<()> {
+        assert!(kernel_dim > 0, "causal_conv1d requires kernel_dim > 0");
+        if channels == 0 {
+            return Ok(());
+        }
         let mut x_ptr = x_new.as_ptr();
         let mut st_ptr = conv_state.as_ptr();
         let mut w_ptr = weight_bf16.as_ptr();
@@ -503,6 +548,17 @@ impl Qwen4Kernels {
         l2_norm_qk: bool,
         eps: f32,
     ) -> Result<()> {
+        assert!(
+            num_k_heads > 0 && num_v_heads.is_multiple_of(num_k_heads),
+            "num_v_heads ({num_v_heads}) must be a multiple of num_k_heads ({num_k_heads})"
+        );
+        assert!(
+            k_dim > 0 && k_dim <= 128 && v_dim > 0 && v_dim <= 128,
+            "gated_deltanet_step_f32 supports k_dim, v_dim in 1..=128"
+        );
+        if num_v_heads == 0 {
+            return Ok(());
+        }
         let mut qp = q_all.as_ptr();
         let mut kp = k_all.as_ptr();
         let mut vp = v_all.as_ptr();
@@ -551,6 +607,14 @@ impl Qwen4Kernels {
         head_dim: u32,
         attn_scale: f32,
     ) -> Result<()> {
+        assert!(
+            num_kv_heads > 0 && num_q_heads.is_multiple_of(num_kv_heads),
+            "num_q_heads ({num_q_heads}) must be a multiple of num_kv_heads ({num_kv_heads})"
+        );
+        assert!(head_dim > 0 && head_dim <= 256, "gqa_decode_attn_f32 supports head_dim in 1..=256");
+        if num_q_heads == 0 {
+            return Ok(());
+        }
         let mut qp = q.as_ptr();
         let mut kp = k_cache.as_ptr();
         let mut vp = v_cache.as_ptr();
@@ -589,7 +653,10 @@ impl Qwen4Kernels {
         inter_dim: u32,
         hidden: u32,
     ) -> Result<()> {
-        assert!(hidden % 8 == 0);
+        assert!(hidden.is_multiple_of(8));
+        if top_k == 0 || inter_dim == 0 || hidden == 0 {
+            return Ok(());
+        }
         let mut wp = w_gate_up.as_ptr();
         let mut xp = x.as_ptr();
         let mut ip = topk_idx.as_ptr();
@@ -632,7 +699,10 @@ impl Qwen4Kernels {
         hidden: u32,
         inter_dim: u32,
     ) -> Result<()> {
-        assert!(inter_dim % 8 == 0);
+        assert!(inter_dim.is_multiple_of(8));
+        if top_k == 0 || hidden == 0 || inter_dim == 0 {
+            return Ok(());
+        }
         let mut wp = w_down.as_ptr();
         let mut hp = h.as_ptr();
         let mut ip = topk_idx.as_ptr();
@@ -676,7 +746,10 @@ impl Qwen4Kernels {
         n: u32,
         k: u32,
     ) -> Result<()> {
-        assert!(k % 32 == 0, "wmma_gemm_bf16_nt_f32 requires k % 32 == 0, got {k}");
+        assert!(k.is_multiple_of(32), "wmma_gemm_bf16_nt_f32 requires k % 32 == 0, got {k}");
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
         let mut ap = a_bf16.as_ptr();
         let mut bp = b_bf16.as_ptr();
         let mut cp = c_f32.as_ptr();
@@ -795,6 +868,10 @@ impl Qwen4Kernels {
         hc_count: u32,
         hidden: u32,
     ) -> Result<()> {
+        assert!(hc_count > 0 && hc_count <= 8, "hc_mix_inject_f32 supports hc_count in 1..=8");
+        if hidden == 0 {
+            return Ok(());
+        }
         let mut sp = streams.as_ptr();
         let mut mp = mix_mat.as_ptr();
         let mut ip = inject_w.map(|b| b.as_ptr()).unwrap_or(std::ptr::null_mut());
@@ -1327,7 +1404,7 @@ mod tests {
                 let e = topk_idx[slot] as usize;
                 let rw = topk_w[slot] as f64;
                 let mut h_cpu = vec![0.0f64; inter];
-                for col in 0..inter {
+                for (col, h_slot) in h_cpu.iter_mut().enumerate() {
                     let mut g = 0.0f64;
                     let mut u = 0.0f64;
                     let base_g = (e * 2 * inter + col) * hidden;
@@ -1337,15 +1414,15 @@ mod tests {
                         g += bf16_to_f32(w_gu[base_g + k]) as f64 * xv;
                         u += bf16_to_f32(w_gu[base_u + k]) as f64 * xv;
                     }
-                    h_cpu[col] = (g / (1.0 + (-g).exp())) * u;
+                    *h_slot = (g / (1.0 + (-g).exp())) * u;
                 }
-                for row in 0..hidden {
+                for (row, y_slot) in y_cpu.iter_mut().enumerate() {
                     let mut acc = 0.0f64;
                     let base_d = (e * hidden + row) * inter;
-                    for col in 0..inter {
-                        acc += bf16_to_f32(w_dn[base_d + col]) as f64 * h_cpu[col];
+                    for (col, &hv) in h_cpu.iter().enumerate() {
+                        acc += bf16_to_f32(w_dn[base_d + col]) as f64 * hv;
                     }
-                    y_cpu[row] += rw * acc;
+                    *y_slot += rw * acc;
                 }
             }
 
@@ -1512,7 +1589,7 @@ mod tests {
                 let e = topk_idx[slot] as usize;
                 let rw = topk_w[slot] as f64;
                 let mut h_cpu = vec![0.0f64; inter];
-                for col in 0..inter {
+                for (col, h_slot) in h_cpu.iter_mut().enumerate() {
                     let mut g = 0.0f64;
                     let mut u = 0.0f64;
                     let bg = (e * 2 * inter + col) * hidden;
@@ -1522,15 +1599,15 @@ mod tests {
                         g += deq_gu[bg + k] as f64 * xv;
                         u += deq_gu[bu + k] as f64 * xv;
                     }
-                    h_cpu[col] = (g / (1.0 + (-g).exp())) * u;
+                    *h_slot = (g / (1.0 + (-g).exp())) * u;
                 }
-                for row in 0..hidden {
+                for (row, y_slot) in y_cpu.iter_mut().enumerate() {
                     let mut acc = 0.0f64;
                     let bd = (e * hidden + row) * inter;
-                    for col in 0..inter {
-                        acc += deq_dn[bd + col] as f64 * h_cpu[col];
+                    for (col, &hv) in h_cpu.iter().enumerate() {
+                        acc += deq_dn[bd + col] as f64 * hv;
                     }
-                    y_cpu[row] += rw * acc;
+                    *y_slot += rw * acc;
                 }
             }
 

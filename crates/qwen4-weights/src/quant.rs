@@ -44,7 +44,7 @@ pub fn quantize_f32_to_q8g32(src: &[f32], rows: usize, cols: usize) -> Quantized
         let row_q = &mut qs[r * cols..(r + 1) * cols];
         let row_s = &mut scales[r * groups_per_row..(r + 1) * groups_per_row];
 
-        for g in 0..groups_per_row {
+        for (g, scale_slot) in row_s.iter_mut().enumerate().take(groups_per_row) {
             let off = g * Q8_GROUP_SIZE;
             let mut max_abs = 0.0f32;
             for i in 0..Q8_GROUP_SIZE {
@@ -52,7 +52,7 @@ pub fn quantize_f32_to_q8g32(src: &[f32], rows: usize, cols: usize) -> Quantized
             }
             let scale = if max_abs > 0.0 { max_abs / 127.0 } else { 0.0 };
             let inv_scale = if scale > 0.0 { 1.0 / scale } else { 0.0 };
-            row_s[g] = scale;
+            *scale_slot = scale;
             for i in 0..Q8_GROUP_SIZE {
                 let q = (row_src[off + i] * inv_scale).round().clamp(-127.0, 127.0) as i8;
                 row_q[off + i] = q;

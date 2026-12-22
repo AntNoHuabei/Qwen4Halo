@@ -376,11 +376,11 @@ impl SafetensorsIndex {
             let sec = WeightSection::classify(name);
             let entry = out.entry(sec).or_default();
             entry.tensor_count += 1;
-            if let Some(shard) = self.open_shards.get(shard_name) {
-                if let Some(meta) = shard.tensor_meta(name) {
-                    entry.inspected_tensors += 1;
-                    entry.inspected_bytes += meta.num_bytes() as u64;
-                }
+            if let Some(shard) = self.open_shards.get(shard_name)
+                && let Some(meta) = shard.tensor_meta(name)
+            {
+                entry.inspected_tensors += 1;
+                entry.inspected_bytes += meta.num_bytes() as u64;
             }
         }
         out

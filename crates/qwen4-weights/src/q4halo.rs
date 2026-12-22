@@ -277,6 +277,28 @@ impl Q4HaloFile {
         let manifest: Q4HaloManifest = serde_json::from_slice(&mmap[manifest_offset..manifest_end])?;
         let mut by_name = HashMap::with_capacity(manifest.tensors.len());
         for (idx, t) in manifest.tensors.iter().enumerate() {
+            let end = (t.file_offset as usize)
+                .checked_add(t.byte_len as usize)
+                .ok_or_else(|| {
+                    Q4HaloError::InvalidFormat(format!("offset overflow for tensor `{}`", t.name))
+                })?;
+            if end > mmap.len() {
+                return Err(Q4HaloError::InvalidFormat(format!(
+                    "tensor `{}` payload exceeds file size",
+                    t.name
+                )));
+            }
+            if let (Some(so), Some(sl)) = (t.scales_offset, t.scales_len) {
+                let s_end = (so as usize).checked_add(sl as usize).ok_or_else(|| {
+                    Q4HaloError::InvalidFormat(format!("scales overflow for tensor `{}`", t.name))
+                })?;
+                if s_end > mmap.len() || sl % 4 != 0 || so % 4 != 0 {
+                    return Err(Q4HaloError::InvalidFormat(format!(
+                        "invalid scales slice for tensor `{}`",
+                        t.name
+                    )));
+                }
+            }
             by_name.insert(t.name.clone(), idx);
         }
 
@@ -315,6 +337,13 @@ impl Q4HaloFile {
             _ => Ok(None),
         }
     }
+}
+
+/// Safely decode little-endian `u16` values from an arbitrary byte slice without alignment UB.
+fn bytes_to_u16_le_safe(raw: &[u8]) -> Vec<u16> {
+    raw.chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect()
 }
 
 fn map_section(ws: WeightSection) -> Q4HaloSectionId {
@@ -405,10 +434,8 @@ pub fn pack_safetensors_to_q4halo(
             QuantFormat::Q8G32 => {
                 let cols = *meta.shape.last().unwrap();
                 let rows = meta.num_elements() / cols;
-                let bf16 = unsafe {
-                    std::slice::from_raw_parts(raw.as_ptr() as *const u16, raw.len() / 2)
-                };
-                let q8 = quantize_bf16_to_q8g32(bf16, rows, cols);
+                let bf16 = bytes_to_u16_le_safe(raw);
+                let q8 = quantize_bf16_to_q8g32(&bf16, rows, cols);
                 let qs_u8 = unsafe {
                     std::slice::from_raw_parts(q8.qs.as_ptr() as *const u8, q8.qs.len())
                 };
@@ -425,10 +452,8 @@ pub fn pack_safetensors_to_q4halo(
             QuantFormat::Q4G64 => {
                 let cols = *meta.shape.last().unwrap();
                 let rows = meta.num_elements() / cols;
-                let bf16 = unsafe {
-                    std::slice::from_raw_parts(raw.as_ptr() as *const u16, raw.len() / 2)
-                };
-                let q4 = quantize_bf16_to_q4g64(bf16, rows, cols);
+                let bf16 = bytes_to_u16_le_safe(raw);
+                let q4 = quantize_bf16_to_q4g64(&bf16, rows, cols);
                 writer.write_quant_tensor(
                     name,
                     sec,

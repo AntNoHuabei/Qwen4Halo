@@ -24,7 +24,7 @@ extern "C" __global__ void causal_conv1d_step_f32_bf16w(
     uint32_t apply_silu
 ) {
     uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= channels) return;
+    if (c >= channels || kernel_dim == 0u) return;
 
     uint32_t state_len = kernel_dim - 1u;
     float* st = conv_state + (uint64_t)c * state_len;
@@ -81,7 +81,7 @@ extern "C" __global__ void gated_deltanet_step_f32(
 ) {
     uint32_t vh = blockIdx.x;
     uint32_t j = threadIdx.x; // column in [0, v_dim)
-    if (vh >= num_v_heads || j >= v_dim) return;
+    if (vh >= num_v_heads || num_k_heads == 0u) return;
 
     uint32_t group_size = num_v_heads / num_k_heads;
     uint32_t kh = vh / group_size;
@@ -134,6 +134,7 @@ extern "C" __global__ void gated_deltanet_step_f32(
 
     float decay = decay_all[vh];
     float beta = beta_all[vh];
+    if (j >= v_dim) return;
     float v_val = v_ptr[j];
 
     float* s_head = state_s + (uint64_t)vh * k_dim * v_dim;

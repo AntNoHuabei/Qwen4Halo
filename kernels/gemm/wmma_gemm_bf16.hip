@@ -25,6 +25,7 @@ extern "C" __global__ void wmma_gemm_bf16_nt_f32(
     uint32_t k
 ) {
     uint32_t tid = threadIdx.x;
+    if (k == 0u) return;
     uint32_t lane = tid & 31u;
     uint32_t wave = tid >> 5;    // 0..7
     uint32_t wave_m = wave >> 1; // 0..3 -> 32 rows each
@@ -87,17 +88,28 @@ extern "C" __global__ void wmma_gemm_bf16_nt_f32(
             pb0 = load_u4_safe(b_bf16, block_n + ld_row0, n, k, next_kt + ld_col);
         }
 
+        union Frag16 {
+            short16 vec;
+            uint4 u[2];
+        };
+
         #pragma unroll
         for (uint32_t k_sub = 0; k_sub < 32u; k_sub += 16u) {
-            short16 af0 = *reinterpret_cast<const short16*>(&s_a[buf][a_r0][k_sub]);
-            short16 af1 = *reinterpret_cast<const short16*>(&s_a[buf][a_r1][k_sub]);
-            short16 bf0 = *reinterpret_cast<const short16*>(&s_b[buf][b_r0][k_sub]);
-            short16 bf1 = *reinterpret_cast<const short16*>(&s_b[buf][b_r1][k_sub]);
+            // 16-byte aligned uint4 loads from LDS (avoids 32-byte alignment UB on short16*)
+            Frag16 af0, af1, bf0, bf1;
+            const uint4* sa0 = reinterpret_cast<const uint4*>(&s_a[buf][a_r0][k_sub]);
+            const uint4* sa1 = reinterpret_cast<const uint4*>(&s_a[buf][a_r1][k_sub]);
+            const uint4* sb0 = reinterpret_cast<const uint4*>(&s_b[buf][b_r0][k_sub]);
+            const uint4* sb1 = reinterpret_cast<const uint4*>(&s_b[buf][b_r1][k_sub]);
+            af0.u[0] = sa0[0]; af0.u[1] = sa0[1];
+            af1.u[0] = sa1[0]; af1.u[1] = sa1[1];
+            bf0.u[0] = sb0[0]; bf0.u[1] = sb0[1];
+            bf1.u[0] = sb1[0]; bf1.u[1] = sb1[1];
 
-            c00 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(af0, bf0, c00);
-            c01 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(af0, bf1, c01);
-            c10 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(af1, bf0, c10);
-            c11 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(af1, bf1, c11);
+            c00 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(af0.vec, bf0.vec, c00);
+            c01 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(af0.vec, bf1.vec, c01);
+            c10 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(af1.vec, bf0.vec, c10);
+            c11 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(af1.vec, bf1.vec, c11);
         }
 
         if (next_kt < k) {

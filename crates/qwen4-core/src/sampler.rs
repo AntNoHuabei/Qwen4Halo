@@ -61,11 +61,20 @@ impl Sampler {
     pub fn sample(&mut self, logits: &mut [f32], recent_tokens: &[u32]) -> u32 {
         assert!(!logits.is_empty(), "logits must not be empty");
 
-        // Repetition penalty
-        if (self.cfg.repetition_penalty - 1.0).abs() > 1e-6 {
+        // Sanitize NaN / non-finite logits to -inf so neither greedy nor softmax gets poisoned
+        for slot in logits.iter_mut() {
+            if !slot.is_finite() {
+                *slot = f32::NEG_INFINITY;
+            }
+        }
+
+        // Repetition penalty (only valid for positive penalty != 1.0)
+        if self.cfg.repetition_penalty > 0.0 && (self.cfg.repetition_penalty - 1.0).abs() > 1e-6 {
             let p = self.cfg.repetition_penalty;
             for &tok in recent_tokens {
-                if let Some(slot) = logits.get_mut(tok as usize) {
+                if let Some(slot) = logits.get_mut(tok as usize)
+                    && slot.is_finite()
+                {
                     if *slot > 0.0 {
                         *slot /= p;
                     } else {
@@ -178,5 +187,9 @@ mod tests {
         let mut l1 = vec![0.1, 1.5, 2.0, 1.8, -0.5];
         let mut l2 = l1.clone();
         assert_eq!(s1.sample(&mut l1, &[]), s2.sample(&mut l2, &[]));
+
+        // NaN logits must not poison greedy or nucleus sampling
+        let mut nan_logits = vec![f32::NAN, -2.0, 3.5, f32::NAN];
+        assert_eq!(greedy.sample(&mut nan_logits, &[]), 2);
     }
 }
