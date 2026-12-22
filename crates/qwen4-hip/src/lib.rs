@@ -7,8 +7,11 @@ use std::sync::Arc;
 use ffi::*;
 pub use ffi::{HipError, Result};
 
-/// Embedded `gfx1151` benchmark code object compiled by `build.rs`.
+/// Embedded `gfx1151` code objects compiled by `build.rs`.
 pub const BENCH_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bench_kernels.hsaco"));
+pub const ELEMENTWISE_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/elementwise.hsaco"));
+pub const GEMV_BF16_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemv_bf16.hsaco"));
+pub const MROPE_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mrope.hsaco"));
 
 #[derive(Debug, Clone)]
 pub struct DeviceInfo {
@@ -222,6 +225,63 @@ impl DeviceBuffer {
             self.api
                 .check("hipMemset", (self.api.hipMemset)(self.ptr, 0, self.len))
         }
+    }
+
+    pub fn copy_from_host_bytes(&self, src: &[u8]) -> Result<()> {
+        assert!(
+            src.len() <= self.len,
+            "copy_from_host_bytes: src len {} > device buf len {}",
+            src.len(),
+            self.len
+        );
+        unsafe {
+            self.api.check(
+                "hipMemcpy(H2D)",
+                (self.api.hipMemcpy)(
+                    self.ptr,
+                    src.as_ptr() as *const c_void,
+                    src.len(),
+                    HIP_MEMCPY_HOST_TO_DEVICE,
+                ),
+            )
+        }
+    }
+
+    pub fn copy_to_host_bytes(&self, dst: &mut [u8]) -> Result<()> {
+        assert!(
+            dst.len() <= self.len,
+            "copy_to_host_bytes: dst len {} > device buf len {}",
+            dst.len(),
+            self.len
+        );
+        unsafe {
+            self.api.check(
+                "hipMemcpy(D2H)",
+                (self.api.hipMemcpy)(
+                    dst.as_mut_ptr() as *mut c_void,
+                    self.ptr as *const c_void,
+                    dst.len(),
+                    HIP_MEMCPY_DEVICE_TO_HOST,
+                ),
+            )
+        }
+    }
+
+    pub fn copy_from_slice<T: Copy>(&self, src: &[T]) -> Result<()> {
+        let bytes = unsafe {
+            std::slice::from_raw_parts(src.as_ptr() as *const u8, std::mem::size_of_val(src))
+        };
+        self.copy_from_host_bytes(bytes)
+    }
+
+    pub fn copy_to_slice<T: Copy>(&self, dst: &mut [T]) -> Result<()> {
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                dst.as_mut_ptr() as *mut u8,
+                std::mem::size_of_val(dst),
+            )
+        };
+        self.copy_to_host_bytes(bytes)
     }
 }
 

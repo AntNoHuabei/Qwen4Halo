@@ -18,32 +18,13 @@ fn find_hipcc() -> PathBuf {
     PathBuf::from("hipcc")
 }
 
-fn main() {
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let repo_root = manifest_dir
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("expected crates/qwen4-hip inside workspace");
-    let kernel_src = repo_root.join("kernels").join("bench").join("bench_kernels.hip");
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let out_hsaco = out_dir.join("bench_kernels.hsaco");
-
-    println!("cargo:rerun-if-changed={}", kernel_src.display());
-    println!("cargo:rerun-if-env-changed=HIP_PATH");
-    println!("cargo:rerun-if-env-changed=QWEN4_GPU_ARCH");
-
-    let arch = env::var("QWEN4_GPU_ARCH").unwrap_or_else(|_| "gfx1151".to_string());
-    let hipcc = find_hipcc();
-
-    let status = Command::new(&hipcc)
-        .args([
-            "--genco",
-            &format!("--offload-arch={arch}"),
-            "-O3",
-        ])
-        .arg(&kernel_src)
+fn compile_kernel(hipcc: &Path, arch: &str, src: &Path, out: &Path) {
+    println!("cargo:rerun-if-changed={}", src.display());
+    let status = Command::new(hipcc)
+        .args(["--genco", &format!("--offload-arch={arch}"), "-O3"])
+        .arg(src)
         .arg("-o")
-        .arg(&out_hsaco)
+        .arg(out)
         .status()
         .unwrap_or_else(|e| {
             panic!(
@@ -53,6 +34,35 @@ fn main() {
         });
 
     if !status.success() {
-        panic!("hipcc failed compiling {} with status {status}", kernel_src.display());
+        panic!("hipcc failed compiling {} with status {status}", src.display());
+    }
+}
+
+fn main() {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let repo_root = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("expected crates/qwen4-hip inside workspace");
+    let kernels_dir = repo_root.join("kernels");
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+
+    println!("cargo:rerun-if-env-changed=HIP_PATH");
+    println!("cargo:rerun-if-env-changed=QWEN4_GPU_ARCH");
+
+    let arch = env::var("QWEN4_GPU_ARCH").unwrap_or_else(|_| "gfx1151".to_string());
+    let hipcc = find_hipcc();
+
+    let targets = [
+        ("bench/bench_kernels.hip", "bench_kernels.hsaco"),
+        ("elementwise/elementwise.hip", "elementwise.hsaco"),
+        ("gemv/gemv_bf16.hip", "gemv_bf16.hsaco"),
+        ("attention/mrope.hip", "mrope.hsaco"),
+    ];
+
+    for (rel_src, out_name) in targets {
+        let src = kernels_dir.join(rel_src);
+        let out = out_dir.join(out_name);
+        compile_kernel(&hipcc, &arch, &src, &out);
     }
 }
