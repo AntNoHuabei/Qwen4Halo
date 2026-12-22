@@ -353,7 +353,7 @@ __device__ __forceinline__ uint4 load_x_f32_to_bf16x8(
     uint32_t k,
     uint32_t col
 ) {
-    if (row < batch) {
+    if (row < batch && col < k) {
         const float4* p = reinterpret_cast<const float4*>(x + (uint64_t)row * k + col);
         float4 v0 = p[0];
         float4 v1 = p[1];
@@ -542,7 +542,7 @@ extern "C" __global__ void wmma_gemm_bf16_f32in_f32out(
     uint32_t ld_col = (tid & 3u) << 3;
 
     auto load_w_bf16_u4 = [&](uint32_t row, uint32_t col) -> uint4 {
-        if (row < m) {
+        if (row < m && col < k) {
             return *reinterpret_cast<const uint4*>(w_bf16 + (uint64_t)row * k + col);
         }
         return make_uint4(0u, 0u, 0u, 0u);

@@ -308,6 +308,19 @@ extern "C" __global__ void vision_full_attn_f32(
     }
 }
 
+extern "C" __global__ void vision_add_bias_bf16_f32(
+    float* __restrict__ y,              // [seq_len, m]
+    const uint16_t* __restrict__ bias,  // [m] BF16
+    uint32_t seq_len,
+    uint32_t m
+) {
+    uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t row = blockIdx.y;
+    if (col < m && row < seq_len) {
+        y[(uint64_t)row * m + col] += bf16_to_f32(bias[col]);
+    }
+}
+
 // GELU activations in-place:
 //   tanh_approx != 0 -> gelu_pytorch_tanh: 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
 //   tanh_approx == 0 -> exact GELU:        0.5 * x * (1 + erf(x / sqrt(2)))

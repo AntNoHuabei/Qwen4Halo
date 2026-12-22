@@ -103,6 +103,7 @@ pub struct Qwen4Kernels {
     fn_argmax3: HipFunction,
     // Phase 2 Vision Tower kernels
     fn_vision_linear_bf16: HipFunction,
+    fn_vision_add_bias_bf16: HipFunction,
     fn_layernorm_bf16wb: HipFunction,
     fn_vision_add_pos_embed: HipFunction,
     fn_vision_rope_2d_qkv: HipFunction,
@@ -285,6 +286,7 @@ impl Qwen4Kernels {
         let fn_argmax3 = mod_spec_attn2.get_function("argmax3_f32")?;
 
         let fn_vision_linear_bf16 = mod_vision.get_function("vision_linear_bf16_f32")?;
+        let fn_vision_add_bias_bf16 = mod_vision.get_function("vision_add_bias_bf16_f32")?;
         let fn_layernorm_bf16wb = mod_vision.get_function("layernorm_f32_bf16wb")?;
         let fn_vision_add_pos_embed = mod_vision.get_function("vision_add_pos_embed_f32")?;
         let fn_vision_rope_2d_qkv = mod_vision.get_function("vision_rope_2d_qkv_f32")?;
@@ -462,6 +464,7 @@ impl Qwen4Kernels {
             fn_gqa_decode_attn3_posptr,
             fn_argmax3,
             fn_vision_linear_bf16,
+            fn_vision_add_bias_bf16,
             fn_layernorm_bf16wb,
             fn_vision_add_pos_embed,
             fn_vision_rope_2d_qkv,
@@ -2931,6 +2934,50 @@ impl Qwen4Kernels {
         if seq_len == 0 || m == 0 || k == 0 {
             return Ok(());
         }
+        if seq_len >= 16 && k.is_multiple_of(8) {
+            let mut wp = w_bf16.as_ptr();
+            let mut xp = x.as_ptr();
+            let mut yp = y.as_ptr();
+            let mut sl = seq_len;
+            let mut mm = m;
+            let mut kk = k;
+            let mut gparams = [
+                &mut wp as *mut _ as *mut c_void,
+                &mut xp as *mut _ as *mut c_void,
+                &mut yp as *mut _ as *mut c_void,
+                &mut sl as *mut _ as *mut c_void,
+                &mut mm as *mut _ as *mut c_void,
+                &mut kk as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                self.fn_wmma_gemm_bf16_f32in.launch(
+                    [m.div_ceil(64), seq_len.div_ceil(64), 1],
+                    [256, 1, 1],
+                    0,
+                    stream,
+                    &mut gparams,
+                )?;
+            }
+            if let Some(bias) = b_bf16 {
+                let mut bp = bias.as_ptr();
+                let mut bparams = [
+                    &mut yp as *mut _ as *mut c_void,
+                    &mut bp as *mut _ as *mut c_void,
+                    &mut sl as *mut _ as *mut c_void,
+                    &mut mm as *mut _ as *mut c_void,
+                ];
+                unsafe {
+                    self.fn_vision_add_bias_bf16.launch(
+                        [m.div_ceil(256), seq_len, 1],
+                        [256, 1, 1],
+                        0,
+                        stream,
+                        &mut bparams,
+                    )?;
+                }
+            }
+            return Ok(());
+        }
         let mut xp = x.as_ptr();
         let mut wp = w_bf16.as_ptr();
         let mut bp = b_bf16.map(|b| b.as_ptr()).unwrap_or(std::ptr::null_mut());
@@ -3564,7 +3611,7 @@ impl Qwen4Kernels {
             &mut mm as *mut _ as *mut c_void,
             &mut kk as *mut _ as *mut c_void,
         ];
-        if batch > 8 && k.is_multiple_of(32) {
+        if batch > 8 && k.is_multiple_of(8) {
             return unsafe {
                 self.fn_wmma_gemm_bf16_f32in.launch(
                     [m.div_ceil(64), batch.div_ceil(64), 1],
