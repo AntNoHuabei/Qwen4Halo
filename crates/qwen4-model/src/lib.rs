@@ -6,5 +6,7 @@
 //! - Modular vision tower loading
 
 pub mod engine;
+pub mod forward;
 
 pub use engine::{DecodeScratchpad, ModelInput, Qwen4RuntimeState};
+pub use forward::Qwen4Model;

@@ -24,9 +24,22 @@ pub struct Qwen4Kernels {
     fn_swiglu_packed: HipFunction,
     fn_moe_router: HipFunction,
     fn_embed_lookup: HipFunction,
+    fn_repeat_streams: HipFunction,
     fn_kv_append: HipFunction,
     fn_vec_axpy: HipFunction,
     fn_hc_mix_inject: HipFunction,
+    fn_rmsnorm_grouped: HipFunction,
+    fn_rmsnorm_gated_sigmoid: HipFunction,
+    fn_silu_div_inplace: HipFunction,
+    fn_hc_gated_mean: HipFunction,
+    fn_hc_broadcast_inject: HipFunction,
+    fn_split_q_gate: HipFunction,
+    fn_mul_sigmoid_inplace: HipFunction,
+    fn_add_sigmoid_scalar_gated: HipFunction,
+    fn_deltanet_decay_beta: HipFunction,
+    fn_swiglu_split: HipFunction,
+    fn_ple_gated_value: HipFunction,
+    fn_dilated_conv1d_step: HipFunction,
     fn_gemv_bf16: HipFunction,
     fn_gemv_q8g32: HipFunction,
     fn_gemv_q4g64: HipFunction,
@@ -57,9 +70,24 @@ impl Qwen4Kernels {
         let fn_swiglu_packed = mod_elem.get_function("swiglu_packed_f32")?;
         let fn_moe_router = mod_elem.get_function("moe_router_softmax_topk_f32")?;
         let fn_embed_lookup = mod_hc_misc.get_function("embed_lookup_bf16_to_f32")?;
+        let fn_repeat_streams = mod_hc_misc.get_function("repeat_streams_f32")?;
         let fn_kv_append = mod_hc_misc.get_function("kv_cache_append_f32")?;
         let fn_vec_axpy = mod_hc_misc.get_function("vec_axpy_f32")?;
         let fn_hc_mix_inject = mod_hc_misc.get_function("hc_mix_inject_f32")?;
+        let fn_rmsnorm_grouped = mod_hc_misc.get_function("rmsnorm_grouped_f32_bf16w")?;
+        let fn_rmsnorm_gated_sigmoid =
+            mod_hc_misc.get_function("rmsnorm_gated_sigmoid_f32_bf16w")?;
+        let fn_silu_div_inplace = mod_hc_misc.get_function("silu_div_inplace_f32")?;
+        let fn_hc_gated_mean = mod_hc_misc.get_function("hc_gated_mean_f32")?;
+        let fn_hc_broadcast_inject = mod_hc_misc.get_function("hc_broadcast_inject_f32")?;
+        let fn_split_q_gate = mod_hc_misc.get_function("split_q_gate_f32")?;
+        let fn_mul_sigmoid_inplace = mod_hc_misc.get_function("mul_sigmoid_inplace_f32")?;
+        let fn_add_sigmoid_scalar_gated =
+            mod_hc_misc.get_function("add_sigmoid_scalar_gated_f32")?;
+        let fn_deltanet_decay_beta = mod_hc_misc.get_function("deltanet_decay_beta_f32")?;
+        let fn_swiglu_split = mod_hc_misc.get_function("swiglu_split_f32")?;
+        let fn_ple_gated_value = mod_hc_misc.get_function("ple_gated_value_f32")?;
+        let fn_dilated_conv1d_step = mod_hc_misc.get_function("dilated_conv1d_step_f32_bf16w")?;
         let fn_gemv_bf16 = mod_gemv.get_function("gemv_bf16_f32")?;
         let fn_gemv_q8g32 = mod_gemv_quant.get_function("gemv_q8g32_f32")?;
         let fn_gemv_q4g64 = mod_gemv_quant.get_function("gemv_q4g64_f32")?;
@@ -88,9 +116,22 @@ impl Qwen4Kernels {
             fn_swiglu_packed,
             fn_moe_router,
             fn_embed_lookup,
+            fn_repeat_streams,
             fn_kv_append,
             fn_vec_axpy,
             fn_hc_mix_inject,
+            fn_rmsnorm_grouped,
+            fn_rmsnorm_gated_sigmoid,
+            fn_silu_div_inplace,
+            fn_hc_gated_mean,
+            fn_hc_broadcast_inject,
+            fn_split_q_gate,
+            fn_mul_sigmoid_inplace,
+            fn_add_sigmoid_scalar_gated,
+            fn_deltanet_decay_beta,
+            fn_swiglu_split,
+            fn_ple_gated_value,
+            fn_dilated_conv1d_step,
             fn_gemv_bf16,
             fn_gemv_q8g32,
             fn_gemv_q4g64,
@@ -593,6 +634,63 @@ impl Qwen4Kernels {
         }
     }
 
+    /// Variant taking a single contiguous `mixed_qkv` buffer `[key_dim + key_dim + value_dim]` FP32.
+    pub fn gated_deltanet_step_packed_qkv_f32(
+        &self,
+        stream: &HipStream,
+        mixed_qkv: &DeviceBuffer,
+        decay_all: &DeviceBuffer,
+        beta_all: &DeviceBuffer,
+        state_s: &DeviceBuffer,
+        out_all: &DeviceBuffer,
+        num_k_heads: u32,
+        num_v_heads: u32,
+        k_dim: u32,
+        v_dim: u32,
+        l2_norm_qk: bool,
+        eps: f32,
+    ) -> Result<()> {
+        assert!(num_k_heads > 0 && num_v_heads.is_multiple_of(num_k_heads));
+        assert!(k_dim > 0 && k_dim <= 128 && v_dim > 0 && v_dim <= 128);
+        if num_v_heads == 0 {
+            return Ok(());
+        }
+        let key_bytes = (num_k_heads as usize) * (k_dim as usize) * std::mem::size_of::<f32>();
+        let base = mixed_qkv.as_ptr() as *mut u8;
+        let mut qp = base as *mut c_void;
+        let mut kp = unsafe { base.add(key_bytes) } as *mut c_void;
+        let mut vp = unsafe { base.add(key_bytes * 2) } as *mut c_void;
+        let mut dp = decay_all.as_ptr();
+        let mut bp = beta_all.as_ptr();
+        let mut sp = state_s.as_ptr();
+        let mut op = out_all.as_ptr();
+        let mut nkh = num_k_heads;
+        let mut nvh = num_v_heads;
+        let mut kd = k_dim;
+        let mut vd = v_dim;
+        let mut norm: u32 = if l2_norm_qk { 1 } else { 0 };
+        let mut e = eps;
+        let mut params = [
+            &mut qp as *mut _ as *mut c_void,
+            &mut kp as *mut _ as *mut c_void,
+            &mut vp as *mut _ as *mut c_void,
+            &mut dp as *mut _ as *mut c_void,
+            &mut bp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut nkh as *mut _ as *mut c_void,
+            &mut nvh as *mut _ as *mut c_void,
+            &mut kd as *mut _ as *mut c_void,
+            &mut vd as *mut _ as *mut c_void,
+            &mut norm as *mut _ as *mut c_void,
+            &mut e as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_gated_deltanet_step
+                .launch([num_v_heads, 1, 1], [v_dim, 1, 1], 0, stream, &mut params)
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn gqa_decode_attn_f32(
         &self,
@@ -891,6 +989,400 @@ impl Qwen4Kernels {
         unsafe {
             self.fn_hc_mix_inject
                 .launch([hidden.div_ceil(256), 1, 1], [256, 1, 1], 0, stream, &mut params)
+        }
+    }
+
+    pub fn repeat_streams_f32(
+        &self,
+        stream: &HipStream,
+        src: &DeviceBuffer,
+        dst: &DeviceBuffer,
+        hc_count: u32,
+        hidden: u32,
+    ) -> Result<()> {
+        if hidden == 0 || hc_count == 0 {
+            return Ok(());
+        }
+        let mut sp = src.as_ptr();
+        let mut dp = dst.as_ptr();
+        let mut hc = hc_count;
+        let mut hd = hidden;
+        let mut params = [
+            &mut sp as *mut _ as *mut c_void,
+            &mut dp as *mut _ as *mut c_void,
+            &mut hc as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_repeat_streams
+                .launch([hidden.div_ceil(256), 1, 1], [256, 1, 1], 0, stream, &mut params)
+        }
+    }
+
+    pub fn rmsnorm_grouped_f32_bf16w(
+        &self,
+        stream: &HipStream,
+        x: &DeviceBuffer,
+        weight_bf16: &DeviceBuffer,
+        out: &DeviceBuffer,
+        num_groups: u32,
+        group_size: u32,
+        weight_per_group: bool,
+        eps: f32,
+        weight_offset: f32,
+    ) -> Result<()> {
+        if num_groups == 0 || group_size == 0 {
+            return Ok(());
+        }
+        let mut xp = x.as_ptr();
+        let mut wp = weight_bf16.as_ptr();
+        let mut op = out.as_ptr();
+        let mut gs = group_size;
+        let mut wpg: u32 = if weight_per_group { 1 } else { 0 };
+        let mut e = eps;
+        let mut off = weight_offset;
+        let mut params = [
+            &mut xp as *mut _ as *mut c_void,
+            &mut wp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut gs as *mut _ as *mut c_void,
+            &mut wpg as *mut _ as *mut c_void,
+            &mut e as *mut _ as *mut c_void,
+            &mut off as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_rmsnorm_grouped
+                .launch([num_groups, 1, 1], [256, 1, 1], 0, stream, &mut params)
+        }
+    }
+
+    pub fn rmsnorm_gated_sigmoid_f32_bf16w(
+        &self,
+        stream: &HipStream,
+        x: &DeviceBuffer,
+        gate_z: &DeviceBuffer,
+        weight_bf16: &DeviceBuffer,
+        out: &DeviceBuffer,
+        num_heads: u32,
+        head_dim: u32,
+        eps: f32,
+    ) -> Result<()> {
+        if num_heads == 0 || head_dim == 0 {
+            return Ok(());
+        }
+        let mut xp = x.as_ptr();
+        let mut gp = gate_z.as_ptr();
+        let mut wp = weight_bf16.as_ptr();
+        let mut op = out.as_ptr();
+        let mut hd = head_dim;
+        let mut e = eps;
+        let mut params = [
+            &mut xp as *mut _ as *mut c_void,
+            &mut gp as *mut _ as *mut c_void,
+            &mut wp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+            &mut e as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_rmsnorm_gated_sigmoid
+                .launch([num_heads, 1, 1], [128, 1, 1], 0, stream, &mut params)
+        }
+    }
+
+    pub fn silu_div_inplace_f32(
+        &self,
+        stream: &HipStream,
+        x: &DeviceBuffer,
+        inv_scale: f32,
+        n: u32,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let mut xp = x.as_ptr();
+        let mut sc = inv_scale;
+        let mut len = n;
+        let mut params = [
+            &mut xp as *mut _ as *mut c_void,
+            &mut sc as *mut _ as *mut c_void,
+            &mut len as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_silu_div_inplace
+                .launch([n.div_ceil(256), 1, 1], [256, 1, 1], 0, stream, &mut params)
+        }
+    }
+
+    pub fn hc_gated_mean_f32(
+        &self,
+        stream: &HipStream,
+        h_norm: &DeviceBuffer,
+        up_logits: &DeviceBuffer,
+        mixed_out: &DeviceBuffer,
+        hc_count: u32,
+        hidden: u32,
+    ) -> Result<()> {
+        if hidden == 0 || hc_count == 0 {
+            return Ok(());
+        }
+        let mut hp = h_norm.as_ptr();
+        let mut up = up_logits.as_ptr();
+        let mut op = mixed_out.as_ptr();
+        let mut hc = hc_count;
+        let mut hd = hidden;
+        let mut params = [
+            &mut hp as *mut _ as *mut c_void,
+            &mut up as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut hc as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_hc_gated_mean
+                .launch([hidden.div_ceil(256), 1, 1], [256, 1, 1], 0, stream, &mut params)
+        }
+    }
+
+    pub fn hc_broadcast_inject_f32(
+        &self,
+        stream: &HipStream,
+        hyper_streams: &DeviceBuffer,
+        block_out: &DeviceBuffer,
+        inj_logits: &DeviceBuffer,
+        hc_count: u32,
+        hidden: u32,
+    ) -> Result<()> {
+        if hidden == 0 || hc_count == 0 {
+            return Ok(());
+        }
+        let mut hp = hyper_streams.as_ptr();
+        let mut bp = block_out.as_ptr();
+        let mut ip = inj_logits.as_ptr();
+        let mut hc = hc_count;
+        let mut hd = hidden;
+        let mut params = [
+            &mut hp as *mut _ as *mut c_void,
+            &mut bp as *mut _ as *mut c_void,
+            &mut ip as *mut _ as *mut c_void,
+            &mut hc as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_hc_broadcast_inject
+                .launch([hidden.div_ceil(256), 1, 1], [256, 1, 1], 0, stream, &mut params)
+        }
+    }
+
+    pub fn split_q_gate_f32(
+        &self,
+        stream: &HipStream,
+        q_and_gate: &DeviceBuffer,
+        q_out: &DeviceBuffer,
+        gate_out: &DeviceBuffer,
+        num_heads: u32,
+        head_dim: u32,
+    ) -> Result<()> {
+        let total = num_heads * head_dim;
+        if total == 0 {
+            return Ok(());
+        }
+        let mut qgp = q_and_gate.as_ptr();
+        let mut qp = q_out.as_ptr();
+        let mut gp = gate_out.as_ptr();
+        let mut nh = num_heads;
+        let mut hd = head_dim;
+        let mut params = [
+            &mut qgp as *mut _ as *mut c_void,
+            &mut qp as *mut _ as *mut c_void,
+            &mut gp as *mut _ as *mut c_void,
+            &mut nh as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_split_q_gate
+                .launch([total.div_ceil(256), 1, 1], [256, 1, 1], 0, stream, &mut params)
+        }
+    }
+
+    pub fn mul_sigmoid_inplace_f32(
+        &self,
+        stream: &HipStream,
+        x: &DeviceBuffer,
+        gate: &DeviceBuffer,
+        n: u32,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let mut xp = x.as_ptr();
+        let mut gp = gate.as_ptr();
+        let mut len = n;
+        let mut params = [
+            &mut xp as *mut _ as *mut c_void,
+            &mut gp as *mut _ as *mut c_void,
+            &mut len as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_mul_sigmoid_inplace
+                .launch([n.div_ceil(256), 1, 1], [256, 1, 1], 0, stream, &mut params)
+        }
+    }
+
+    pub fn add_sigmoid_scalar_gated_f32(
+        &self,
+        stream: &HipStream,
+        dst: &DeviceBuffer,
+        src: &DeviceBuffer,
+        gate_scalar: &DeviceBuffer,
+        n: u32,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let mut dp = dst.as_ptr();
+        let mut sp = src.as_ptr();
+        let mut gp = gate_scalar.as_ptr();
+        let mut len = n;
+        let mut params = [
+            &mut dp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut gp as *mut _ as *mut c_void,
+            &mut len as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_add_sigmoid_scalar_gated
+                .launch([n.div_ceil(256), 1, 1], [256, 1, 1], 0, stream, &mut params)
+        }
+    }
+
+    pub fn deltanet_decay_beta_f32(
+        &self,
+        stream: &HipStream,
+        a_in: &DeviceBuffer,
+        b_in: &DeviceBuffer,
+        a_log_bf16: &DeviceBuffer,
+        dt_bias_bf16: &DeviceBuffer,
+        decay_out: &DeviceBuffer,
+        beta_out: &DeviceBuffer,
+        num_v_heads: u32,
+    ) -> Result<()> {
+        if num_v_heads == 0 {
+            return Ok(());
+        }
+        let mut ap = a_in.as_ptr();
+        let mut bp = b_in.as_ptr();
+        let mut alp = a_log_bf16.as_ptr();
+        let mut dtp = dt_bias_bf16.as_ptr();
+        let mut dp = decay_out.as_ptr();
+        let mut btp = beta_out.as_ptr();
+        let mut nvh = num_v_heads;
+        let mut params = [
+            &mut ap as *mut _ as *mut c_void,
+            &mut bp as *mut _ as *mut c_void,
+            &mut alp as *mut _ as *mut c_void,
+            &mut dtp as *mut _ as *mut c_void,
+            &mut dp as *mut _ as *mut c_void,
+            &mut btp as *mut _ as *mut c_void,
+            &mut nvh as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_deltanet_decay_beta
+                .launch([num_v_heads.div_ceil(64), 1, 1], [64, 1, 1], 0, stream, &mut params)
+        }
+    }
+
+    pub fn swiglu_split_f32(
+        &self,
+        stream: &HipStream,
+        gate: &DeviceBuffer,
+        up: &DeviceBuffer,
+        out: &DeviceBuffer,
+        n: u32,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let mut gp = gate.as_ptr();
+        let mut up_p = up.as_ptr();
+        let mut op = out.as_ptr();
+        let mut len = n;
+        let mut params = [
+            &mut gp as *mut _ as *mut c_void,
+            &mut up_p as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut len as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_swiglu_split
+                .launch([n.div_ceil(256), 1, 1], [256, 1, 1], 0, stream, &mut params)
+        }
+    }
+
+    pub fn ple_gated_value_f32(
+        &self,
+        stream: &HipStream,
+        key_normed: &DeviceBuffer,
+        query_normed: &DeviceBuffer,
+        value: &DeviceBuffer,
+        out: &DeviceBuffer,
+        hc_count: u32,
+        hidden: u32,
+    ) -> Result<()> {
+        if hc_count == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let mut kp = key_normed.as_ptr();
+        let mut qp = query_normed.as_ptr();
+        let mut vp = value.as_ptr();
+        let mut op = out.as_ptr();
+        let mut hd = hidden;
+        let mut params = [
+            &mut kp as *mut _ as *mut c_void,
+            &mut qp as *mut _ as *mut c_void,
+            &mut vp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_ple_gated_value
+                .launch([hc_count, 1, 1], [256, 1, 1], 0, stream, &mut params)
+        }
+    }
+
+    pub fn dilated_conv1d_step_f32_bf16w(
+        &self,
+        stream: &HipStream,
+        x_new: &DeviceBuffer,
+        conv_state: &DeviceBuffer,
+        weight_bf16: &DeviceBuffer,
+        out: &DeviceBuffer,
+        channels: u32,
+        kernel_dim: u32,
+        dilation: u32,
+    ) -> Result<()> {
+        if channels == 0 || kernel_dim == 0 || dilation == 0 {
+            return Ok(());
+        }
+        let mut xp = x_new.as_ptr();
+        let mut sp = conv_state.as_ptr();
+        let mut wp = weight_bf16.as_ptr();
+        let mut op = out.as_ptr();
+        let mut ch = channels;
+        let mut kd = kernel_dim;
+        let mut dil = dilation;
+        let mut params = [
+            &mut xp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut wp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut ch as *mut _ as *mut c_void,
+            &mut kd as *mut _ as *mut c_void,
+            &mut dil as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_dilated_conv1d_step
+                .launch([channels.div_ceil(256), 1, 1], [256, 1, 1], 0, stream, &mut params)
         }
     }
 }

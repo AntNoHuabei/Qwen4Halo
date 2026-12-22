@@ -1,12 +1,14 @@
 use std::ffi::c_void;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use qwen4_core::Qwen4Tokenizer;
+use qwen4_core::{Qwen4Tokenizer, Sampler, SamplerConfig};
 use qwen4_hip::ffi::{HIP_HOST_MALLOC_MAPPED, HIP_HOST_MALLOC_NON_COHERENT};
 use qwen4_hip::{BENCH_HSACO, HipRuntime};
+use qwen4_model::Qwen4Model;
 use qwen4_weights::{PackProfile, Qwen4Config, SafetensorsIndex, pack_safetensors_to_q4halo};
 
 #[derive(Parser)]
@@ -60,6 +62,27 @@ enum Commands {
         /// Include 38 GB N-gram/PLE tables inside the same file
         #[arg(long)]
         include_ngram: bool,
+    },
+    /// Run autoregressive text generation on Strix Halo 8060S using `.q4halo` weights
+    Generate {
+        /// Path to packed `.q4halo` weight file
+        #[arg(long)]
+        q4halo: PathBuf,
+        /// Path to Qwen4-35B-A3B model directory (for config.json, tokenizer, and mmap N-gram tables)
+        #[arg(long, default_value = r"D:\models\Qwen4-35B-A3B")]
+        model_dir: PathBuf,
+        /// User prompt
+        #[arg(short, long, default_value = "你好，请用两句话介绍一下你自己。")]
+        prompt: String,
+        /// Maximum new tokens to generate
+        #[arg(long, default_value_t = 64)]
+        max_tokens: usize,
+        /// Max context length for KV cache allocation
+        #[arg(long, default_value_t = 4096)]
+        max_seq_len: usize,
+        /// Sampling temperature (0 = greedy)
+        #[arg(long, default_value_t = 0.0)]
+        temperature: f32,
     },
 }
 
@@ -479,6 +502,86 @@ fn main() -> Result<()> {
                 t0.elapsed().as_secs_f64(),
                 manifest.tensors.len(),
                 manifest.arch_target
+            );
+            Ok(())
+        }
+        Commands::Generate {
+            q4halo,
+            model_dir,
+            prompt,
+            max_tokens,
+            max_seq_len,
+            temperature,
+        } => {
+            let t_load = Instant::now();
+            let tokenizer = Qwen4Tokenizer::from_model_dir(&model_dir)?;
+            let mut model = Qwen4Model::load_q4halo(&q4halo, &model_dir, max_seq_len)?;
+            println!(
+                "Loaded Qwen4-35B-A3B ({}) in {:.2}s",
+                q4halo.display(),
+                t_load.elapsed().as_secs_f64()
+            );
+
+            let formatted = format!(
+                "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n"
+            );
+            let prompt_ids = tokenizer.encode(&formatted, true);
+            println!("Prompt tokens: {}", prompt_ids.len());
+
+            let t_prefill = Instant::now();
+            let mut logits = Vec::new();
+            for (i, &tok) in prompt_ids.iter().enumerate() {
+                let is_last = i + 1 == prompt_ids.len();
+                if let Some(l) = model.forward_token(tok, is_last)? {
+                    logits = l;
+                }
+            }
+            let prefill_s = t_prefill.elapsed().as_secs_f64();
+            let prefill_tps = prompt_ids.len() as f64 / prefill_s;
+
+            let mut sampler = Sampler::new(if temperature <= 0.0 {
+                SamplerConfig::greedy()
+            } else {
+                SamplerConfig {
+                    temperature,
+                    ..SamplerConfig::default()
+                }
+            });
+
+            let mut generated = Vec::new();
+            print!("\nAssistant: ");
+            io::stdout().flush()?;
+
+            let t_decode = Instant::now();
+            for step in 0..max_tokens {
+                let next_tok = sampler.sample(&mut logits, &generated);
+                if next_tok == tokenizer.eos_id || next_tok == tokenizer.pad_id {
+                    break;
+                }
+                generated.push(next_tok);
+                let piece = tokenizer.decode(&[next_tok]);
+                print!("{piece}");
+                io::stdout().flush()?;
+
+                if step + 1 < max_tokens {
+                    logits = model.forward_token(next_tok, true)?.unwrap();
+                }
+            }
+            let decode_s = t_decode.elapsed().as_secs_f64();
+            let decode_tps = if decode_s > 0.0 {
+                generated.len() as f64 / decode_s
+            } else {
+                0.0
+            };
+
+            println!(
+                "\n\n--- Stats ---\nPrefill: {} tok in {:.2}s ({:.2} tok/s)\nDecode:  {} tok in {:.2}s ({:.2} tok/s)",
+                prompt_ids.len(),
+                prefill_s,
+                prefill_tps,
+                generated.len(),
+                decode_s,
+                decode_tps
             );
             Ok(())
         }

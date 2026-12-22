@@ -53,6 +53,7 @@ pub enum QuantFormat {
     F32,
     BF16,
     F16,
+    I64,
     Q8G32,
     Q4G64,
 }
@@ -364,6 +365,7 @@ fn choose_quant(name: &str, ws: WeightSection, shape: &[usize], profile: PackPro
     if shape.len() < 2
         || ws == WeightSection::HyperConnection
         || ws == WeightSection::NgramPle
+        || name.ends_with("embed_tokens.weight")
         || name.contains("norm")
         || name.contains("conv1d")
         || name.contains("A_log")
@@ -405,18 +407,24 @@ pub fn pack_safetensors_to_q4halo(
         if ws == WeightSection::Vision && !include_vision {
             continue;
         }
-        if ws == WeightSection::NgramPle && !include_ngram {
+        // Only skip the 38 GB ngram_embedding table shards when !include_ngram;
+        // always keep the small PLE projection/norm/conv/metadata tensors (~40 MB).
+        if !include_ngram && name.contains("ngram_embedding.shard_") {
             continue;
         }
         let meta = index.tensor_meta(&name)?.clone();
         let raw = index.tensor_bytes(&name)?;
         let sec = map_section(ws);
 
-        if meta.dtype == DType::F32 {
+        if meta.dtype == DType::F32 || meta.dtype == DType::I64 {
             writer.write_raw_tensor(
                 name,
                 sec,
-                QuantFormat::F32,
+                if meta.dtype == DType::F32 {
+                    QuantFormat::F32
+                } else {
+                    QuantFormat::I64
+                },
                 LayoutKind::RowMajor,
                 meta.shape,
                 raw,
