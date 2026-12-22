@@ -5,8 +5,8 @@ use std::ffi::c_void;
 use qwen4_hip::{
     DeviceBuffer, ELEMENTWISE_HSACO, FULL_ATTN_HSACO, GEMV_BATCH2_HSACO, GEMV_BF16_HSACO,
     GEMV_QUANT_HSACO, HC_MISC_HSACO, HipFunction, HipModule, HipRuntime, HipStream,
-    LINEAR_ATTN_HSACO, MOE_GEMV_BF16_HSACO, MROPE_HSACO, PREFILL_Q4_HSACO, Result,
-    SPEC_ATTN2_HSACO, VISION_HSACO, WMMA_GEMM_BF16_HSACO,
+    LINEAR_ATTN_HSACO, MOE_GEMV_BF16_HSACO, MROPE_HSACO, PREFILL_Q4_HSACO, PREFILL_WMMA_HSACO,
+    Result, SPEC_ATTN2_HSACO, VISION_HSACO, WMMA_GEMM_BF16_HSACO,
 };
 
 /// Loaded `gfx1151` custom kernel library for Qwen4-35B-A3B inference.
@@ -24,6 +24,7 @@ pub struct Qwen4Kernels {
     _mod_spec_attn2: HipModule,
     _mod_vision: HipModule,
     _mod_prefill_q4: HipModule,
+    _mod_prefill_wmma: HipModule,
 
     fn_rmsnorm: HipFunction,
     fn_swiglu_packed: HipFunction,
@@ -119,7 +120,6 @@ pub struct Qwen4Kernels {
     fn_moe_gate_up_swiglu_batch_q4: HipFunction,
     fn_moe_down_accum_batch_q4: HipFunction,
     fn_causal_conv1d_batch: HipFunction,
-    fn_gated_deltanet_rmsnorm_batch: HipFunction,
     fn_kv_append_batch: HipFunction,
     fn_gqa_causal_attn_batch: HipFunction,
     fn_repeat_streams_batch: HipFunction,
@@ -136,6 +136,17 @@ pub struct Qwen4Kernels {
     fn_lin_in_proj_qkvzab3_q4: HipFunction,
     fn_shared_gate_up_swiglu3_q4: HipFunction,
     fn_shared_down_add_gated3_q4: HipFunction,
+    // Batch-64 Hardware WMMA + Grouped MoE Prefill kernels
+    fn_wmma_gemm_q4g64: HipFunction,
+    fn_wmma_gemm_bf16_f32in: HipFunction,
+    fn_moe_build_expert_groups: HipFunction,
+    fn_moe_grouped_gate_up_swiglu_q4: HipFunction,
+    fn_moe_grouped_down_accum_q4: HipFunction,
+    fn_gated_deltanet_rmsnorm_batch128: HipFunction,
+    fn_hc_gated_mean_batch: HipFunction,
+    fn_swiglu_mul_batch: HipFunction,
+    fn_add_gated_residual_batch: HipFunction,
+    fn_zero_f32: HipFunction,
 }
 
 impl Qwen4Kernels {
@@ -153,6 +164,7 @@ impl Qwen4Kernels {
         let mod_spec_attn2 = rt.load_module(SPEC_ATTN2_HSACO)?;
         let mod_vision = rt.load_module(VISION_HSACO)?;
         let mod_prefill_q4 = rt.load_module(PREFILL_Q4_HSACO)?;
+        let mod_prefill_wmma = rt.load_module(PREFILL_WMMA_HSACO)?;
 
         let fn_rmsnorm = mod_elem.get_function("rmsnorm_f32_bf16w")?;
         let fn_swiglu_packed = mod_elem.get_function("swiglu_packed_f32")?;
@@ -292,14 +304,28 @@ impl Qwen4Kernels {
             mod_prefill_q4.get_function("shared_gate_up_swiglu3_q4g64_f32")?;
         let fn_shared_down_add_gated3_q4 =
             mod_prefill_q4.get_function("shared_down_add_gated3_q4g64_f32")?;
+        let fn_wmma_gemm_q4g64 = mod_prefill_wmma.get_function("wmma_gemm_q4g64_f32")?;
+        let fn_wmma_gemm_bf16_f32in =
+            mod_prefill_wmma.get_function("wmma_gemm_bf16_f32in_f32out")?;
+        let fn_moe_build_expert_groups =
+            mod_prefill_wmma.get_function("moe_build_expert_groups_f32")?;
+        let fn_moe_grouped_gate_up_swiglu_q4 =
+            mod_prefill_wmma.get_function("moe_grouped_gate_up_swiglu_q4g64")?;
+        let fn_moe_grouped_down_accum_q4 =
+            mod_prefill_wmma.get_function("moe_grouped_down_accum_q4g64")?;
+        let fn_gated_deltanet_rmsnorm_batch128 =
+            mod_prefill_wmma.get_function("gated_deltanet_rmsnorm_batch128_f32")?;
+        let fn_hc_gated_mean_batch = mod_prefill_wmma.get_function("hc_gated_mean_batch_f32")?;
+        let fn_swiglu_mul_batch = mod_prefill_wmma.get_function("swiglu_mul_batch_f32")?;
+        let fn_add_gated_residual_batch =
+            mod_prefill_wmma.get_function("add_gated_residual_batch_f32")?;
+        let fn_zero_f32 = mod_prefill_wmma.get_function("zero_f32")?;
         let fn_moe_gate_up_swiglu_batch_q4 =
             mod_prefill_q4.get_function("moe_topk_gate_up_swiglu_batch_q4g64")?;
         let fn_moe_down_accum_batch_q4 =
             mod_prefill_q4.get_function("moe_topk_down_accum_batch_q4g64")?;
         let fn_causal_conv1d_batch =
             mod_prefill_q4.get_function("causal_conv1d_batch_f32_bf16w")?;
-        let fn_gated_deltanet_rmsnorm_batch =
-            mod_prefill_q4.get_function("gated_deltanet_rmsnorm_batch_f32")?;
         let fn_kv_append_batch = mod_prefill_q4.get_function("kv_cache_append_batch_f32")?;
         let fn_gqa_causal_attn_batch =
             mod_prefill_q4.get_function("gqa_causal_attn_batch_f32")?;
@@ -328,6 +354,7 @@ impl Qwen4Kernels {
             _mod_spec_attn2: mod_spec_attn2,
             _mod_vision: mod_vision,
             _mod_prefill_q4: mod_prefill_q4,
+            _mod_prefill_wmma: mod_prefill_wmma,
             fn_rmsnorm,
             fn_swiglu_packed,
             fn_moe_router,
@@ -418,7 +445,6 @@ impl Qwen4Kernels {
             fn_moe_gate_up_swiglu_batch_q4,
             fn_moe_down_accum_batch_q4,
             fn_causal_conv1d_batch,
-            fn_gated_deltanet_rmsnorm_batch,
             fn_kv_append_batch,
             fn_gqa_causal_attn_batch,
             fn_repeat_streams_batch,
@@ -434,6 +460,16 @@ impl Qwen4Kernels {
             fn_lin_in_proj_qkvzab3_q4,
             fn_shared_gate_up_swiglu3_q4,
             fn_shared_down_add_gated3_q4,
+            fn_wmma_gemm_q4g64,
+            fn_wmma_gemm_bf16_f32in,
+            fn_moe_build_expert_groups,
+            fn_moe_grouped_gate_up_swiglu_q4,
+            fn_moe_grouped_down_accum_q4,
+            fn_gated_deltanet_rmsnorm_batch128,
+            fn_hc_gated_mean_batch,
+            fn_swiglu_mul_batch,
+            fn_add_gated_residual_batch,
+            fn_zero_f32,
         })
     }
 
@@ -3431,6 +3467,17 @@ impl Qwen4Kernels {
             &mut mm as *mut _ as *mut c_void,
             &mut kk as *mut _ as *mut c_void,
         ];
+        if batch > 8 && k.is_multiple_of(64) {
+            return unsafe {
+                self.fn_wmma_gemm_q4g64.launch(
+                    [m.div_ceil(64), batch.div_ceil(64), 1],
+                    [256, 1, 1],
+                    0,
+                    stream,
+                    &mut params,
+                )
+            };
+        }
         unsafe {
             self.fn_gemm_q4g64_batch.launch([m.div_ceil(8), 1, 1], [256, 1, 1], 0, stream, &mut params)
         }
@@ -3472,6 +3519,17 @@ impl Qwen4Kernels {
             &mut mm as *mut _ as *mut c_void,
             &mut kk as *mut _ as *mut c_void,
         ];
+        if batch > 8 && k.is_multiple_of(32) {
+            return unsafe {
+                self.fn_wmma_gemm_bf16_f32in.launch(
+                    [m.div_ceil(64), batch.div_ceil(64), 1],
+                    [256, 1, 1],
+                    0,
+                    stream,
+                    &mut params,
+                )
+            };
+        }
         unsafe {
             self.fn_gemm_bf16_batch.launch([m.div_ceil(4), 1, 1], [128, 1, 1], 0, stream, &mut params)
         }
@@ -4044,9 +4102,251 @@ impl Qwen4Kernels {
             &mut e as *mut _ as *mut c_void,
         ];
         unsafe {
-            self.fn_gated_deltanet_rmsnorm_batch.launch(
+            self.fn_gated_deltanet_rmsnorm_batch128.launch(
                 [num_v_heads, 1, 1],
-                [32, 1, 1],
+                [128, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    pub fn zero_f32(&self, stream: &HipStream, dst: &DeviceBuffer, n: u32) -> Result<()> {
+        let mut dp = dst.as_ptr();
+        let mut nn = n;
+        let mut params = [&mut dp as *mut _ as *mut c_void, &mut nn as *mut _ as *mut c_void];
+        unsafe { self.fn_zero_f32.launch([n.div_ceil(256), 1, 1], [256, 1, 1], 0, stream, &mut params) }
+    }
+
+    pub fn moe_build_expert_groups_f32(
+        &self,
+        stream: &HipStream,
+        topk_idx: &DeviceBuffer,
+        topk_w: &DeviceBuffer,
+        exp_counts: &DeviceBuffer,
+        exp_tokens: &DeviceBuffer,
+        exp_slots: &DeviceBuffer,
+        exp_weights: &DeviceBuffer,
+        batch: u32,
+        top_k: u32,
+        num_experts: u32,
+        max_b: u32,
+    ) -> Result<()> {
+        let mut ip = topk_idx.as_ptr();
+        let mut wp = topk_w.as_ptr();
+        let mut cp = exp_counts.as_ptr();
+        let mut tp = exp_tokens.as_ptr();
+        let mut sp = exp_slots.as_ptr();
+        let mut ewp = exp_weights.as_ptr();
+        let mut bb = batch;
+        let mut tk = top_k;
+        let mut ne = num_experts;
+        let mut mb = max_b;
+        let mut params = [
+            &mut ip as *mut _ as *mut c_void,
+            &mut wp as *mut _ as *mut c_void,
+            &mut cp as *mut _ as *mut c_void,
+            &mut tp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut ewp as *mut _ as *mut c_void,
+            &mut bb as *mut _ as *mut c_void,
+            &mut tk as *mut _ as *mut c_void,
+            &mut ne as *mut _ as *mut c_void,
+            &mut mb as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_moe_build_expert_groups
+                .launch([1, 1, 1], [256, 1, 1], 0, stream, &mut params)
+        }
+    }
+
+    pub fn moe_grouped_gate_up_swiglu_q4g64(
+        &self,
+        stream: &HipStream,
+        w_qs: &DeviceBuffer,
+        w_scales: &DeviceBuffer,
+        x: &DeviceBuffer,
+        exp_counts: &DeviceBuffer,
+        exp_tokens: &DeviceBuffer,
+        exp_slots: &DeviceBuffer,
+        out_h: &DeviceBuffer,
+        num_experts: u32,
+        top_k: u32,
+        inter_dim: u32,
+        hidden: u32,
+        max_b: u32,
+    ) -> Result<()> {
+        let mut qp = w_qs.as_ptr();
+        let mut sp = w_scales.as_ptr();
+        let mut xp = x.as_ptr();
+        let mut cp = exp_counts.as_ptr();
+        let mut tp = exp_tokens.as_ptr();
+        let mut slp = exp_slots.as_ptr();
+        let mut op = out_h.as_ptr();
+        let mut tk = top_k;
+        let mut id = inter_dim;
+        let mut hd = hidden;
+        let mut mb = max_b;
+        let mut params = [
+            &mut qp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut cp as *mut _ as *mut c_void,
+            &mut tp as *mut _ as *mut c_void,
+            &mut slp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut tk as *mut _ as *mut c_void,
+            &mut id as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+            &mut mb as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_moe_grouped_gate_up_swiglu_q4.launch(
+                [inter_dim.div_ceil(4), num_experts, 1],
+                [128, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    pub fn moe_grouped_down_accum_q4g64(
+        &self,
+        stream: &HipStream,
+        w_qs: &DeviceBuffer,
+        w_scales: &DeviceBuffer,
+        h: &DeviceBuffer,
+        exp_counts: &DeviceBuffer,
+        exp_tokens: &DeviceBuffer,
+        exp_slots: &DeviceBuffer,
+        exp_weights: &DeviceBuffer,
+        out_y: &DeviceBuffer,
+        num_experts: u32,
+        top_k: u32,
+        hidden: u32,
+        inter_dim: u32,
+        max_b: u32,
+    ) -> Result<()> {
+        let mut qp = w_qs.as_ptr();
+        let mut sp = w_scales.as_ptr();
+        let mut hp = h.as_ptr();
+        let mut cp = exp_counts.as_ptr();
+        let mut tp = exp_tokens.as_ptr();
+        let mut slp = exp_slots.as_ptr();
+        let mut wp = exp_weights.as_ptr();
+        let mut op = out_y.as_ptr();
+        let mut tk = top_k;
+        let mut hd = hidden;
+        let mut id = inter_dim;
+        let mut mb = max_b;
+        let mut params = [
+            &mut qp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut hp as *mut _ as *mut c_void,
+            &mut cp as *mut _ as *mut c_void,
+            &mut tp as *mut _ as *mut c_void,
+            &mut slp as *mut _ as *mut c_void,
+            &mut wp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut tk as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+            &mut id as *mut _ as *mut c_void,
+            &mut mb as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_moe_grouped_down_accum_q4.launch(
+                [hidden.div_ceil(16), num_experts, 1],
+                [256, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    pub fn hc_gated_mean_batch_f32(
+        &self,
+        stream: &HipStream,
+        h_norm: &DeviceBuffer,
+        up_logits: &DeviceBuffer,
+        mixed_out: &DeviceBuffer,
+        batch: u32,
+        hc_count: u32,
+        hidden: u32,
+    ) -> Result<()> {
+        let mut hp = h_norm.as_ptr();
+        let mut up = up_logits.as_ptr();
+        let mut op = mixed_out.as_ptr();
+        let mut bb = batch;
+        let mut hc = hc_count;
+        let mut hd = hidden;
+        let mut params = [
+            &mut hp as *mut _ as *mut c_void,
+            &mut up as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut bb as *mut _ as *mut c_void,
+            &mut hc as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_hc_gated_mean_batch.launch(
+                [hidden.div_ceil(256), batch, 1],
+                [256, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    pub fn swiglu_mul_batch_f32(
+        &self,
+        stream: &HipStream,
+        gate: &DeviceBuffer,
+        up: &DeviceBuffer,
+        n: u32,
+    ) -> Result<()> {
+        let mut gp = gate.as_ptr();
+        let mut up_p = up.as_ptr();
+        let mut nn = n;
+        let mut params = [
+            &mut gp as *mut _ as *mut c_void,
+            &mut up_p as *mut _ as *mut c_void,
+            &mut nn as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_swiglu_mul_batch
+                .launch([n.div_ceil(256), 1, 1], [256, 1, 1], 0, stream, &mut params)
+        }
+    }
+
+    pub fn add_gated_residual_batch_f32(
+        &self,
+        stream: &HipStream,
+        dst: &DeviceBuffer,
+        src: &DeviceBuffer,
+        gate_scalar: &DeviceBuffer,
+        batch: u32,
+        hidden: u32,
+    ) -> Result<()> {
+        let mut dp = dst.as_ptr();
+        let mut sp = src.as_ptr();
+        let mut gp = gate_scalar.as_ptr();
+        let mut bb = batch;
+        let mut hd = hidden;
+        let mut params = [
+            &mut dp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut gp as *mut _ as *mut c_void,
+            &mut bb as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_add_gated_residual_batch.launch(
+                [hidden.div_ceil(256), batch, 1],
+                [256, 1, 1],
                 0,
                 stream,
                 &mut params,

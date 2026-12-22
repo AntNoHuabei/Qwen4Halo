@@ -63,6 +63,7 @@ fn main() {
         ("gemv/moe_gemv_bf16.hip", "moe_gemv_bf16.hsaco"),
         ("gemm/wmma_gemm_bf16.hip", "wmma_gemm_bf16.hsaco"),
         ("gemm/prefill_q4.hip", "prefill_q4.hsaco"),
+        ("gemm/prefill_wmma.hip", "prefill_wmma.hsaco"),
         ("attention/mrope.hip", "mrope.hsaco"),
         ("attention/linear_attn.hip", "linear_attn.hsaco"),
         ("attention/full_attn.hip", "full_attn.hsaco"),

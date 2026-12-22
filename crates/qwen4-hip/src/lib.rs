@@ -17,6 +17,7 @@ pub const GEMV_BATCH2_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/g
 pub const MOE_GEMV_BF16_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moe_gemv_bf16.hsaco"));
 pub const WMMA_GEMM_BF16_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wmma_gemm_bf16.hsaco"));
 pub const PREFILL_Q4_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/prefill_q4.hsaco"));
+pub const PREFILL_WMMA_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/prefill_wmma.hsaco"));
 pub const MROPE_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mrope.hsaco"));
 pub const LINEAR_ATTN_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/linear_attn.hsaco"));
 pub const FULL_ATTN_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/full_attn.hsaco"));
