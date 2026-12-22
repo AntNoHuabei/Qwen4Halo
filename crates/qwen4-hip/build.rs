@@ -56,6 +56,7 @@ fn main() {
     let targets = [
         ("bench/bench_kernels.hip", "bench_kernels.hsaco"),
         ("elementwise/elementwise.hip", "elementwise.hsaco"),
+        ("elementwise/hc_and_misc.hip", "hc_and_misc.hsaco"),
         ("gemv/gemv_bf16.hip", "gemv_bf16.hsaco"),
         ("gemv/moe_gemv_bf16.hip", "moe_gemv_bf16.hsaco"),
         ("attention/mrope.hip", "mrope.hsaco"),

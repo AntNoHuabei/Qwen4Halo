@@ -1,13 +1,14 @@
 use std::ffi::c_void;
 
 use qwen4_hip::{
-    DeviceBuffer, ELEMENTWISE_HSACO, FULL_ATTN_HSACO, GEMV_BF16_HSACO, HipFunction, HipModule,
-    HipRuntime, HipStream, LINEAR_ATTN_HSACO, MOE_GEMV_BF16_HSACO, MROPE_HSACO, Result,
+    DeviceBuffer, ELEMENTWISE_HSACO, FULL_ATTN_HSACO, GEMV_BF16_HSACO, HC_MISC_HSACO, HipFunction,
+    HipModule, HipRuntime, HipStream, LINEAR_ATTN_HSACO, MOE_GEMV_BF16_HSACO, MROPE_HSACO, Result,
 };
 
 /// Loaded `gfx1151` custom kernel library for Qwen4-35B-A3B inference.
 pub struct Qwen4Kernels {
     _mod_elem: HipModule,
+    _mod_hc_misc: HipModule,
     _mod_gemv: HipModule,
     _mod_moe_gemv: HipModule,
     _mod_mrope: HipModule,
@@ -17,6 +18,10 @@ pub struct Qwen4Kernels {
     fn_rmsnorm: HipFunction,
     fn_swiglu_packed: HipFunction,
     fn_moe_router: HipFunction,
+    fn_embed_lookup: HipFunction,
+    fn_kv_append: HipFunction,
+    fn_vec_axpy: HipFunction,
+    fn_hc_mix_inject: HipFunction,
     fn_gemv_bf16: HipFunction,
     fn_moe_gate_up_swiglu: HipFunction,
     fn_moe_down_accum: HipFunction,
@@ -29,6 +34,7 @@ pub struct Qwen4Kernels {
 impl Qwen4Kernels {
     pub fn load(rt: &HipRuntime) -> Result<Self> {
         let mod_elem = rt.load_module(ELEMENTWISE_HSACO)?;
+        let mod_hc_misc = rt.load_module(HC_MISC_HSACO)?;
         let mod_gemv = rt.load_module(GEMV_BF16_HSACO)?;
         let mod_moe_gemv = rt.load_module(MOE_GEMV_BF16_HSACO)?;
         let mod_mrope = rt.load_module(MROPE_HSACO)?;
@@ -38,6 +44,10 @@ impl Qwen4Kernels {
         let fn_rmsnorm = mod_elem.get_function("rmsnorm_f32_bf16w")?;
         let fn_swiglu_packed = mod_elem.get_function("swiglu_packed_f32")?;
         let fn_moe_router = mod_elem.get_function("moe_router_softmax_topk_f32")?;
+        let fn_embed_lookup = mod_hc_misc.get_function("embed_lookup_bf16_to_f32")?;
+        let fn_kv_append = mod_hc_misc.get_function("kv_cache_append_f32")?;
+        let fn_vec_axpy = mod_hc_misc.get_function("vec_axpy_f32")?;
+        let fn_hc_mix_inject = mod_hc_misc.get_function("hc_mix_inject_f32")?;
         let fn_gemv_bf16 = mod_gemv.get_function("gemv_bf16_f32")?;
         let fn_moe_gate_up_swiglu = mod_moe_gemv.get_function("moe_topk_gate_up_swiglu_bf16")?;
         let fn_moe_down_accum = mod_moe_gemv.get_function("moe_topk_down_accum_bf16")?;
@@ -48,6 +58,7 @@ impl Qwen4Kernels {
 
         Ok(Self {
             _mod_elem: mod_elem,
+            _mod_hc_misc: mod_hc_misc,
             _mod_gemv: mod_gemv,
             _mod_moe_gemv: mod_moe_gemv,
             _mod_mrope: mod_mrope,
@@ -56,6 +67,10 @@ impl Qwen4Kernels {
             fn_rmsnorm,
             fn_swiglu_packed,
             fn_moe_router,
+            fn_embed_lookup,
+            fn_kv_append,
+            fn_vec_axpy,
+            fn_hc_mix_inject,
             fn_gemv_bf16,
             fn_moe_gate_up_swiglu,
             fn_moe_down_accum,
@@ -454,6 +469,121 @@ impl Qwen4Kernels {
                 stream,
                 &mut params,
             )
+        }
+    }
+
+    pub fn embed_lookup_bf16_to_f32(
+        &self,
+        stream: &HipStream,
+        embed_table: &DeviceBuffer,
+        token_ids: &DeviceBuffer,
+        out: &DeviceBuffer,
+        num_tokens: u32,
+        hidden: u32,
+    ) -> Result<()> {
+        let mut ep = embed_table.as_ptr();
+        let mut tp = token_ids.as_ptr();
+        let mut op = out.as_ptr();
+        let mut nt = num_tokens;
+        let mut hd = hidden;
+        let mut params = [
+            &mut ep as *mut _ as *mut c_void,
+            &mut tp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut nt as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_embed_lookup
+                .launch([num_tokens, 1, 1], [256, 1, 1], 0, stream, &mut params)
+        }
+    }
+
+    pub fn kv_cache_append_f32(
+        &self,
+        stream: &HipStream,
+        k_new: &DeviceBuffer,
+        v_new: &DeviceBuffer,
+        k_cache: &DeviceBuffer,
+        v_cache: &DeviceBuffer,
+        pos: u32,
+        kv_dim: u32,
+    ) -> Result<()> {
+        let mut kn = k_new.as_ptr();
+        let mut vn = v_new.as_ptr();
+        let mut kc = k_cache.as_ptr();
+        let mut vc = v_cache.as_ptr();
+        let mut p = pos;
+        let mut kd = kv_dim;
+        let mut params = [
+            &mut kn as *mut _ as *mut c_void,
+            &mut vn as *mut _ as *mut c_void,
+            &mut kc as *mut _ as *mut c_void,
+            &mut vc as *mut _ as *mut c_void,
+            &mut p as *mut _ as *mut c_void,
+            &mut kd as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_kv_append
+                .launch([kv_dim.div_ceil(256), 1, 1], [256, 1, 1], 0, stream, &mut params)
+        }
+    }
+
+    pub fn vec_axpy_f32(
+        &self,
+        stream: &HipStream,
+        dst: &DeviceBuffer,
+        src: &DeviceBuffer,
+        alpha: f32,
+        n: u32,
+    ) -> Result<()> {
+        let mut dp = dst.as_ptr();
+        let mut sp = src.as_ptr();
+        let mut a = alpha;
+        let mut len = n;
+        let mut params = [
+            &mut dp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut a as *mut _ as *mut c_void,
+            &mut len as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_vec_axpy
+                .launch([n.div_ceil(256), 1, 1], [256, 1, 1], 0, stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_mix_inject_f32(
+        &self,
+        stream: &HipStream,
+        streams: &DeviceBuffer,
+        mix_mat: &DeviceBuffer,
+        inject_w: Option<&DeviceBuffer>,
+        block_out: Option<&DeviceBuffer>,
+        out_streams: &DeviceBuffer,
+        hc_count: u32,
+        hidden: u32,
+    ) -> Result<()> {
+        let mut sp = streams.as_ptr();
+        let mut mp = mix_mat.as_ptr();
+        let mut ip = inject_w.map(|b| b.as_ptr()).unwrap_or(std::ptr::null_mut());
+        let mut bp = block_out.map(|b| b.as_ptr()).unwrap_or(std::ptr::null_mut());
+        let mut op = out_streams.as_ptr();
+        let mut hc = hc_count;
+        let mut hd = hidden;
+        let mut params = [
+            &mut sp as *mut _ as *mut c_void,
+            &mut mp as *mut _ as *mut c_void,
+            &mut ip as *mut _ as *mut c_void,
+            &mut bp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut hc as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_hc_mix_inject
+                .launch([hidden.div_ceil(256), 1, 1], [256, 1, 1], 0, stream, &mut params)
         }
     }
 }

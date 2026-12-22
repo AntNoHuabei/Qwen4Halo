@@ -10,6 +10,7 @@ pub use ffi::{HipError, Result};
 /// Embedded `gfx1151` code objects compiled by `build.rs`.
 pub const BENCH_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bench_kernels.hsaco"));
 pub const ELEMENTWISE_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/elementwise.hsaco"));
+pub const HC_MISC_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hc_and_misc.hsaco"));
 pub const GEMV_BF16_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemv_bf16.hsaco"));
 pub const MOE_GEMV_BF16_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moe_gemv_bf16.hsaco"));
 pub const MROPE_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mrope.hsaco"));

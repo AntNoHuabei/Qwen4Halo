@@ -1,8 +1,10 @@
 //! Qwen4-35B-A3B specialized forward engine.
 //!
 //! Architecture reservations for Phase 2 Multimodal:
-//! - Unified `InputEmbeddings` entry point (text tokens or spliced vision patch embeddings)
+//! - Unified `ModelInput::Embeddings` entry point (text tokens or spliced vision patch embeddings)
 //! - Native 3D M-RoPE (`mrope_section = [11, 11, 10]`, `mrope_interleaved = true`)
 //! - Modular vision tower loading
 
-pub fn placeholder() {}
+pub mod engine;
+
+pub use engine::{DecodeScratchpad, ModelInput, Qwen4RuntimeState};
