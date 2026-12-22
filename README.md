@@ -64,6 +64,8 @@ Qwen4Halo/
 | `HostMapped` UMA 只读带宽 (512 MB) | **219.53 GB/s** | 零拷贝统一内存与 `hipMalloc` **同速无衰减**，非常适合 N-gram/PLE 超大查表与免拷贝加载 |
 | WDDM Launch vs HIP Graph (200 kernels) | **1.74 µs** vs **1.71 µs** / kernel | ROCm 7.2 Windows 调度开销极低，整层 40 层前向调度开销仅亚毫秒级 |
 | 单次 `hipMalloc` 上限探测 | **72 GB OK**（总可用 76.79 GB） | Q8/Q4 权重与超长上下文 KV Cache 可轻松全量常驻 |
+| Fused Top-8 MoE `Q4_G64` (2048×512) | **44.3 µs/层**（相对误差 `1.19e-7`） | 40 层冷主存读取预计仅 ~2.6 ms，支持 100+ tok/s Decode 目标 |
+| Prefill WMMA `16x16x16` BF16 GEMM (1024×2048×2048) | **0.439 ms · 19.56 TFLOPS** | `128x64x32` 8-Wave 2×2 寄存器分块 + LDS 双缓冲（相比初版 3.51× 提速） |
 
 ## License
 

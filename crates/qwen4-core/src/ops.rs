@@ -676,7 +676,7 @@ impl Qwen4Kernels {
         n: u32,
         k: u32,
     ) -> Result<()> {
-        assert!(k % 16 == 0, "wmma_gemm_bf16_nt_f32 requires k % 16 == 0, got {k}");
+        assert!(k % 32 == 0, "wmma_gemm_bf16_nt_f32 requires k % 32 == 0, got {k}");
         let mut ap = a_bf16.as_ptr();
         let mut bp = b_bf16.as_ptr();
         let mut cp = c_f32.as_ptr();
@@ -693,8 +693,8 @@ impl Qwen4Kernels {
         ];
         unsafe {
             self.fn_wmma_gemm_bf16.launch(
-                [n.div_ceil(32), m.div_ceil(32), 1],
-                [128, 1, 1],
+                [n.div_ceil(64), m.div_ceil(128), 1],
+                [256, 1, 1],
                 0,
                 stream,
                 &mut params,
