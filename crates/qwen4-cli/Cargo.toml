@@ -8,6 +8,7 @@ anyhow.workspace = true
 clap.workspace = true
 qwen4-core = { path = "../qwen4-core" }
 qwen4-hip = { path = "../qwen4-hip" }
+qwen4-npu = { path = "../qwen4-npu" }
 qwen4-model = { path = "../qwen4-model" }
 qwen4-weights = { path = "../qwen4-weights" }
 serde.workspace = true

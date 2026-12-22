@@ -32,6 +32,8 @@ enum Commands {
         #[arg(long)]
         skip_alloc_probe: bool,
     },
+    /// Probe AMD Strix Halo XDNA2 NPU (Ryzen AI 1.7.1) and benchmark Q4_G64 MatMulNBits TFLOPs
+    BenchNpu,
     /// Inspect Qwen4-35B-A3B config.json, safetensors index, and downloaded shard inventory
     Inspect {
         /// Path to Qwen4-35B-A3B model directory
@@ -168,6 +170,160 @@ fn format_gb(bytes: usize) -> String {
 
 fn format_gb_u64(bytes: u64) -> String {
     format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+}
+
+fn cmd_bench_npu() -> Result<()> {
+    println!("=== Qwen4Halo XDNA2 NPU Probe & MatMul Benchmark ===");
+    let rt = qwen4_npu::NpuRuntime::init()?;
+    println!("Ryzen AI Dir:          {}", rt.install_dir().display());
+    println!("ONNX Runtime Version:  {}", rt.version());
+    println!("Available Providers:   {:?}", rt.available_providers()?);
+
+    print!("Running quicktest/test_model.onnx on VitisAI EP (XDNA2 NPU)... ");
+    io::stdout().flush()?;
+    match rt.run_quicktest(30) {
+        Ok(ms) => println!("OK ({ms:.3} ms/iter)"),
+        Err(e) => println!("FAILED: {e}"),
+    }
+
+    let shapes: &[(usize, usize, usize, &str)] = &[
+        (2048, 2048, 512, "Shared Expert Gate/Up [2048x2048x512]"),
+        (2048, 2048, 4096, "Linear Attn in_proj_z [2048x2048x4096]"),
+        (2048, 2048, 8192, "Linear Attn in_proj_qkv [2048x2048x8192]"),
+    ];
+
+    for &(m, k, n, label) in shapes {
+        let w_i8 = vec![3i8; k * n];
+        print!("  [XDNA2-VitisAI-I8] {label} ... ");
+        io::stdout().flush()?;
+        match qwen4_npu::NpuMatMulQdqI8::new(rt.clone(), m, k, n, &w_i8) {
+            Ok(mm) => {
+                let flops = 2.0 * (m as f64) * (k as f64) * (n as f64);
+                let x = vec![0.25f32; m * k];
+                let mut y = vec![0.0f32; m * n];
+                mm.execute_f32(&x, &mut y)?;
+                let iters = 10usize;
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    mm.execute_f32(&x, &mut y)?;
+                }
+                let sec = t0.elapsed().as_secs_f64() / iters as f64;
+                println!(
+                    "{:.2} ms ({:.2} TOPS/s, y[0]={:.3})",
+                    sec * 1000.0,
+                    flops / sec / 1e12,
+                    y[0]
+                );
+            }
+            Err(e) => println!("ERR: {e}"),
+        }
+
+        print!("  [XDNA2-Dyn-I8]     {label} ... ");
+        io::stdout().flush()?;
+        match qwen4_npu::NpuDynamicMatMulI8::new(rt.clone(), m, k, n) {
+            Ok(mm) => {
+                let flops = 2.0 * (m as f64) * (k as f64) * (n as f64);
+                let x = vec![25i8; m * k];
+                let w = vec![3i8; k * n];
+                let mut y = vec![0.0f32; m * n];
+                mm.execute_i8(&x, &w, &mut y)?;
+                let iters = 10usize;
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    mm.execute_i8(&x, &w, &mut y)?;
+                }
+                let sec = t0.elapsed().as_secs_f64() / iters as f64;
+                println!(
+                    "{:.2} ms ({:.2} TOPS/s, y[0]={:.3})",
+                    sec * 1000.0,
+                    flops / sec / 1e12,
+                    y[0]
+                );
+            }
+            Err(e) => println!("ERR: {e}"),
+        }
+    }
+
+    // Concurrent GPU (8060S INT8 WMMA) + NPU (XDNA2 Dyn-I8) Heterogeneous Overlap Test!
+    println!("\n=== Concurrent Radeon 8060S GPU + XDNA2 NPU Overlap Test ===");
+    let npu_mm = std::sync::Arc::new(qwen4_npu::NpuDynamicMatMulI8::new(rt.clone(), 2048, 2048, 512)?);
+    let hip_rt = HipRuntime::init(0)?;
+    let ops = qwen4_core::Qwen4Kernels::load(&hip_rt)?;
+    let stream = hip_rt.create_stream()?;
+
+    let (bm, bk, bn) = (2048u32, 2048u32, 4096u32);
+    let w_qs = hip_rt.alloc_device((bn as usize) * (bk as usize / 2))?;
+    let w_sc = hip_rt.alloc_device((bn as usize) * (bk as usize / 64) * 4)?;
+    let x_i8 = hip_rt.alloc_device((bm as usize) * (bk as usize))?;
+    let x_sc = hip_rt.alloc_device((bm as usize) * 4)?;
+    let y_gpu = hip_rt.alloc_device((bm as usize) * (bn as usize) * 4)?;
+
+    // Warmup GPU
+    ops.wmma_i8_gemm_q4g64_f32(&stream, &w_qs, &w_sc, &x_i8, &x_sc, &y_gpu, bm, bn, bk)?;
+    stream.synchronize()?;
+
+    let gpu_iters = 40usize;
+    let t_gpu_solo = Instant::now();
+    for _ in 0..gpu_iters {
+        ops.wmma_i8_gemm_q4g64_f32(&stream, &w_qs, &w_sc, &x_i8, &x_sc, &y_gpu, bm, bn, bk)?;
+    }
+    stream.synchronize()?;
+    let gpu_solo_ms = t_gpu_solo.elapsed().as_secs_f64() * 1000.0;
+    let gpu_flops = 2.0 * (bm as f64) * (bk as f64) * (bn as f64) * (gpu_iters as f64);
+
+    let npu_iters = 40usize;
+    let npu_x = vec![25i8; 2048 * 2048];
+    let npu_w = vec![3i8; 2048 * 512];
+    let mut npu_y = vec![0.0f32; 2048 * 512];
+    npu_mm.execute_i8(&npu_x, &npu_w, &mut npu_y)?;
+    let t_npu_solo = Instant::now();
+    for _ in 0..npu_iters {
+        npu_mm.execute_i8(&npu_x, &npu_w, &mut npu_y)?;
+    }
+    let npu_solo_ms = t_npu_solo.elapsed().as_secs_f64() * 1000.0;
+    let npu_flops = 2.0 * 2048.0 * 2048.0 * 512.0 * (npu_iters as f64);
+
+    println!(
+        "  Solo GPU (40x 2048x2048x4096 W4A8 WMMA):  {gpu_solo_ms:.1} ms ({:.2} TFLOPs/s)",
+        gpu_flops / (gpu_solo_ms / 1000.0) / 1e12
+    );
+    println!(
+        "  Solo NPU (40x 2048x2048x512  XDNA2 I8):   {npu_solo_ms:.1} ms ({:.2} TOPS/s)",
+        npu_flops / (npu_solo_ms / 1000.0) / 1e12
+    );
+
+    // Run BOTH simultaneously!
+    let npu_handle_mm = npu_mm.clone();
+    let t_both = Instant::now();
+    let npu_thread = std::thread::spawn(move || -> Result<f64> {
+        let x = vec![25i8; 2048 * 2048];
+        let w = vec![3i8; 2048 * 512];
+        let mut y = vec![0.0f32; 2048 * 512];
+        let t0 = Instant::now();
+        for _ in 0..npu_iters {
+            npu_handle_mm.execute_i8(&x, &w, &mut y)?;
+        }
+        Ok(t0.elapsed().as_secs_f64() * 1000.0)
+    });
+    let t_gpu_conc = Instant::now();
+    for _ in 0..gpu_iters {
+        ops.wmma_i8_gemm_q4g64_f32(&stream, &w_qs, &w_sc, &x_i8, &x_sc, &y_gpu, bm, bn, bk)?;
+    }
+    stream.synchronize()?;
+    let gpu_conc_ms = t_gpu_conc.elapsed().as_secs_f64() * 1000.0;
+    let npu_conc_ms = npu_thread.join().unwrap()?;
+    let wall_both_ms = t_both.elapsed().as_secs_f64() * 1000.0;
+    let serial_ms = gpu_solo_ms + npu_solo_ms;
+
+    println!(
+        "  Concurrent GPU+NPU Wall-Clock:            {wall_both_ms:.1} ms (GPU={gpu_conc_ms:.1}ms, NPU={npu_conc_ms:.1}ms)"
+    );
+    println!(
+        "  Combined Effective Throughput:            {:.2} TFLOPs/s (vs {serial_ms:.1} ms serial -> {:.2}x overlap speedup!)",
+        (gpu_flops + npu_flops) / (wall_both_ms / 1000.0) / 1e12,
+        serial_ms / wall_both_ms
+    );
+    Ok(())
 }
 
 fn cmd_info() -> Result<()> {
@@ -538,6 +694,7 @@ fn main() -> Result<()> {
     match cli.command {
         Commands::Info => cmd_info(),
         Commands::Bench { skip_alloc_probe } => cmd_bench(skip_alloc_probe),
+        Commands::BenchNpu => cmd_bench_npu(),
         Commands::Inspect { model_dir } => cmd_inspect(model_dir),
         Commands::Tokenize {
             text,

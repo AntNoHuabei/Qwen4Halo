@@ -192,6 +192,7 @@ dependencies = [
  "qwen4-core",
  "qwen4-hip",
  "qwen4-model",
+ "qwen4-npu",
  "qwen4-weights",
  "serde",
  "serde_json",
@@ -226,6 +227,14 @@ dependencies = [
  "qwen4-hip",
  "qwen4-weights",
  "thiserror",
+]
+
+[[package]]
+name = "qwen4-npu"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libloading",
 ]
 
 [[package]]

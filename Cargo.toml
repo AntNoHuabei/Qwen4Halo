@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/qwen4-hip",
+    "crates/qwen4-npu",
     "crates/qwen4-weights",
     "crates/qwen4-core",
     "crates/qwen4-model",
