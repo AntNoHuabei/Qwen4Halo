@@ -1,8 +1,9 @@
-//! Weight loading (`safetensors`) and `.q4halo` hardware-aligned packed format.
-//!
-//! Planned modules:
-//! - `config`: Parse `Qwen4-35B-A3B` `config.json` (text, MoE, linear attn, full attn + indexer, M-RoPE, MTP, vision).
-//! - `safetensors`: Zero-copy `mmap` reader for official BF16 checkpoints.
-//! - `q4halo`: Sectioned container (`text_core`, `ngram_ple`, `mtp`, `vision`) with Wave32/WMMA pre-swizzled Q8/Group-Q4 weights.
+//! Weight loading (`safetensors`), `Qwen4-35B-A3B` config parsing, and `.q4halo` format spec.
 
-pub fn placeholder() {}
+pub mod config;
+pub mod q4halo;
+pub mod safetensors;
+
+pub use config::{LayerType, MtpConfig, Qwen4Config, RopeParameters, TextConfig, VisionConfig};
+pub use q4halo::{LayoutKind, Q4HaloManifest, Q4HaloSectionId, Q4HaloTensorEntry, QuantFormat};
+pub use safetensors::{DType, SafetensorsError, SafetensorsIndex, SafetensorsShard, TensorMeta, WeightSection};

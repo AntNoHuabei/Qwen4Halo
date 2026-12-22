@@ -1,3 +1,5 @@
-//! Core runtime abstractions: Tensor/Buffer, Paged KV Cache, Linear-Attn FP32 State, Tokenizer, Sampler.
+//! Core runtime abstractions: Tokenizer, Tensor/Buffer, Paged KV Cache, Linear-Attn FP32 State, Sampler.
 
-pub fn placeholder() {}
+pub mod tokenizer;
+
+pub use tokenizer::{QWEN4_VOCAB_SIZE, Qwen4Tokenizer, TokenizerError};

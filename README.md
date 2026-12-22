@@ -48,7 +48,7 @@ Qwen4Halo/
 
 - [x] 初始化 Git 仓库与技术栈定型
 - [x] **M0 — 硬件摸底与底座**：搭建 Rust Workspace、`qwen4-hip` 动态绑定与 `gfx1151` `.hsaco` 编译管线；完成 8060S 实测摸底
-- [ ] **M1 — 权重与配置解析**：完成 `qwen4-weights`（直读 `Qwen4-35B-A3B` `safetensors` 与 `config.json`）及 Tokenizer 集成
+- [x] **M1 — 权重与配置解析**：完成 `qwen4-weights`（强类型 `Qwen4Config`、零拷贝 `safetensors` mmap 读取器、`.q4halo` 分段格式规范）与纯 Rust `Qwen4Tokenizer`（与官方 Python `tiktoken` 100% 逐 Token ID 对齐）
 - [ ] **M2 — 纯文本 BF16 端到端跑通**：实现 30 层 Linear Attention + 10 层 Full Attention (含 M-RoPE & Indexer) + MoE + Hyper-Connections + N-gram/PLE，与官方实现逐层精度对齐
 - [ ] **M3 — `.q4halo` 混合精度量化与极限性能调优**：实现 Q8 / Group-Q4 离线打包、Fused MoE GEMV / WMMA Grouped GEMM、HIP Graph 全图捕获与 MTP 推测解码
 - [ ] **M4 — 第二阶段多模态扩展**：接入 27 层 Vision Tower 与 3D M-RoPE 图文推理

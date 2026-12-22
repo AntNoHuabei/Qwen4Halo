@@ -1,10 +1,13 @@
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use qwen4_core::Qwen4Tokenizer;
 use qwen4_hip::ffi::{HIP_HOST_MALLOC_MAPPED, HIP_HOST_MALLOC_NON_COHERENT};
 use qwen4_hip::{BENCH_HSACO, HipRuntime};
+use qwen4_weights::{Qwen4Config, SafetensorsIndex};
 
 #[derive(Parser)]
 #[command(name = "qwen4-cli", about = "Qwen4Halo — Strix Halo specialized inference engine")]
@@ -23,9 +26,30 @@ enum Commands {
         #[arg(long)]
         skip_alloc_probe: bool,
     },
+    /// Inspect Qwen4-35B-A3B config.json, safetensors index, and downloaded shard inventory
+    Inspect {
+        /// Path to Qwen4-35B-A3B model directory
+        #[arg(default_value = r"D:\models\Qwen4-35B-A3B")]
+        model_dir: PathBuf,
+    },
+    /// Encode and round-trip decode text using Qwen4 tiktoken BPE tokenizer
+    Tokenize {
+        /// Text to tokenize
+        text: String,
+        /// Path to Qwen4-35B-A3B model directory
+        #[arg(long, default_value = r"D:\models\Qwen4-35B-A3B")]
+        model_dir: PathBuf,
+        /// Disallow special tokens
+        #[arg(long)]
+        no_special: bool,
+    },
 }
 
 fn format_gb(bytes: usize) -> String {
+    format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+}
+
+fn format_gb_u64(bytes: u64) -> String {
     format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
 }
 
@@ -39,7 +63,11 @@ fn cmd_info() -> Result<()> {
     println!("Device Count:          {count}");
     println!("Device #0:             {}", info.name);
     println!("GCN/RDNA Arch:         gfx{}{}", info.arch_major, info.arch_minor);
-    println!("WGPs / CUs:            {} WGPs (~{} CUs)", info.multiprocessor_count, info.multiprocessor_count * 2);
+    println!(
+        "WGPs / CUs:            {} WGPs (~{} CUs)",
+        info.multiprocessor_count,
+        info.multiprocessor_count * 2
+    );
     println!("Warp Size:             {}", info.warp_size);
     println!("GPU Clock:             {} MHz", info.clock_khz / 1000);
     println!("L2 Cache:              {} KB", info.l2_cache_bytes / 1024);
@@ -52,6 +80,113 @@ fn cmd_info() -> Result<()> {
         format_gb(info.free_mem_bytes),
         format_gb(info.total_mem_bytes)
     );
+    Ok(())
+}
+
+fn cmd_inspect(model_dir: PathBuf) -> Result<()> {
+    let cfg = Qwen4Config::from_model_dir(&model_dir)?;
+    let tc = &cfg.text_config;
+
+    println!("=== Qwen4Halo Model Inspector ===");
+    println!("Model Dir:             {}", model_dir.display());
+    println!("Architecture:          {:?} ({})", cfg.architectures, cfg.model_type);
+    println!(
+        "Layers:                {} total ({} linear_attention + {} full_attention)",
+        tc.num_hidden_layers,
+        cfg.num_linear_layers(),
+        cfg.num_full_layers()
+    );
+    println!(
+        "Hidden / Vocab / Ctx:  hidden={} | vocab={} | max_pos={}",
+        tc.hidden_size, tc.vocab_size, tc.max_position_embeddings
+    );
+    println!(
+        "Full Attention:        Q_heads={} KV_heads={} head_dim={} rotary={:.2} mrope={:?} indexer_budget={}",
+        tc.num_attention_heads,
+        tc.num_key_value_heads,
+        tc.head_dim,
+        tc.partial_rotary_factor,
+        tc.rope_parameters.mrope_section,
+        tc.indexer_budget
+    );
+    println!(
+        "Linear Attention:      K_heads={}x{} V_heads={}x{} conv_k={} ssm_dtype={}",
+        tc.linear_num_key_heads,
+        tc.linear_key_head_dim,
+        tc.linear_num_value_heads,
+        tc.linear_value_head_dim,
+        tc.linear_conv_kernel_dim,
+        tc.mamba_ssm_dtype
+    );
+    println!(
+        "MoE:                   {} experts, top-{} active (inter={}, shared_inter={})",
+        tc.num_experts, tc.num_experts_per_tok, tc.moe_intermediate_size, tc.shared_expert_intermediate_size
+    );
+    println!(
+        "Hyper-Connections:     streams={} lowrank={}",
+        tc.hc_count, tc.hc_lowrank
+    );
+    println!(
+        "N-gram / PLE:          ngram_size={} base_vocab={} parts={} ple_layers={:?}",
+        tc.ngram_size, tc.ngram_vocab_size_base, tc.split_ngram_parts, tc.ple_layer_ids
+    );
+    println!(
+        "MTP:                   {} hidden layers",
+        tc.mtp_num_hidden_layers
+    );
+    if let Some(vc) = &cfg.vision_config {
+        println!(
+            "Vision (Phase 2):      depth={} hidden={} out={} patch={}",
+            vc.depth, vc.hidden_size, vc.out_hidden_size, vc.patch_size
+        );
+    }
+
+    let mut index = SafetensorsIndex::load(&model_dir)?;
+    let avail = index.available_shard_count();
+    let total_shards = index.shard_files.len();
+    let opened = index.open_available_shards()?;
+
+    println!("\n=== Safetensors Inventory ===");
+    println!(
+        "Shards on disk:        {avail} / {total_shards} (mmapped {opened})"
+    );
+    println!("Total tensors in map:  {}", index.weight_map.len());
+    if let Some(sz) = index.total_size_metadata {
+        println!("Total checkpoint size: {}", format_gb_u64(sz));
+    }
+
+    let summary = index.summarize_sections();
+    println!(
+        "\n{:<24} {:>10} {:>12} {:>12}",
+        "Section", "Tensors", "Inspected", "Known Size"
+    );
+    println!("{}", "-".repeat(62));
+    for (sec, s) in summary {
+        println!(
+            "{:<24} {:>10} {:>12} {:>12}",
+            sec.label(),
+            s.tensor_count,
+            s.inspected_tensors,
+            format_gb_u64(s.inspected_bytes)
+        );
+    }
+    Ok(())
+}
+
+fn cmd_tokenize(model_dir: PathBuf, text: String, no_special: bool) -> Result<()> {
+    let t0 = Instant::now();
+    let tok = Qwen4Tokenizer::from_model_dir(&model_dir)?;
+    let load_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+    let ids = tok.encode(&text, !no_special);
+    let decoded = tok.decode(&ids);
+
+    println!("Loaded Qwen4Tokenizer (vocab={}) in {:.1} ms", tok.vocab_size(), load_ms);
+    println!("Input:       {text:?}");
+    println!("Token count: {}", ids.len());
+    println!("Token IDs:   {ids:?}");
+    println!("Decoded:     {decoded:?}");
+    println!("Round-trip:  {}", if decoded == text { "EXACT MATCH" } else { "DIFF" });
     Ok(())
 }
 
@@ -78,10 +213,9 @@ fn cmd_bench(skip_alloc_probe: bool) -> Result<()> {
     let ev_start = rt.create_event()?;
     let ev_end = rt.create_event()?;
 
-    // 1. Bandwidth benchmarks (exceed 32 MB MALL/Infinity Cache to measure true LPDDR5X bandwidth)
     println!("--- [1] Memory Bandwidth (128-bit uint4 vectorized, gfx1151) ---");
     let block = [256u32, 1, 1];
-    let grid = [(info.multiprocessor_count as u32) * 32, 1, 1];
+    let grid = [(info.multiprocessor_count.max(1) as u32) * 32, 1, 1];
     let sink = rt.alloc_device(64)?;
     sink.zero()?;
 
@@ -90,7 +224,6 @@ fn cmd_bench(skip_alloc_probe: bool) -> Result<()> {
         let num_u4 = (bytes / 16) as u64;
         let iters = if size_mb <= 256 { 20 } else { 10 };
 
-        // 1a. VRAM (hipMalloc) Copy & Read
         let src = rt.alloc_device(bytes)?;
         let dst = rt.alloc_device(bytes)?;
         src.zero()?;
@@ -102,7 +235,6 @@ fn cmd_bench(skip_alloc_probe: bool) -> Result<()> {
         let mut sink_ptr = sink.as_ptr();
         let mut n = num_u4;
 
-        // Warmup
         unsafe {
             let mut params = [
                 &mut src_ptr as *mut _ as *mut c_void,
@@ -129,7 +261,6 @@ fn cmd_bench(skip_alloc_probe: bool) -> Result<()> {
         let copy_ms = ev_start.elapsed_ms(&ev_end)? as f64 / iters as f64;
         let copy_gbs = (2.0 * bytes as f64) / (copy_ms * 1e-3) / 1e9;
 
-        // Read-only (Decode GEMV traffic profile)
         unsafe {
             let mut params = [
                 &mut src_ptr as *mut _ as *mut c_void,
@@ -162,7 +293,6 @@ fn cmd_bench(skip_alloc_probe: bool) -> Result<()> {
         );
     }
 
-    // 1b. Host-Mapped UMA (hipHostMallocMapped | NonCoherent) Read-only 512 MB
     {
         let size_mb = 512usize;
         let bytes = size_mb * 1024 * 1024;
@@ -211,13 +341,11 @@ fn cmd_bench(skip_alloc_probe: bool) -> Result<()> {
         }
     }
 
-    // 2. WDDM Launch Overhead vs HIP Graph Replay
     println!("\n--- [2] Windows WDDM Launch Overhead vs HIP Graph (200 kernels/step) ---");
     let kernels_per_step = 200usize;
     let steps = 50usize;
     let mut sink_ptr = sink.as_ptr();
 
-    // Direct launch warmup
     for _ in 0..10 {
         unsafe {
             let mut params = [&mut sink_ptr as *mut _ as *mut c_void];
@@ -243,7 +371,6 @@ fn cmd_bench(skip_alloc_probe: bool) -> Result<()> {
         direct_us_per_step, direct_us_per_kernel
     );
 
-    // HIP Graph capture & replay
     stream.begin_capture()?;
     for _ in 0..kernels_per_step {
         unsafe {
@@ -252,7 +379,6 @@ fn cmd_bench(skip_alloc_probe: bool) -> Result<()> {
         }
     }
     let graph_exec = stream.end_capture()?;
-    // Warmup
     graph_exec.launch(&stream)?;
     stream.synchronize()?;
 
@@ -270,7 +396,6 @@ fn cmd_bench(skip_alloc_probe: bool) -> Result<()> {
         direct_us_per_step / graph_us_per_step
     );
 
-    // 3. Large allocation probe
     if !skip_alloc_probe {
         println!("\n--- [3] Single-Allocation VRAM Limit Probe (hipMalloc) ---");
         for &gb in &[16usize, 32, 48, 64, 72] {
@@ -296,5 +421,11 @@ fn main() -> Result<()> {
     match cli.command {
         Commands::Info => cmd_info(),
         Commands::Bench { skip_alloc_probe } => cmd_bench(skip_alloc_probe),
+        Commands::Inspect { model_dir } => cmd_inspect(model_dir),
+        Commands::Tokenize {
+            text,
+            model_dir,
+            no_special,
+        } => cmd_tokenize(model_dir, text, no_special),
     }
 }
