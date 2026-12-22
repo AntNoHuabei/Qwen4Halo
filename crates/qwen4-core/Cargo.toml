@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 anyhow.workspace = true
 qwen4-hip = { path = "../qwen4-hip" }
+qwen4-weights = { path = "../qwen4-weights" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

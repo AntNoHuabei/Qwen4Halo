@@ -12,6 +12,7 @@ pub const BENCH_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bench_k
 pub const ELEMENTWISE_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/elementwise.hsaco"));
 pub const HC_MISC_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hc_and_misc.hsaco"));
 pub const GEMV_BF16_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemv_bf16.hsaco"));
+pub const GEMV_QUANT_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemv_quant.hsaco"));
 pub const MOE_GEMV_BF16_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moe_gemv_bf16.hsaco"));
 pub const MROPE_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mrope.hsaco"));
 pub const LINEAR_ATTN_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/linear_attn.hsaco"));

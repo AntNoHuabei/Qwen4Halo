@@ -58,6 +58,7 @@ fn main() {
         ("elementwise/elementwise.hip", "elementwise.hsaco"),
         ("elementwise/hc_and_misc.hip", "hc_and_misc.hsaco"),
         ("gemv/gemv_bf16.hip", "gemv_bf16.hsaco"),
+        ("gemv/gemv_quant.hip", "gemv_quant.hsaco"),
         ("gemv/moe_gemv_bf16.hip", "moe_gemv_bf16.hsaco"),
         ("attention/mrope.hip", "mrope.hsaco"),
         ("attention/linear_attn.hip", "linear_attn.hsaco"),

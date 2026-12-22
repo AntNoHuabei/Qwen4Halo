@@ -201,6 +201,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "qwen4-hip",
+ "qwen4-weights",
  "serde",
  "serde_json",
  "thiserror",
