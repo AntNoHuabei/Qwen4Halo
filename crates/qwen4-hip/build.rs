@@ -66,6 +66,7 @@ fn main() {
         ("attention/linear_attn.hip", "linear_attn.hsaco"),
         ("attention/full_attn.hip", "full_attn.hsaco"),
         ("attention/spec_attn2.hip", "spec_attn2.hsaco"),
+        ("vision/vision.hip", "vision.hsaco"),
     ];
 
     for (rel_src, out_name) in targets {

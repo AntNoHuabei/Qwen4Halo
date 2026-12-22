@@ -5,6 +5,8 @@ use qwen4_core::{FullAttentionKvCache, LinearAttentionStatePool, Qwen4Kernels};
 use qwen4_hip::{DeviceBuffer, HipGraphExec, HipRuntime, HipStream};
 use qwen4_weights::{LayerType, Q4HaloFile, QuantFormat, Qwen4Config, SafetensorsIndex};
 
+use crate::vision::Qwen4VisionEncoder;
+
 /// GPU-resident linear projection weight supporting BF16, Q8_G32, and Q4_G64.
 pub enum GpuLinear {
     Bf16 {
@@ -559,6 +561,7 @@ pub struct Qwen4Model {
     pub final_hc_mixer: GpuHyperConnection,
     pub lm_head: GpuLinear,
     pub mtp: Option<GpuMtpHead>,
+    pub vision: Option<Qwen4VisionEncoder>,
 
     pub kv_cache: FullAttentionKvCache,
     pub linear_states: LinearAttentionStatePool,
@@ -566,6 +569,10 @@ pub struct Qwen4Model {
     // Reusable decode scratchpad buffers (zero per-token allocations)
     token_id_dev: DeviceBuffer,
     pos_dev: DeviceBuffer,
+    rope_pos_t_dev: DeviceBuffer,
+    rope_pos_h_dev: DeviceBuffer,
+    rope_pos_w_dev: DeviceBuffer,
+    rope_pos2_dev: DeviceBuffer,
     hc_streams: DeviceBuffer,      // [4, 2048]
     hc_normed: DeviceBuffer,       // [4, 2048]
     hc_lowrank: DeviceBuffer,      // [256]
@@ -659,6 +666,8 @@ pub struct Qwen4Model {
     /// Captured full-model Batch-2 Verify HIP Graph (40 layers + LM Head + Argmax2 in 1 launch!)
     verify2_graph: Option<HipGraphExec>,
     pub seq_pos: usize,
+    /// M-RoPE position offset (`next_3d_pos - seq_pos`) accumulated after multimodal vision tokens.
+    pub rope_pos_delta: i32,
 }
 
 impl Qwen4Model {
@@ -853,10 +862,15 @@ impl Qwen4Model {
             final_hc_mixer,
             lm_head,
             mtp,
+            vision: None,
             kv_cache,
             linear_states,
             token_id_dev: rt.alloc_device(4)?,
             pos_dev: rt.alloc_device(4)?,
+            rope_pos_t_dev: rt.alloc_device(4)?,
+            rope_pos_h_dev: rt.alloc_device(4)?,
+            rope_pos_w_dev: rt.alloc_device(4)?,
+            rope_pos2_dev: rt.alloc_device(2 * 4)?,
             hc_streams: rt.alloc_device(hc_hidden * 4)?,
             hc_normed: rt.alloc_device(hc_hidden * 4)?,
             hc_lowrank: rt.alloc_device(hc_lowrank * 4)?,
@@ -941,7 +955,20 @@ impl Qwen4Model {
             argmax2_out_dev: rt.alloc_device(2 * 4)?,
             verify2_graph: None,
             seq_pos: 0,
+            rope_pos_delta: 0,
         })
+    }
+
+    /// Lazily load the 27-layer Phase 2 Vision Tower (~0.83 GB BF16) from `model_dir`.
+    pub fn ensure_vision_loaded(&mut self, model_dir: &Path) -> Result<()> {
+        if self.vision.is_none() {
+            self.vision = Some(Qwen4VisionEncoder::load_from_model_dir(
+                &self.rt,
+                model_dir,
+                &self.config,
+            )?);
+        }
+        Ok(())
     }
 
     pub fn reset(&mut self) -> Result<()> {
@@ -956,6 +983,7 @@ impl Qwen4Model {
             mtp.seq_pos = 0;
         }
         self.seq_pos = 0;
+        self.rope_pos_delta = 0;
         Ok(())
     }
 
@@ -1111,21 +1139,29 @@ impl Qwen4Model {
 
     /// Enqueues the entire 40-layer forward pass onto `self.stream` using only fixed device pointers
     /// (safe for HIP Graph capture and replay!).
-    fn enqueue_forward_kernels(&self, has_ple_layer: Option<usize>, compute_logits: bool, run_argmax: bool) -> Result<()> {
+    fn enqueue_forward_kernels(
+        &self,
+        has_ple_layer: Option<usize>,
+        compute_logits: bool,
+        run_argmax: bool,
+        lookup_embed: bool,
+    ) -> Result<()> {
         let tc = &self.config.text_config;
         let hidden = tc.hidden_size as u32;
         let hc_count = tc.hc_count as u32;
         let eps = tc.rms_norm_eps as f32;
 
-        // 1. Token embedding lookup -> repeat across 4 Hyper-Connection streams
-        self.ops.embed_lookup_bf16_to_f32(
-            &self.stream,
-            &self.embed_tokens,
-            &self.token_id_dev,
-            &self.block_in,
-            1,
-            hidden,
-        )?;
+        // 1. Token embedding lookup (or use pre-uploaded visual embedding in `block_in`) -> repeat across 4 HC streams
+        if lookup_embed {
+            self.ops.embed_lookup_bf16_to_f32(
+                &self.stream,
+                &self.embed_tokens,
+                &self.token_id_dev,
+                &self.block_in,
+                1,
+                hidden,
+            )?;
+        }
         self.ops.repeat_streams_f32(
             &self.stream,
             &self.block_in,
@@ -1322,9 +1358,9 @@ impl Qwen4Model {
                     self.ops.mrope_interleaved_f32(
                         &self.stream,
                         &self.full_q,
-                        &self.pos_dev,
-                        &self.pos_dev,
-                        &self.pos_dev,
+                        &self.rope_pos_t_dev,
+                        &self.rope_pos_h_dev,
+                        &self.rope_pos_w_dev,
                         1,
                         nqh,
                         hd,
@@ -1336,9 +1372,9 @@ impl Qwen4Model {
                     self.ops.mrope_interleaved_f32(
                         &self.stream,
                         &self.full_k,
-                        &self.pos_dev,
-                        &self.pos_dev,
-                        &self.pos_dev,
+                        &self.rope_pos_t_dev,
+                        &self.rope_pos_h_dev,
+                        &self.rope_pos_w_dev,
                         1,
                         nkvh,
                         hd,
@@ -1501,14 +1537,58 @@ impl Qwen4Model {
             }
         }
         self.token_id_dev.copy_from_slice(&[token_id])?;
-        self.pos_dev.copy_from_slice(&[self.seq_pos as i32])?;
+        let kv_pos = self.seq_pos as i32;
+        let rope_pos = kv_pos + self.rope_pos_delta;
+        self.pos_dev.copy_from_slice(&[kv_pos])?;
+        self.rope_pos_t_dev.copy_from_slice(&[rope_pos])?;
+        self.rope_pos_h_dev.copy_from_slice(&[rope_pos])?;
+        self.rope_pos_w_dev.copy_from_slice(&[rope_pos])?;
         Ok(has_ple_layer)
     }
 
     /// Execute a single autoregressive forward step, returning CPU logits `[vocab_size]` if requested.
     pub fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<Option<Vec<f32>>> {
         let has_ple_layer = self.upload_step_inputs(token_id)?;
-        self.enqueue_forward_kernels(has_ple_layer, compute_logits, false)?;
+        self.enqueue_forward_kernels(has_ple_layer, compute_logits, false, true)?;
+        self.seq_pos += 1;
+        self.kv_cache.seq_len = self.seq_pos;
+        if !compute_logits {
+            return Ok(None);
+        }
+        self.stream.synchronize()?;
+        let mut logits = vec![0.0f32; self.config.text_config.vocab_size];
+        self.logits_dev.copy_to_slice(&mut logits)?;
+        Ok(Some(logits))
+    }
+
+    /// Phase 2 Multimodal forward step: injects a precomputed visual embedding `[hidden_size]`
+    /// with true 3D M-RoPE coordinates `(pos_t, pos_h, pos_w)` while advancing sequential KV cache.
+    pub fn forward_embedding_3d(
+        &mut self,
+        embed_f32: &[f32],
+        ple_token_id: u32,
+        pos_t: i32,
+        pos_h: i32,
+        pos_w: i32,
+        compute_logits: bool,
+    ) -> Result<Option<Vec<f32>>> {
+        let heads_per_ngram = self.config.text_config.heads_per_ngram;
+        let mut has_ple_layer: Option<usize> = None;
+        for (li, layer) in self.layers.iter_mut().enumerate() {
+            if let Some(ref mut ple) = layer.ple {
+                let ple_vec = ple.lookup_embedding_f32(ple_token_id, heads_per_ngram);
+                self.ple_embed.copy_from_slice(&ple_vec)?;
+                has_ple_layer = Some(li);
+                break;
+            }
+        }
+        self.block_in.copy_from_slice(embed_f32)?;
+        self.pos_dev.copy_from_slice(&[self.seq_pos as i32])?;
+        self.rope_pos_t_dev.copy_from_slice(&[pos_t])?;
+        self.rope_pos_h_dev.copy_from_slice(&[pos_h])?;
+        self.rope_pos_w_dev.copy_from_slice(&[pos_w])?;
+
+        self.enqueue_forward_kernels(has_ple_layer, compute_logits, false, false)?;
         self.seq_pos += 1;
         self.kv_cache.seq_len = self.seq_pos;
         if !compute_logits {
@@ -1528,7 +1608,7 @@ impl Qwen4Model {
         if self.decode_graph.is_none() {
             self.stream.synchronize()?;
             self.stream.begin_capture()?;
-            self.enqueue_forward_kernels(has_ple_layer, true, true)?;
+            self.enqueue_forward_kernels(has_ple_layer, true, true, true)?;
             self.decode_graph = Some(self.stream.end_capture()?);
         }
 
@@ -2215,9 +2295,9 @@ impl Qwen4Model {
                     self.ops.mrope_interleaved_f32(
                         &self.stream,
                         &self.full_q2,
-                        &self.pos2_dev,
-                        &self.pos2_dev,
-                        &self.pos2_dev,
+                        &self.rope_pos2_dev,
+                        &self.rope_pos2_dev,
+                        &self.rope_pos2_dev,
                         2,
                         nqh,
                         hd,
@@ -2229,9 +2309,9 @@ impl Qwen4Model {
                     self.ops.mrope_interleaved_f32(
                         &self.stream,
                         &self.full_k2,
-                        &self.pos2_dev,
-                        &self.pos2_dev,
-                        &self.pos2_dev,
+                        &self.rope_pos2_dev,
+                        &self.rope_pos2_dev,
+                        &self.rope_pos2_dev,
                         2,
                         nkvh,
                         hd,
@@ -2380,7 +2460,9 @@ impl Qwen4Model {
         }
         self.token_ids2_dev.copy_from_slice(&[tok0, draft])?;
         let p = self.seq_pos as i32;
+        let rp = p + self.rope_pos_delta;
         self.pos2_dev.copy_from_slice(&[p, p + 1])?;
+        self.rope_pos2_dev.copy_from_slice(&[rp, rp + 1])?;
 
         if self.verify2_graph.is_none() {
             self.stream.synchronize()?;

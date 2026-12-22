@@ -5,7 +5,7 @@ use std::ffi::c_void;
 use qwen4_hip::{
     DeviceBuffer, ELEMENTWISE_HSACO, FULL_ATTN_HSACO, GEMV_BATCH2_HSACO, GEMV_BF16_HSACO,
     GEMV_QUANT_HSACO, HC_MISC_HSACO, HipFunction, HipModule, HipRuntime, HipStream,
-    LINEAR_ATTN_HSACO, MOE_GEMV_BF16_HSACO, MROPE_HSACO, Result, SPEC_ATTN2_HSACO,
+    LINEAR_ATTN_HSACO, MOE_GEMV_BF16_HSACO, MROPE_HSACO, Result, SPEC_ATTN2_HSACO, VISION_HSACO,
     WMMA_GEMM_BF16_HSACO,
 };
 
@@ -22,6 +22,7 @@ pub struct Qwen4Kernels {
     _mod_full_attn: HipModule,
     _mod_gemv_batch2: HipModule,
     _mod_spec_attn2: HipModule,
+    _mod_vision: HipModule,
 
     fn_rmsnorm: HipFunction,
     fn_swiglu_packed: HipFunction,
@@ -85,6 +86,13 @@ pub struct Qwen4Kernels {
     fn_rmsnorm_grouped2: HipFunction,
     fn_ple_gated_value2: HipFunction,
     fn_hc_gated_mean2: HipFunction,
+    // Phase 2 Vision Tower kernels
+    fn_vision_linear_bf16: HipFunction,
+    fn_layernorm_bf16wb: HipFunction,
+    fn_vision_add_pos_embed: HipFunction,
+    fn_vision_rope_2d_qkv: HipFunction,
+    fn_vision_full_attn: HipFunction,
+    fn_gelu_inplace: HipFunction,
 }
 
 impl Qwen4Kernels {
@@ -100,6 +108,7 @@ impl Qwen4Kernels {
         let mod_full_attn = rt.load_module(FULL_ATTN_HSACO)?;
         let mod_gemv_batch2 = rt.load_module(GEMV_BATCH2_HSACO)?;
         let mod_spec_attn2 = rt.load_module(SPEC_ATTN2_HSACO)?;
+        let mod_vision = rt.load_module(VISION_HSACO)?;
 
         let fn_rmsnorm = mod_elem.get_function("rmsnorm_f32_bf16w")?;
         let fn_swiglu_packed = mod_elem.get_function("swiglu_packed_f32")?;
@@ -185,6 +194,13 @@ impl Qwen4Kernels {
         let fn_ple_gated_value2 = mod_spec_attn2.get_function("ple_gated_value2_f32")?;
         let fn_hc_gated_mean2 = mod_spec_attn2.get_function("hc_gated_mean2_f32")?;
 
+        let fn_vision_linear_bf16 = mod_vision.get_function("vision_linear_bf16_f32")?;
+        let fn_layernorm_bf16wb = mod_vision.get_function("layernorm_f32_bf16wb")?;
+        let fn_vision_add_pos_embed = mod_vision.get_function("vision_add_pos_embed_f32")?;
+        let fn_vision_rope_2d_qkv = mod_vision.get_function("vision_rope_2d_qkv_f32")?;
+        let fn_vision_full_attn = mod_vision.get_function("vision_full_attn_f32")?;
+        let fn_gelu_inplace = mod_vision.get_function("gelu_inplace_f32")?;
+
         Ok(Self {
             _mod_elem: mod_elem,
             _mod_hc_misc: mod_hc_misc,
@@ -197,6 +213,7 @@ impl Qwen4Kernels {
             _mod_full_attn: mod_full_attn,
             _mod_gemv_batch2: mod_gemv_batch2,
             _mod_spec_attn2: mod_spec_attn2,
+            _mod_vision: mod_vision,
             fn_rmsnorm,
             fn_swiglu_packed,
             fn_moe_router,
@@ -258,6 +275,12 @@ impl Qwen4Kernels {
             fn_rmsnorm_grouped2,
             fn_ple_gated_value2,
             fn_hc_gated_mean2,
+            fn_vision_linear_bf16,
+            fn_layernorm_bf16wb,
+            fn_vision_add_pos_embed,
+            fn_vision_rope_2d_qkv,
+            fn_vision_full_attn,
+            fn_gelu_inplace,
         })
     }
 
@@ -2655,6 +2678,220 @@ impl Qwen4Kernels {
                 stream,
                 &mut params,
             )
+        }
+    }
+
+    // ==================== Phase 2 Vision Tower Kernels ====================
+
+    pub fn vision_linear_bf16_f32(
+        &self,
+        stream: &HipStream,
+        x: &DeviceBuffer,
+        w_bf16: &DeviceBuffer,
+        b_bf16: Option<&DeviceBuffer>,
+        y: &DeviceBuffer,
+        seq_len: u32,
+        m: u32,
+        k: u32,
+    ) -> Result<()> {
+        if seq_len == 0 || m == 0 || k == 0 {
+            return Ok(());
+        }
+        let mut xp = x.as_ptr();
+        let mut wp = w_bf16.as_ptr();
+        let mut bp = b_bf16.map(|b| b.as_ptr()).unwrap_or(std::ptr::null_mut());
+        let mut yp = y.as_ptr();
+        let mut sl = seq_len;
+        let mut mm = m;
+        let mut kk = k;
+        let mut params = [
+            &mut xp as *mut _ as *mut c_void,
+            &mut wp as *mut _ as *mut c_void,
+            &mut bp as *mut _ as *mut c_void,
+            &mut yp as *mut _ as *mut c_void,
+            &mut sl as *mut _ as *mut c_void,
+            &mut mm as *mut _ as *mut c_void,
+            &mut kk as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_vision_linear_bf16.launch(
+                [m.div_ceil(8), seq_len, 1],
+                [256, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    pub fn layernorm_f32_bf16wb(
+        &self,
+        stream: &HipStream,
+        x: &DeviceBuffer,
+        w_bf16: &DeviceBuffer,
+        b_bf16: &DeviceBuffer,
+        out: &DeviceBuffer,
+        num_rows: u32,
+        dim: u32,
+        eps: f32,
+    ) -> Result<()> {
+        if num_rows == 0 || dim == 0 {
+            return Ok(());
+        }
+        let mut xp = x.as_ptr();
+        let mut wp = w_bf16.as_ptr();
+        let mut bp = b_bf16.as_ptr();
+        let mut op = out.as_ptr();
+        let mut nr = num_rows;
+        let mut d = dim;
+        let mut e = eps;
+        let mut params = [
+            &mut xp as *mut _ as *mut c_void,
+            &mut wp as *mut _ as *mut c_void,
+            &mut bp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut nr as *mut _ as *mut c_void,
+            &mut d as *mut _ as *mut c_void,
+            &mut e as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_layernorm_bf16wb
+                .launch([num_rows, 1, 1], [256, 1, 1], 0, stream, &mut params)
+        }
+    }
+
+    pub fn vision_add_pos_embed_f32(
+        &self,
+        stream: &HipStream,
+        x: &DeviceBuffer,
+        pos_embed_bf16: &DeviceBuffer,
+        interp_indices: &DeviceBuffer,
+        interp_weights: &DeviceBuffer,
+        seq_len: u32,
+        hidden: u32,
+    ) -> Result<()> {
+        if seq_len == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let mut xp = x.as_ptr();
+        let mut pp = pos_embed_bf16.as_ptr();
+        let mut ip = interp_indices.as_ptr();
+        let mut wp = interp_weights.as_ptr();
+        let mut sl = seq_len;
+        let mut hd = hidden;
+        let mut params = [
+            &mut xp as *mut _ as *mut c_void,
+            &mut pp as *mut _ as *mut c_void,
+            &mut ip as *mut _ as *mut c_void,
+            &mut wp as *mut _ as *mut c_void,
+            &mut sl as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_vision_add_pos_embed
+                .launch([seq_len, 1, 1], [256, 1, 1], 0, stream, &mut params)
+        }
+    }
+
+    pub fn vision_rope_2d_qkv_f32(
+        &self,
+        stream: &HipStream,
+        qkv: &DeviceBuffer,
+        cos_table: &DeviceBuffer,
+        sin_table: &DeviceBuffer,
+        seq_len: u32,
+        num_heads: u32,
+        head_dim: u32,
+    ) -> Result<()> {
+        assert!(head_dim.is_multiple_of(2) && head_dim > 0);
+        if seq_len == 0 || num_heads == 0 {
+            return Ok(());
+        }
+        let mut qp = qkv.as_ptr();
+        let mut cp = cos_table.as_ptr();
+        let mut sp = sin_table.as_ptr();
+        let mut sl = seq_len;
+        let mut nh = num_heads;
+        let mut hd = head_dim;
+        let mut params = [
+            &mut qp as *mut _ as *mut c_void,
+            &mut cp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut sl as *mut _ as *mut c_void,
+            &mut nh as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_vision_rope_2d_qkv.launch(
+                [seq_len, num_heads, 1],
+                [head_dim / 2, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    pub fn vision_full_attn_f32(
+        &self,
+        stream: &HipStream,
+        qkv: &DeviceBuffer,
+        out: &DeviceBuffer,
+        seq_len: u32,
+        num_heads: u32,
+        head_dim: u32,
+        attn_scale: f32,
+    ) -> Result<()> {
+        assert!(head_dim > 0 && head_dim <= 128);
+        if seq_len == 0 || num_heads == 0 {
+            return Ok(());
+        }
+        let mut qp = qkv.as_ptr();
+        let mut op = out.as_ptr();
+        let mut sl = seq_len;
+        let mut nh = num_heads;
+        let mut hd = head_dim;
+        let mut sc = attn_scale;
+        let mut params = [
+            &mut qp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut sl as *mut _ as *mut c_void,
+            &mut nh as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+            &mut sc as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_vision_full_attn.launch(
+                [seq_len, num_heads, 1],
+                [128, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    pub fn gelu_inplace_f32(
+        &self,
+        stream: &HipStream,
+        x: &DeviceBuffer,
+        n: u32,
+        tanh_approx: bool,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let mut xp = x.as_ptr();
+        let mut len = n;
+        let mut ta: u32 = if tanh_approx { 1 } else { 0 };
+        let mut params = [
+            &mut xp as *mut _ as *mut c_void,
+            &mut len as *mut _ as *mut c_void,
+            &mut ta as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_gelu_inplace
+                .launch([n.div_ceil(256), 1, 1], [256, 1, 1], 0, stream, &mut params)
         }
     }
 }

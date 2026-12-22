@@ -96,6 +96,9 @@ enum Commands {
         /// Enable 1-layer MTP Speculative Decoding (Batch-2 Verify HIP Graph, lossless greedy)
         #[arg(long)]
         mtp: bool,
+        /// Optional image path (PNG/JPG/BMP/WebP) for Phase 2 Multimodal Vision + 3D M-RoPE inference
+        #[arg(long)]
+        image: Option<PathBuf>,
     },
     /// Interactive multi-turn terminal chat with automatic KV prefix reuse and MTP acceleration
     Chat {
@@ -582,6 +585,7 @@ fn main() -> Result<()> {
             profile,
             check_mtp,
             mtp,
+            image,
         } => {
             let t_load = Instant::now();
             let tokenizer = Qwen4Tokenizer::from_model_dir(&model_dir)?;
@@ -591,6 +595,51 @@ fn main() -> Result<()> {
                 q4halo.display(),
                 t_load.elapsed().as_secs_f64()
             );
+
+            // If an image is provided, route through Phase 2 Multimodal ChatSession (Vision Tower + 3D M-RoPE + MTP!)
+            if let Some(img_path) = image {
+                let mut session = ChatSession::new(model, tokenizer, model_dir);
+                let msgs = vec![ChatMessage {
+                    role: "user".to_string(),
+                    content: prompt,
+                    images: vec![img_path.to_string_lossy().into_owned()],
+                }];
+                let params = GenerationParams {
+                    max_tokens,
+                    temperature,
+                    top_p: 0.9,
+                    enable_thinking: false,
+                    use_mtp: mtp,
+                    stop: Vec::new(),
+                };
+                print!("\nAssistant: ");
+                io::stdout().flush()?;
+                let (_, stats) = session.generate_messages(&msgs, &params, |piece| {
+                    print!("{piece}");
+                    io::stdout().flush()?;
+                    Ok(true)
+                })?;
+                println!(
+                    "\n\n--- Multimodal Stats ---\nPrefill (incl. Vision): {} tok in {:.2}s ({:.2} tok/s)\nDecode:                 {} tok in {:.2}s ({:.2} tok/s){}",
+                    stats.prompt_tokens,
+                    stats.prefill_s,
+                    stats.prefill_tps(),
+                    stats.completion_tokens,
+                    stats.decode_s,
+                    stats.decode_tps(),
+                    if stats.mtp_total > 0 {
+                        format!(
+                            "\nMTP Draft Acceptance:   {}/{} ({:.1}%)",
+                            stats.mtp_hits,
+                            stats.mtp_total,
+                            stats.mtp_hits as f64 / stats.mtp_total as f64 * 100.0
+                        )
+                    } else {
+                        String::new()
+                    }
+                );
+                return Ok(());
+            }
 
             let formatted = format!(
                 "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n"
@@ -790,12 +839,13 @@ fn main() -> Result<()> {
             );
             println!("Commands: /clear (reset history), /system <prompt>, /exit\n");
 
-            let mut session = ChatSession::new(model, tokenizer);
+            let mut session = ChatSession::new(model, tokenizer, model_dir);
             let mut history: Vec<ChatMessage> = Vec::new();
             if !system.trim().is_empty() {
                 history.push(ChatMessage {
                     role: "system".to_string(),
                     content: system,
+                    images: Vec::new(),
                 });
             }
 
@@ -840,6 +890,7 @@ fn main() -> Result<()> {
                     history.push(ChatMessage {
                         role: "system".to_string(),
                         content: new_sys.trim().to_string(),
+                        images: Vec::new(),
                     });
                     println!("[System prompt updated & KV cache cleared]\n");
                     continue;
@@ -848,6 +899,7 @@ fn main() -> Result<()> {
                 history.push(ChatMessage {
                     role: "user".to_string(),
                     content: input.to_string(),
+                    images: Vec::new(),
                 });
 
                 print!("Assistant> ");
@@ -861,6 +913,7 @@ fn main() -> Result<()> {
                 history.push(ChatMessage {
                     role: "assistant".to_string(),
                     content: reply,
+                    images: Vec::new(),
                 });
 
                 println!(
@@ -901,7 +954,7 @@ fn main() -> Result<()> {
                 t_load.elapsed().as_secs_f64(),
                 max_seq_len
             );
-            let session = ChatSession::new(model, tokenizer);
+            let session = ChatSession::new(model, tokenizer, model_dir);
             server::run_openai_server(session, &host, port, !no_mtp, thinking)
         }
     }

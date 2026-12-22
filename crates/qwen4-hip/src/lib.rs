@@ -20,6 +20,7 @@ pub const MROPE_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mrope.h
 pub const LINEAR_ATTN_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/linear_attn.hsaco"));
 pub const FULL_ATTN_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/full_attn.hsaco"));
 pub const SPEC_ATTN2_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spec_attn2.hsaco"));
+pub const VISION_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vision.hsaco"));
 
 #[derive(Debug, Clone)]
 pub struct DeviceInfo {

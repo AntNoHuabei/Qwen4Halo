@@ -1,13 +1,18 @@
+use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::Result;
 use qwen4_core::{Qwen4Tokenizer, Sampler, SamplerConfig};
-use qwen4_model::Qwen4Model;
+use qwen4_model::{EncodedImage, Qwen4Model, RgbImage};
+
+pub const DEFAULT_MAX_IMAGE_PIXELS: usize = 512 * 512;
 
 #[derive(Debug, Clone)]
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
+    /// Optional image file paths or `data:image/...;base64,...` URIs attached to this message.
+    pub images: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -140,15 +145,17 @@ pub fn format_chatml(messages: &[ChatMessage], enable_thinking: bool) -> String 
 pub struct ChatSession {
     pub model: Qwen4Model,
     pub tokenizer: Qwen4Tokenizer,
+    pub model_dir: PathBuf,
     /// Exact sequence of token IDs currently committed inside `model` (`cached_tokens.len() == model.seq_pos`).
     cached_tokens: Vec<u32>,
 }
 
 impl ChatSession {
-    pub fn new(model: Qwen4Model, tokenizer: Qwen4Tokenizer) -> Self {
+    pub fn new(model: Qwen4Model, tokenizer: Qwen4Tokenizer, model_dir: PathBuf) -> Self {
         Self {
             model,
             tokenizer,
+            model_dir,
             cached_tokens: Vec::new(),
         }
     }
@@ -163,7 +170,8 @@ impl ChatSession {
         self.cached_tokens.len()
     }
 
-    /// Generate a completion for `messages`, streaming valid UTF-8 text chunks via `on_chunk`.
+    /// Generate a completion for `messages` (text-only or multimodal with images),
+    /// streaming valid UTF-8 text chunks via `on_chunk`.
     /// Returning `Ok(false)` from `on_chunk` cancels generation early (e.g., client disconnected).
     pub fn generate_messages<F>(
         &mut self,
@@ -174,58 +182,203 @@ impl ChatSession {
     where
         F: FnMut(&str) -> Result<bool>,
     {
-        let prompt_text = format_chatml(messages, params.enable_thinking);
-        let prompt_ids = self.tokenizer.encode(&prompt_text, true);
-        if prompt_ids.is_empty() {
-            return Ok((
-                String::new(),
-                GenerationStats {
-                    finish_reason: "stop".to_string(),
-                    ..Default::default()
-                },
-            ));
-        }
-
-        // Check if we can reuse the existing KV + LinearAttn + PLE + MTP prefix state
-        let can_reuse = !self.cached_tokens.is_empty()
-            && prompt_ids.len() > self.cached_tokens.len()
-            && prompt_ids[..self.cached_tokens.len()] == self.cached_tokens[..];
-
-        let start_idx = if can_reuse {
-            self.cached_tokens.len()
-        } else {
-            self.reset()?;
-            0
-        };
-
+        let has_images = messages.iter().any(|m| !m.images.is_empty());
         let use_mtp_spec =
             params.use_mtp && params.temperature <= 0.0 && self.model.mtp.is_some();
-
         let max_seq = self.model.kv_cache.max_seq_len;
-        if prompt_ids.len() >= max_seq {
-            anyhow::bail!(
-                "prompt length ({}) exceeds allocated max_seq_len ({}); restart with a larger --max-seq-len",
-                prompt_ids.len(),
-                max_seq
-            );
-        }
 
-        // Prefill only the uncached suffix
         let t_prefill = Instant::now();
         let mut first_greedy_tok: Option<u32> = None;
         let mut logits = Vec::new();
-        for i in start_idx..prompt_ids.len() {
-            let tok = prompt_ids[i];
-            let is_last = i + 1 == prompt_ids.len();
-            if is_last && params.temperature <= 0.0 {
-                first_greedy_tok = Some(self.model.forward_token_greedy(tok)?);
-            } else if let Some(l) = self.model.forward_token(tok, is_last)? {
-                logits = l;
-            }
-            self.cached_tokens.push(tok);
+        let prompt_len: usize;
+        let cached_prefix_tokens: usize;
 
-            if use_mtp_spec && !is_last {
-                self.model.mtp_fill_kv_only(prompt_ids[i + 1], i)?;
+        if has_images {
+            // Phase 2 Multimodal Prefill: Vision Tower encoding + 3D M-RoPE
+            self.reset()?;
+            self.model.ensure_vision_loaded(&self.model_dir)?;
+
+            let image_token_id = self.model.config.image_token_id.unwrap_or(248_056);
+            let vision_start_id = self.model.config.vision_start_token_id.unwrap_or(248_053);
+            let vision_end_id = self.model.config.vision_end_token_id.unwrap_or(248_054);
+
+            enum PrefillStep {
+                Text { tok: u32, rope_pos: i32 },
+                Vision { img_idx: usize, tok_idx: usize, pos_t: i32, pos_h: i32, pos_w: i32 },
+            }
+
+            let mut encoded_images: Vec<EncodedImage> = Vec::new();
+            let mut steps: Vec<PrefillStep> = Vec::new();
+            let mut cur_rope_pos: i32 = 0;
+
+            for msg in messages {
+                let header = format!("<|im_start|>{}\n", msg.role);
+                for tok in self.tokenizer.encode(&header, true) {
+                    steps.push(PrefillStep::Text { tok, rope_pos: cur_rope_pos });
+                    cur_rope_pos += 1;
+                }
+                for img_url in &msg.images {
+                    let rgb = RgbImage::load_from_url_or_path(img_url, DEFAULT_MAX_IMAGE_PIXELS)?;
+                    let enc = self.model.vision.as_ref().unwrap().encode_image(
+                        &self.model.rt,
+                        &self.model.stream,
+                        &self.model.ops,
+                        &rgb,
+                    )?;
+                    let img_idx = encoded_images.len();
+                    let llm_h = enc.grid_thw[1] / 2;
+                    let llm_w = enc.grid_thw[2] / 2;
+                    encoded_images.push(enc);
+
+                    steps.push(PrefillStep::Text {
+                        tok: vision_start_id,
+                        rope_pos: cur_rope_pos,
+                    });
+                    cur_rope_pos += 1;
+
+                    let start_pos = cur_rope_pos;
+                    let mut tok_idx = 0usize;
+                    for r in 0..llm_h {
+                        for c in 0..llm_w {
+                            steps.push(PrefillStep::Vision {
+                                img_idx,
+                                tok_idx,
+                                pos_t: start_pos,
+                                pos_h: start_pos + r as i32,
+                                pos_w: start_pos + c as i32,
+                            });
+                            tok_idx += 1;
+                        }
+                    }
+                    cur_rope_pos = start_pos + (llm_h.max(llm_w) as i32);
+
+                    steps.push(PrefillStep::Text {
+                        tok: vision_end_id,
+                        rope_pos: cur_rope_pos,
+                    });
+                    cur_rope_pos += 1;
+                }
+                let body = format!("{}<|im_end|>\n", msg.content);
+                for tok in self.tokenizer.encode(&body, true) {
+                    steps.push(PrefillStep::Text { tok, rope_pos: cur_rope_pos });
+                    cur_rope_pos += 1;
+                }
+            }
+            let tail_prompt = if params.enable_thinking {
+                "<|im_start|>assistant\n"
+            } else {
+                "<|im_start|>assistant\n<think>\n\n</think>\n"
+            };
+            for tok in self.tokenizer.encode(tail_prompt, true) {
+                steps.push(PrefillStep::Text { tok, rope_pos: cur_rope_pos });
+                cur_rope_pos += 1;
+            }
+
+            prompt_len = steps.len();
+            cached_prefix_tokens = 0;
+            if prompt_len >= max_seq {
+                anyhow::bail!(
+                    "multimodal prompt length ({prompt_len}) exceeds max_seq_len ({max_seq})"
+                );
+            }
+
+            let step_ple_tok = |s: &PrefillStep| -> u32 {
+                match s {
+                    PrefillStep::Text { tok, .. } => *tok,
+                    PrefillStep::Vision { .. } => image_token_id,
+                }
+            };
+
+            for i in 0..steps.len() {
+                let is_last = i + 1 == steps.len();
+                match steps[i] {
+                    PrefillStep::Text { tok, rope_pos } => {
+                        self.model.rope_pos_delta = rope_pos - (self.model.seq_pos as i32);
+                        if is_last && params.temperature <= 0.0 {
+                            first_greedy_tok = Some(self.model.forward_token_greedy(tok)?);
+                        } else if let Some(l) = self.model.forward_token(tok, is_last)? {
+                            logits = l;
+                        }
+                    }
+                    PrefillStep::Vision {
+                        img_idx,
+                        tok_idx,
+                        pos_t,
+                        pos_h,
+                        pos_w,
+                    } => {
+                        let enc = &encoded_images[img_idx];
+                        let hdim = enc.out_hidden_size;
+                        let emb = &enc.embeddings[tok_idx * hdim..(tok_idx + 1) * hdim];
+                        if let Some(l) = self.model.forward_embedding_3d(
+                            emb,
+                            image_token_id,
+                            pos_t,
+                            pos_h,
+                            pos_w,
+                            is_last,
+                        )? {
+                            logits = l;
+                        }
+                    }
+                }
+                if use_mtp_spec && !is_last {
+                    self.model.mtp_fill_kv_only(step_ple_tok(&steps[i + 1]), i)?;
+                }
+            }
+            // Lock final M-RoPE delta for subsequent text decode steps (compatible with HIP Graph + MTP!)
+            self.model.rope_pos_delta = cur_rope_pos - (self.model.seq_pos as i32);
+            // Do not reuse prefix cache across multimodal sessions
+            self.cached_tokens.clear();
+        } else {
+            let prompt_text = format_chatml(messages, params.enable_thinking);
+            let prompt_ids = self.tokenizer.encode(&prompt_text, true);
+            if prompt_ids.is_empty() {
+                return Ok((
+                    String::new(),
+                    GenerationStats {
+                        finish_reason: "stop".to_string(),
+                        ..Default::default()
+                    },
+                ));
+            }
+
+            // Check if we can reuse the existing KV + LinearAttn + PLE + MTP prefix state
+            let can_reuse = !self.cached_tokens.is_empty()
+                && prompt_ids.len() > self.cached_tokens.len()
+                && prompt_ids[..self.cached_tokens.len()] == self.cached_tokens[..];
+
+            let start_idx = if can_reuse {
+                self.cached_tokens.len()
+            } else {
+                self.reset()?;
+                0
+            };
+
+            if prompt_ids.len() >= max_seq {
+                anyhow::bail!(
+                    "prompt length ({}) exceeds allocated max_seq_len ({}); restart with a larger --max-seq-len",
+                    prompt_ids.len(),
+                    max_seq
+                );
+            }
+
+            prompt_len = prompt_ids.len();
+            cached_prefix_tokens = start_idx;
+
+            for i in start_idx..prompt_ids.len() {
+                let tok = prompt_ids[i];
+                let is_last = i + 1 == prompt_ids.len();
+                if is_last && params.temperature <= 0.0 {
+                    first_greedy_tok = Some(self.model.forward_token_greedy(tok)?);
+                } else if let Some(l) = self.model.forward_token(tok, is_last)? {
+                    logits = l;
+                }
+                self.cached_tokens.push(tok);
+
+                if use_mtp_spec && !is_last {
+                    self.model.mtp_fill_kv_only(prompt_ids[i + 1], i)?;
+                }
             }
         }
         let prefill_s = t_prefill.elapsed().as_secs_f64();
@@ -377,9 +530,12 @@ impl ChatSession {
         }
 
         let decode_s = t_decode.elapsed().as_secs_f64();
+        if has_images {
+            self.cached_tokens.clear();
+        }
         let stats = GenerationStats {
-            prompt_tokens: prompt_ids.len(),
-            cached_prefix_tokens: start_idx,
+            prompt_tokens: prompt_len,
+            cached_prefix_tokens,
             completion_tokens: generated_ids.len(),
             prefill_s,
             decode_s,

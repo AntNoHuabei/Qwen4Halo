@@ -65,26 +65,38 @@ fn unix_timestamp() -> u64 {
         .unwrap_or(0)
 }
 
-/// Extract text content from either a plain JSON string or OpenAI multimodal content array.
-fn extract_message_text(val: &Value) -> String {
+/// Extract text and image URLs/paths from either a plain JSON string or OpenAI multimodal content array.
+fn extract_message_parts(val: &Value) -> (String, Vec<String>) {
     match val {
-        Value::String(s) => s.clone(),
+        Value::String(s) => (s.clone(), Vec::new()),
         Value::Array(items) => {
-            let mut out = String::new();
+            let mut text = String::new();
+            let mut images = Vec::new();
             for item in items {
-                if let Some(t) = item.get("type").and_then(|v| v.as_str())
-                    && t == "text"
-                    && let Some(txt) = item.get("text").and_then(|v| v.as_str())
-                {
-                    if !out.is_empty() {
-                        out.push('\n');
+                match item.get("type").and_then(|v| v.as_str()) {
+                    Some("text") => {
+                        if let Some(txt) = item.get("text").and_then(|v| v.as_str()) {
+                            if !text.is_empty() {
+                                text.push('\n');
+                            }
+                            text.push_str(txt);
+                        }
                     }
-                    out.push_str(txt);
+                    Some("image_url") => {
+                        if let Some(url) = item
+                            .get("image_url")
+                            .and_then(|u| u.get("url").or(Some(u)))
+                            .and_then(|v| v.as_str())
+                        {
+                            images.push(url.to_string());
+                        }
+                    }
+                    _ => {}
                 }
             }
-            out
+            (text, images)
         }
-        _ => String::new(),
+        _ => (String::new(), Vec::new()),
     }
 }
 
@@ -220,9 +232,13 @@ fn handle_client(
             let messages: Vec<ChatMessage> = parsed
                 .messages
                 .iter()
-                .map(|m| ChatMessage {
-                    role: m.role.clone(),
-                    content: extract_message_text(&m.content),
+                .map(|m| {
+                    let (content, images) = extract_message_parts(&m.content);
+                    ChatMessage {
+                        role: m.role.clone(),
+                        content,
+                        images,
+                    }
                 })
                 .collect();
 
