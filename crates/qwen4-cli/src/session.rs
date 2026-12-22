@@ -126,12 +126,20 @@ impl StreamingUtf8Decoder {
 }
 
 /// Format OpenAI-style messages into Qwen4 ChatML prompt text.
+/// Preserves `<think>\n\n</think>\n` on prior assistant turns when `!enable_thinking` so that
+/// Turn N's token stream is an exact prefix of Turn N+1's token stream (100% KV/SSM/MTP reuse!).
 pub fn format_chatml(messages: &[ChatMessage], enable_thinking: bool) -> String {
     let mut out = String::new();
     for msg in messages {
         out.push_str("<|im_start|>");
         out.push_str(&msg.role);
         out.push('\n');
+        if msg.role == "assistant"
+            && !enable_thinking
+            && !msg.content.starts_with("<think>")
+        {
+            out.push_str("<think>\n\n</think>\n");
+        }
         out.push_str(&msg.content);
         out.push_str("<|im_end|>\n");
     }
@@ -718,5 +726,45 @@ impl ChatSession {
             finish_reason,
         };
         Ok((full_text, stats))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_chatml_multiturn_prefix_match() {
+        let turn1 = vec![ChatMessage {
+            role: "user".into(),
+            content: "Hello".into(),
+            images: vec![],
+        }];
+        let p1 = format_chatml(&turn1, false);
+        let reply1 = "Hi there!";
+        let after_turn1 = format!("{p1}{reply1}");
+
+        let turn2 = vec![
+            ChatMessage {
+                role: "user".into(),
+                content: "Hello".into(),
+                images: vec![],
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: reply1.into(),
+                images: vec![],
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: "How are you?".into(),
+                images: vec![],
+            },
+        ];
+        let p2 = format_chatml(&turn2, false);
+        assert!(
+            p2.starts_with(&after_turn1),
+            "Turn 2 prompt must start with Turn 1 prompt + reply for 100% KV prefix reuse!\np1+r1={after_turn1:?}\np2={p2:?}"
+        );
     }
 }
