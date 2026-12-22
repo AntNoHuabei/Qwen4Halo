@@ -721,3 +721,308 @@ extern "C" __global__ void hc_gated_mean2_f32(
     }
     mixed_out[(uint64_t)tok * hidden + d] = acc / (float)hc_count;
 }
+
+// ==================== Batch-3 Speculative Verify (Multi-Step MTP K=2) ====================
+
+// Batch-3 causal Conv1d (kernel_dim=4) with 2-level state snapshot:
+//   conv_backup0 = state after tok0
+//   conv_backup1 = state after tok1
+//   conv_state   = state after tok2
+extern "C" __global__ void causal_conv1d_step3_spec_f32_bf16w(
+    const float* __restrict__ x_new,        // [3, channels]
+    float* __restrict__ conv_state,         // [channels, 3]
+    float* __restrict__ conv_backup0,       // [channels, 3]
+    float* __restrict__ conv_backup1,       // [channels, 3]
+    const uint16_t* __restrict__ weight_bf16,
+    float* __restrict__ out,                // [3, channels]
+    uint32_t channels
+) {
+    uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+    float* st = conv_state + (uint64_t)c * 3u;
+    float* b0 = conv_backup0 + (uint64_t)c * 3u;
+    float* b1 = conv_backup1 + (uint64_t)c * 3u;
+    const uint16_t* w = weight_bf16 + (uint64_t)c * 4u;
+    float w0 = bf16_to_f32(w[0]), w1 = bf16_to_f32(w[1]), w2 = bf16_to_f32(w[2]), w3 = bf16_to_f32(w[3]);
+    float s0 = st[0], s1 = st[1], s2 = st[2];
+    float x0 = x_new[c], x1 = x_new[channels + c], x2 = x_new[channels * 2u + c];
+
+    out[c] = silu_f32(fmaf(s0, w0, fmaf(s1, w1, fmaf(s2, w2, x0 * w3))));
+    b0[0] = s1; b0[1] = s2; b0[2] = x0;
+
+    out[channels + c] = silu_f32(fmaf(s1, w0, fmaf(s2, w1, fmaf(x0, w2, x1 * w3))));
+    b1[0] = s2; b1[1] = x0; b1[2] = x1;
+
+    out[channels * 2u + c] = silu_f32(fmaf(s2, w0, fmaf(x0, w1, fmaf(x1, w2, x2 * w3))));
+    st[0] = x0; st[1] = x1; st[2] = x2;
+}
+
+// High-Occupancy 128-thread Batch-3 Gated DeltaNet + 2-level state snapshot + Fused RMSNorm!
+// Grid: (num_v_heads, 1, 1), Block: (128, 1, 1).
+extern "C" __global__ void gated_deltanet_rmsnorm_step3_spec_f32(
+    const float* __restrict__ mixed_qkv,   // [3, 2*key_dim + value_dim]
+    const float* __restrict__ decay_all,   // [3, num_v_heads]
+    const float* __restrict__ beta_all,    // [3, num_v_heads]
+    const float* __restrict__ gate_z,      // [3, num_v_heads, 128]
+    const uint16_t* __restrict__ norm_w,   // [128] BF16
+    float* __restrict__ state_s,           // [num_v_heads, 128, 128]
+    float* __restrict__ state_backup0,     // [num_v_heads, 128, 128]
+    float* __restrict__ state_backup1,     // [num_v_heads, 128, 128]
+    float* __restrict__ out_normed,        // [3, num_v_heads, 128]
+    uint32_t num_k_heads,
+    uint32_t num_v_heads,
+    float eps
+) {
+    uint32_t vh = blockIdx.x;
+    uint32_t j = threadIdx.x;
+    uint32_t lane = j & 31u;
+    uint32_t wave = j >> 5;
+    if (vh >= num_v_heads || num_k_heads == 0u) return;
+
+    uint32_t kh = vh / (num_v_heads / num_k_heads);
+    uint64_t key_dim = (uint64_t)num_k_heads * 128u;
+    uint64_t val_dim = (uint64_t)num_v_heads * 128u;
+    uint64_t qkv_stride = key_dim * 2u + val_dim;
+
+    __shared__ float s_q[3][128];
+    __shared__ float s_k[3][128];
+    __shared__ float s_w[4];
+    __shared__ float s_wk[4];
+
+    float q_scale = rsqrtf(128.0f);
+    for (uint32_t t = 0; t < 3u; ++t) {
+        float qv = mixed_qkv[t * qkv_stride + (uint64_t)kh * 128u + j];
+        float kv = mixed_qkv[t * qkv_stride + key_dim + (uint64_t)kh * 128u + j];
+        float rq = wave_reduce_sum(qv * qv);
+        float rk = wave_reduce_sum(kv * kv);
+        if (lane == 0u) { s_w[wave] = rq; s_wk[wave] = rk; }
+        __syncthreads();
+        s_q[t][j] = qv * rsqrtf(s_w[0] + s_w[1] + s_w[2] + s_w[3] + eps) * q_scale;
+        s_k[t][j] = kv * rsqrtf(s_wk[0] + s_wk[1] + s_wk[2] + s_wk[3] + eps);
+        __syncthreads();
+    }
+
+    float d0 = decay_all[vh], b0 = beta_all[vh];
+    float d1 = decay_all[num_v_heads + vh], b1 = beta_all[num_v_heads + vh];
+    float d2 = decay_all[num_v_heads * 2u + vh], b2 = beta_all[num_v_heads * 2u + vh];
+    float v0 = mixed_qkv[key_dim * 2u + (uint64_t)vh * 128u + j];
+    float v1 = mixed_qkv[qkv_stride + key_dim * 2u + (uint64_t)vh * 128u + j];
+    float v2 = mixed_qkv[qkv_stride * 2u + key_dim * 2u + (uint64_t)vh * 128u + j];
+
+    float* s_head  = state_s       + (uint64_t)vh * 128u * 128u;
+    float* b0_head = state_backup0 + (uint64_t)vh * 128u * 128u;
+    float* b1_head = state_backup1 + (uint64_t)vh * 128u * 128u;
+
+    // Pass 1: vp0 from s_head
+    float vp0 = 0.0f;
+    #pragma unroll 4
+    for (uint32_t i = 0; i < 128u; ++i) vp0 = fmaf(s_head[i * 128u + j] * d0, s_k[0][i], vp0);
+    float delta0 = b0 * (v0 - vp0);
+
+    // Pass 2: write b0_head + out0 + vp1
+    float out0 = 0.0f, vp1 = 0.0f;
+    #pragma unroll 4
+    for (uint32_t i = 0; i < 128u; ++i) {
+        uint32_t idx = i * 128u + j;
+        float s_m0 = fmaf(s_k[0][i], delta0, s_head[idx] * d0);
+        b0_head[idx] = s_m0;
+        out0 = fmaf(s_m0, s_q[0][i], out0);
+        vp1 = fmaf(s_m0 * d1, s_k[1][i], vp1);
+    }
+    float delta1 = b1 * (v1 - vp1);
+
+    // Pass 3: write b1_head + out1 + vp2
+    float out1 = 0.0f, vp2 = 0.0f;
+    #pragma unroll 4
+    for (uint32_t i = 0; i < 128u; ++i) {
+        uint32_t idx = i * 128u + j;
+        float s_m1 = fmaf(s_k[1][i], delta1, b0_head[idx] * d1);
+        b1_head[idx] = s_m1;
+        out1 = fmaf(s_m1, s_q[1][i], out1);
+        vp2 = fmaf(s_m1 * d2, s_k[2][i], vp2);
+    }
+    float delta2 = b2 * (v2 - vp2);
+
+    // Pass 4: write final s_head + out2
+    float out2 = 0.0f;
+    #pragma unroll 4
+    for (uint32_t i = 0; i < 128u; ++i) {
+        uint32_t idx = i * 128u + j;
+        float s_fin = fmaf(s_k[2][i], delta2, b1_head[idx] * d2);
+        s_head[idx] = s_fin;
+        out2 = fmaf(s_fin, s_q[2][i], out2);
+    }
+
+    float nw = bf16_to_f32(norm_w[j]);
+    float outs[3] = { out0, out1, out2 };
+    for (uint32_t t = 0; t < 3u; ++t) {
+        float sq = wave_reduce_sum(outs[t] * outs[t]);
+        if (lane == 0u) s_w[wave] = sq;
+        __syncthreads();
+        float irms = rsqrtf((s_w[0] + s_w[1] + s_w[2] + s_w[3]) * (1.0f / 128.0f) + eps);
+        float zt = gate_z[t * val_dim + (uint64_t)vh * 128u + j];
+        out_normed[t * val_dim + (uint64_t)vh * 128u + j] = outs[t] * irms * nw * sigmoid_f32(zt);
+        __syncthreads();
+    }
+}
+
+// Batch-3 PLE dilated Conv1d with 2-level state snapshot (backup0, backup1).
+extern "C" __global__ void dilated_conv1d_step3_spec_f32_bf16w(
+    const float* __restrict__ x_new,      // [3, channels]
+    float* __restrict__ conv_state,
+    float* __restrict__ conv_backup0,
+    float* __restrict__ conv_backup1,
+    const uint16_t* __restrict__ weight_bf16,
+    float* __restrict__ out,              // [3, channels]
+    uint32_t channels,
+    uint32_t kernel_dim,
+    uint32_t dilation
+) {
+    uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels || kernel_dim == 0u || dilation == 0u) return;
+    uint32_t state_len = (kernel_dim - 1u) * dilation;
+    float* st = conv_state + (uint64_t)c * state_len;
+    float* b0 = conv_backup0 + (uint64_t)c * state_len;
+    float* b1 = conv_backup1 + (uint64_t)c * state_len;
+    const uint16_t* w = weight_bf16 + (uint64_t)c * kernel_dim;
+
+    // Step 0
+    float acc0 = 0.0f;
+    for (uint32_t k = 0; k + 1u < kernel_dim; ++k) acc0 = fmaf(st[k * dilation], bf16_to_f32(w[k]), acc0);
+    float x0 = x_new[c];
+    out[c] = silu_f32(fmaf(x0, bf16_to_f32(w[kernel_dim - 1u]), acc0));
+    for (uint32_t i = 0; i + 1u < state_len; ++i) b0[i] = st[i + 1u];
+    if (state_len > 0u) b0[state_len - 1u] = x0;
+
+    // Step 1
+    float acc1 = 0.0f;
+    for (uint32_t k = 0; k + 1u < kernel_dim; ++k) acc1 = fmaf(b0[k * dilation], bf16_to_f32(w[k]), acc1);
+    float x1 = x_new[channels + c];
+    out[channels + c] = silu_f32(fmaf(x1, bf16_to_f32(w[kernel_dim - 1u]), acc1));
+    for (uint32_t i = 0; i + 1u < state_len; ++i) b1[i] = b0[i + 1u];
+    if (state_len > 0u) b1[state_len - 1u] = x1;
+
+    // Step 2
+    float acc2 = 0.0f;
+    for (uint32_t k = 0; k + 1u < kernel_dim; ++k) acc2 = fmaf(b1[k * dilation], bf16_to_f32(w[k]), acc2);
+    float x2 = x_new[channels * 2u + c];
+    out[channels * 2u + c] = silu_f32(fmaf(x2, bf16_to_f32(w[kernel_dim - 1u]), acc2));
+    for (uint32_t i = 0; i + 1u < state_len; ++i) st[i] = b1[i + 1u];
+    if (state_len > 0u) st[state_len - 1u] = x2;
+}
+
+// Batch-3 causal KV append at pos, pos+1, pos+2 (reads pos from pos_ptr[0]).
+extern "C" __global__ void kv_cache_append3_posptr_f32(
+    const float* __restrict__ k_new, // [3, kv_dim]
+    const float* __restrict__ v_new, // [3, kv_dim]
+    float* __restrict__ k_cache,
+    float* __restrict__ v_cache,
+    const int32_t* __restrict__ pos_ptr,
+    uint32_t kv_dim
+) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= kv_dim) return;
+    uint32_t pos = (uint32_t)pos_ptr[0];
+    for (uint32_t t = 0; t < 3u; ++t) {
+        uint64_t dst = (uint64_t)(pos + t) * kv_dim + i;
+        k_cache[dst] = k_new[(uint64_t)t * kv_dim + i];
+        v_cache[dst] = v_new[(uint64_t)t * kv_dim + i];
+    }
+}
+
+// Batch-3 causal GQA Decode Attention: tok t attends to [0 ..= pos + t].
+// Grid: (num_q_heads, 3, 1), Block: (head_dim=256, 1, 1).
+extern "C" __global__ void gqa_decode_attn3_posptr_f32(
+    const float* __restrict__ q,
+    const float* __restrict__ k_cache,
+    const float* __restrict__ v_cache,
+    float* __restrict__ out,
+    const int32_t* __restrict__ pos_ptr,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t head_dim,
+    float attn_scale
+) {
+    uint32_t qh = blockIdx.x;
+    uint32_t tok = blockIdx.y; // 0, 1, 2
+    uint32_t d = threadIdx.x;
+    if (qh >= num_q_heads || tok >= 3u || num_kv_heads == 0u) return;
+
+    uint32_t seq_len = (uint32_t)(pos_ptr[0] + 1 + (int32_t)tok);
+    uint32_t lane = d & 31u, wave = d >> 5, num_waves = blockDim.x >> 5;
+    uint32_t kvh = qh / (num_q_heads / num_kv_heads);
+    uint64_t q_stride = (uint64_t)num_q_heads * head_dim;
+    float q_val = (d < head_dim) ? q[tok * q_stride + (uint64_t)qh * head_dim + d] : 0.0f;
+
+    __shared__ float s_wave[8];
+    __shared__ float s_score;
+
+    float m_run = -1e30f, l_run = 0.0f, acc_v = 0.0f;
+    uint64_t kv_stride = (uint64_t)num_kv_heads * head_dim;
+    uint64_t head_off = (uint64_t)kvh * head_dim + d;
+
+    for (uint32_t t = 0; t < seq_len; ++t) {
+        uint64_t idx = (uint64_t)t * kv_stride + head_off;
+        float k_val = (d < head_dim) ? k_cache[idx] : 0.0f;
+        float wsum = wave_reduce_sum(q_val * k_val);
+        if (lane == 0u) s_wave[wave] = wsum;
+        __syncthreads();
+        if (wave == 0u) {
+            float tot = (lane < num_waves) ? s_wave[lane] : 0.0f;
+            tot = wave_reduce_sum(tot);
+            if (lane == 0u) s_score = tot * attn_scale;
+        }
+        __syncthreads();
+        float score = s_score;
+        float v_val = (d < head_dim) ? v_cache[idx] : 0.0f;
+        if (t == 0u) {
+            m_run = score; l_run = 1.0f; acc_v = v_val;
+        } else {
+            float m_new = fmaxf(m_run, score);
+            float alpha = expf(m_run - m_new);
+            float p = expf(score - m_new);
+            l_run = l_run * alpha + p;
+            acc_v = fmaf(p, v_val, acc_v * alpha);
+            m_run = m_new;
+        }
+    }
+    if (d < head_dim) {
+        out[tok * q_stride + (uint64_t)qh * head_dim + d] = (l_run > 0.0f) ? (acc_v / l_run) : 0.0f;
+    }
+}
+
+// Batch-3 GPU Argmax over logits[3, n] -> out_idx[3]. Grid: (3, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void argmax3_f32(
+    const float* __restrict__ logits,
+    uint32_t* __restrict__ out_idx,
+    uint32_t n
+) {
+    uint32_t tok = blockIdx.x;
+    uint32_t tid = threadIdx.x, lane = tid & 31u, wave = tid >> 5;
+    const float* row = logits + (uint64_t)tok * n;
+    float best_v = -1e30f;
+    uint32_t best_i = 0u;
+    for (uint32_t i = tid; i < n; i += blockDim.x) {
+        float v = row[i];
+        if (v > best_v) { best_v = v; best_i = i; }
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        float ov = __shfl_xor(best_v, offset, 32);
+        uint32_t oi = __shfl_xor(best_i, offset, 32);
+        if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+    }
+    __shared__ float s_val[8];
+    __shared__ uint32_t s_idx[8];
+    if (lane == 0u) { s_val[wave] = best_v; s_idx[wave] = best_i; }
+    __syncthreads();
+    if (wave == 0u) {
+        float v = (lane < 8u) ? s_val[lane] : -1e30f;
+        uint32_t idx = (lane < 8u) ? s_idx[lane] : 0u;
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            float ov = __shfl_xor(v, offset, 32);
+            uint32_t oi = __shfl_xor(idx, offset, 32);
+            if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
+        }
+        if (lane == 0u) out_idx[tok] = idx;
+    }
+}

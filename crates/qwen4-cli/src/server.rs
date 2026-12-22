@@ -174,6 +174,7 @@ fn handle_client(
     mut stream: TcpStream,
     session: &mut ChatSession,
     default_mtp: bool,
+    default_mtp_steps: usize,
     default_thinking: bool,
 ) -> Result<()> {
     let Some(req) = read_http_request(&mut stream)? else {
@@ -196,6 +197,7 @@ fn handle_client(
                     "model": MODEL_ID,
                     "mtp_available": has_mtp,
                     "mtp_enabled": default_mtp && has_mtp,
+                    "mtp_steps": default_mtp_steps,
                     "cached_prefix_tokens": cached
                 }),
             )
@@ -254,6 +256,7 @@ fn handle_client(
                 top_p: parsed.top_p.unwrap_or(0.9),
                 enable_thinking: parsed.enable_thinking.unwrap_or(default_thinking),
                 use_mtp: default_mtp,
+                mtp_steps: default_mtp_steps,
                 stop,
             };
 
@@ -406,6 +409,7 @@ pub fn run_openai_server(
     host: &str,
     port: u16,
     default_mtp: bool,
+    default_mtp_steps: usize,
     default_thinking: bool,
 ) -> Result<()> {
     let addr = format!("{host}:{port}");
@@ -417,7 +421,15 @@ pub fn run_openai_server(
     println!("Model ID:       {MODEL_ID}");
     println!(
         "MTP SpecDecode: {}",
-        if mtp_ready { "ENABLED (Batch-2 Verify HIP Graph)" } else { "disabled" }
+        if mtp_ready {
+            if default_mtp_steps >= 2 {
+                "ENABLED (K=2 Chained Batch-3 Verify HIP Graph)"
+            } else {
+                "ENABLED (K=1 Batch-2 Verify HIP Graph)"
+            }
+        } else {
+            "disabled"
+        }
     );
     println!("Endpoints:");
     println!("  GET  http://{addr}/health");
@@ -428,7 +440,13 @@ pub fn run_openai_server(
     for incoming in listener.incoming() {
         match incoming {
             Ok(stream) => {
-                if let Err(e) = handle_client(stream, &mut session, default_mtp, default_thinking) {
+                if let Err(e) = handle_client(
+                    stream,
+                    &mut session,
+                    default_mtp,
+                    default_mtp_steps,
+                    default_thinking,
+                ) {
                     eprintln!("[server error] {e:#}");
                 }
             }

@@ -93,6 +93,13 @@ pub struct Qwen4Kernels {
     fn_rmsnorm_grouped2: HipFunction,
     fn_ple_gated_value2: HipFunction,
     fn_hc_gated_mean2: HipFunction,
+    // Batch-3 Multi-Step MTP K=2 kernels
+    fn_causal_conv1d_step3_spec: HipFunction,
+    fn_gated_deltanet_rmsnorm_step3_spec: HipFunction,
+    fn_dilated_conv1d_step3_spec: HipFunction,
+    fn_kv_append3_posptr: HipFunction,
+    fn_gqa_decode_attn3_posptr: HipFunction,
+    fn_argmax3: HipFunction,
     // Phase 2 Vision Tower kernels
     fn_vision_linear_bf16: HipFunction,
     fn_layernorm_bf16wb: HipFunction,
@@ -121,6 +128,14 @@ pub struct Qwen4Kernels {
     fn_deltanet_decay_beta_batch: HipFunction,
     fn_ple_gated_value_batch: HipFunction,
     fn_dilated_conv1d_batch: HipFunction,
+    // Dedicated zero-spill Batch-3 kernels (MTP K=2 verify)
+    fn_gemv3_q4g64: HipFunction,
+    fn_gemv3_bf16: HipFunction,
+    fn_hc_down_inject3_q4: HipFunction,
+    fn_hc_up_gated_mean3_q4: HipFunction,
+    fn_lin_in_proj_qkvzab3_q4: HipFunction,
+    fn_shared_gate_up_swiglu3_q4: HipFunction,
+    fn_shared_down_add_gated3_q4: HipFunction,
 }
 
 impl Qwen4Kernels {
@@ -234,6 +249,16 @@ impl Qwen4Kernels {
         let fn_rmsnorm_grouped2 = mod_spec_attn2.get_function("rmsnorm_grouped2_f32_bf16w")?;
         let fn_ple_gated_value2 = mod_spec_attn2.get_function("ple_gated_value2_f32")?;
         let fn_hc_gated_mean2 = mod_spec_attn2.get_function("hc_gated_mean2_f32")?;
+        let fn_causal_conv1d_step3_spec =
+            mod_spec_attn2.get_function("causal_conv1d_step3_spec_f32_bf16w")?;
+        let fn_gated_deltanet_rmsnorm_step3_spec =
+            mod_spec_attn2.get_function("gated_deltanet_rmsnorm_step3_spec_f32")?;
+        let fn_dilated_conv1d_step3_spec =
+            mod_spec_attn2.get_function("dilated_conv1d_step3_spec_f32_bf16w")?;
+        let fn_kv_append3_posptr = mod_spec_attn2.get_function("kv_cache_append3_posptr_f32")?;
+        let fn_gqa_decode_attn3_posptr =
+            mod_spec_attn2.get_function("gqa_decode_attn3_posptr_f32")?;
+        let fn_argmax3 = mod_spec_attn2.get_function("argmax3_f32")?;
 
         let fn_vision_linear_bf16 = mod_vision.get_function("vision_linear_bf16_f32")?;
         let fn_layernorm_bf16wb = mod_vision.get_function("layernorm_f32_bf16wb")?;
@@ -255,6 +280,18 @@ impl Qwen4Kernels {
             mod_prefill_q4.get_function("shared_gate_up_swiglu_batch_q4g64_f32")?;
         let fn_shared_down_add_gated_batch_q4 =
             mod_prefill_q4.get_function("shared_down_add_gated_batch_q4g64_f32")?;
+        let fn_gemv3_q4g64 = mod_prefill_q4.get_function("gemv3_q4g64_f32")?;
+        let fn_gemv3_bf16 = mod_prefill_q4.get_function("gemv3_bf16_f32")?;
+        let fn_hc_down_inject3_q4 =
+            mod_prefill_q4.get_function("hc_down_inject3_q4g64_f32")?;
+        let fn_hc_up_gated_mean3_q4 =
+            mod_prefill_q4.get_function("hc_up_gated_mean3_q4g64_f32")?;
+        let fn_lin_in_proj_qkvzab3_q4 =
+            mod_prefill_q4.get_function("lin_in_proj_qkvzab3_q4g64_f32")?;
+        let fn_shared_gate_up_swiglu3_q4 =
+            mod_prefill_q4.get_function("shared_gate_up_swiglu3_q4g64_f32")?;
+        let fn_shared_down_add_gated3_q4 =
+            mod_prefill_q4.get_function("shared_down_add_gated3_q4g64_f32")?;
         let fn_moe_gate_up_swiglu_batch_q4 =
             mod_prefill_q4.get_function("moe_topk_gate_up_swiglu_batch_q4g64")?;
         let fn_moe_down_accum_batch_q4 =
@@ -358,6 +395,12 @@ impl Qwen4Kernels {
             fn_rmsnorm_grouped2,
             fn_ple_gated_value2,
             fn_hc_gated_mean2,
+            fn_causal_conv1d_step3_spec,
+            fn_gated_deltanet_rmsnorm_step3_spec,
+            fn_dilated_conv1d_step3_spec,
+            fn_kv_append3_posptr,
+            fn_gqa_decode_attn3_posptr,
+            fn_argmax3,
             fn_vision_linear_bf16,
             fn_layernorm_bf16wb,
             fn_vision_add_pos_embed,
@@ -384,6 +427,13 @@ impl Qwen4Kernels {
             fn_deltanet_decay_beta_batch,
             fn_ple_gated_value_batch,
             fn_dilated_conv1d_batch,
+            fn_gemv3_q4g64,
+            fn_gemv3_bf16,
+            fn_hc_down_inject3_q4,
+            fn_hc_up_gated_mean3_q4,
+            fn_lin_in_proj_qkvzab3_q4,
+            fn_shared_gate_up_swiglu3_q4,
+            fn_shared_down_add_gated3_q4,
         })
     }
 
@@ -3356,9 +3406,22 @@ impl Qwen4Kernels {
         let mut sp = w_scales.as_ptr();
         let mut xp = x.as_ptr();
         let mut yp = y.as_ptr();
-        let mut bb = batch;
         let mut mm = m;
         let mut kk = k;
+        if batch == 3 {
+            let mut params = [
+                &mut qp as *mut _ as *mut c_void,
+                &mut sp as *mut _ as *mut c_void,
+                &mut xp as *mut _ as *mut c_void,
+                &mut yp as *mut _ as *mut c_void,
+                &mut mm as *mut _ as *mut c_void,
+                &mut kk as *mut _ as *mut c_void,
+            ];
+            return unsafe {
+                self.fn_gemv3_q4g64.launch([m.div_ceil(8), 1, 1], [256, 1, 1], 0, stream, &mut params)
+            };
+        }
+        let mut bb = batch;
         let mut params = [
             &mut qp as *mut _ as *mut c_void,
             &mut sp as *mut _ as *mut c_void,
@@ -3386,9 +3449,21 @@ impl Qwen4Kernels {
         let mut wp = w_bf16.as_ptr();
         let mut xp = x.as_ptr();
         let mut yp = y.as_ptr();
-        let mut bb = batch;
         let mut mm = m;
         let mut kk = k;
+        if batch == 3 {
+            let mut params = [
+                &mut wp as *mut _ as *mut c_void,
+                &mut xp as *mut _ as *mut c_void,
+                &mut yp as *mut _ as *mut c_void,
+                &mut mm as *mut _ as *mut c_void,
+                &mut kk as *mut _ as *mut c_void,
+            ];
+            return unsafe {
+                self.fn_gemv3_bf16.launch([m.div_ceil(4), 1, 1], [128, 1, 1], 0, stream, &mut params)
+            };
+        }
+        let mut bb = batch;
         let mut params = [
             &mut wp as *mut _ as *mut c_void,
             &mut xp as *mut _ as *mut c_void,
@@ -3439,8 +3514,7 @@ impl Qwen4Kernels {
         stream: &HipStream,
         wd_qs: &DeviceBuffer,
         wd_scales: &DeviceBuffer,
-        wi_qs: &DeviceBuffer,
-        wi_scales: &DeviceBuffer,
+        wi_bf16: &DeviceBuffer,
         x: &DeviceBuffer,
         y_down: &DeviceBuffer,
         y_inj: &DeviceBuffer,
@@ -3452,21 +3526,42 @@ impl Qwen4Kernels {
     ) -> Result<()> {
         let mut wdq = wd_qs.as_ptr();
         let mut wds = wd_scales.as_ptr();
-        let mut wiq = wi_qs.as_ptr();
-        let mut wis = wi_scales.as_ptr();
+        let mut wib = wi_bf16.as_ptr();
         let mut xp = x.as_ptr();
         let mut ydp = y_down.as_ptr();
         let mut yip = y_inj.as_ptr();
-        let mut bb = batch;
         let mut md = m_down;
         let mut mi = m_inj;
         let mut kk = k;
         let mut sc = inv_scale;
+        if batch == 3 {
+            let mut params = [
+                &mut wdq as *mut _ as *mut c_void,
+                &mut wds as *mut _ as *mut c_void,
+                &mut wib as *mut _ as *mut c_void,
+                &mut xp as *mut _ as *mut c_void,
+                &mut ydp as *mut _ as *mut c_void,
+                &mut yip as *mut _ as *mut c_void,
+                &mut md as *mut _ as *mut c_void,
+                &mut mi as *mut _ as *mut c_void,
+                &mut kk as *mut _ as *mut c_void,
+                &mut sc as *mut _ as *mut c_void,
+            ];
+            return unsafe {
+                self.fn_hc_down_inject3_q4.launch(
+                    [(m_down + m_inj).div_ceil(4), 1, 1],
+                    [128, 1, 1],
+                    0,
+                    stream,
+                    &mut params,
+                )
+            };
+        }
+        let mut bb = batch;
         let mut params = [
             &mut wdq as *mut _ as *mut c_void,
             &mut wds as *mut _ as *mut c_void,
-            &mut wiq as *mut _ as *mut c_void,
-            &mut wis as *mut _ as *mut c_void,
+            &mut wib as *mut _ as *mut c_void,
             &mut xp as *mut _ as *mut c_void,
             &mut ydp as *mut _ as *mut c_void,
             &mut yip as *mut _ as *mut c_void,
@@ -3505,10 +3600,31 @@ impl Qwen4Kernels {
         let mut xp = lowrank_x.as_ptr();
         let mut hp = h_norm.as_ptr();
         let mut op = mixed_out.as_ptr();
-        let mut bb = batch;
         let mut hc = hc_count;
         let mut hd = hidden;
         let mut lr = lowrank;
+        if batch == 3 {
+            let mut params = [
+                &mut qp as *mut _ as *mut c_void,
+                &mut sp as *mut _ as *mut c_void,
+                &mut xp as *mut _ as *mut c_void,
+                &mut hp as *mut _ as *mut c_void,
+                &mut op as *mut _ as *mut c_void,
+                &mut hc as *mut _ as *mut c_void,
+                &mut hd as *mut _ as *mut c_void,
+                &mut lr as *mut _ as *mut c_void,
+            ];
+            return unsafe {
+                self.fn_hc_up_gated_mean3_q4.launch(
+                    [hidden.div_ceil(32), 1, 1],
+                    [256, 1, 1],
+                    0,
+                    stream,
+                    &mut params,
+                )
+            };
+        }
+        let mut bb = batch;
         let mut params = [
             &mut qp as *mut _ as *mut c_void,
             &mut sp as *mut _ as *mut c_void,
@@ -3567,12 +3683,43 @@ impl Qwen4Kernels {
         let mut yz = y_z.as_ptr();
         let mut ya = y_a.as_ptr();
         let mut yb = y_b.as_ptr();
-        let mut bb = batch;
         let mut mq = m_qkv;
         let mut mz = m_z;
         let mut ma = m_a;
         let mut mb = m_b;
         let mut kk = k;
+        if batch == 3 {
+            let mut params = [
+                &mut qq as *mut _ as *mut c_void,
+                &mut qs as *mut _ as *mut c_void,
+                &mut zq as *mut _ as *mut c_void,
+                &mut zs as *mut _ as *mut c_void,
+                &mut aq as *mut _ as *mut c_void,
+                &mut as_ as *mut _ as *mut c_void,
+                &mut bq as *mut _ as *mut c_void,
+                &mut bs as *mut _ as *mut c_void,
+                &mut xp as *mut _ as *mut c_void,
+                &mut yq as *mut _ as *mut c_void,
+                &mut yz as *mut _ as *mut c_void,
+                &mut ya as *mut _ as *mut c_void,
+                &mut yb as *mut _ as *mut c_void,
+                &mut mq as *mut _ as *mut c_void,
+                &mut mz as *mut _ as *mut c_void,
+                &mut ma as *mut _ as *mut c_void,
+                &mut mb as *mut _ as *mut c_void,
+                &mut kk as *mut _ as *mut c_void,
+            ];
+            return unsafe {
+                self.fn_lin_in_proj_qkvzab3_q4.launch(
+                    [(m_qkv + m_z + m_a + m_b).div_ceil(8), 1, 1],
+                    [256, 1, 1],
+                    0,
+                    stream,
+                    &mut params,
+                )
+            };
+        }
+        let mut bb = batch;
         let mut params = [
             &mut qq as *mut _ as *mut c_void,
             &mut qs as *mut _ as *mut c_void,
@@ -3624,9 +3771,30 @@ impl Qwen4Kernels {
         let mut usp = wu_scales.as_ptr();
         let mut xp = x.as_ptr();
         let mut op = out.as_ptr();
-        let mut bb = batch;
         let mut id = inter_dim;
         let mut hd = hidden;
+        if batch == 3 {
+            let mut params = [
+                &mut gqp as *mut _ as *mut c_void,
+                &mut gsp as *mut _ as *mut c_void,
+                &mut uqp as *mut _ as *mut c_void,
+                &mut usp as *mut _ as *mut c_void,
+                &mut xp as *mut _ as *mut c_void,
+                &mut op as *mut _ as *mut c_void,
+                &mut id as *mut _ as *mut c_void,
+                &mut hd as *mut _ as *mut c_void,
+            ];
+            return unsafe {
+                self.fn_shared_gate_up_swiglu3_q4.launch(
+                    [inter_dim.div_ceil(8), 1, 1],
+                    [256, 1, 1],
+                    0,
+                    stream,
+                    &mut params,
+                )
+            };
+        }
+        let mut bb = batch;
         let mut params = [
             &mut gqp as *mut _ as *mut c_void,
             &mut gsp as *mut _ as *mut c_void,
@@ -3666,9 +3834,29 @@ impl Qwen4Kernels {
         let mut hp = h.as_ptr();
         let mut gp = gate_scalar.as_ptr();
         let mut dp = dst.as_ptr();
-        let mut bb = batch;
         let mut hd = hidden;
         let mut id = inter_dim;
+        if batch == 3 {
+            let mut params = [
+                &mut qp as *mut _ as *mut c_void,
+                &mut sp as *mut _ as *mut c_void,
+                &mut hp as *mut _ as *mut c_void,
+                &mut gp as *mut _ as *mut c_void,
+                &mut dp as *mut _ as *mut c_void,
+                &mut hd as *mut _ as *mut c_void,
+                &mut id as *mut _ as *mut c_void,
+            ];
+            return unsafe {
+                self.fn_shared_down_add_gated3_q4.launch(
+                    [hidden.div_ceil(16), 1, 1],
+                    [256, 1, 1],
+                    0,
+                    stream,
+                    &mut params,
+                )
+            };
+        }
+        let mut bb = batch;
         let mut params = [
             &mut qp as *mut _ as *mut c_void,
             &mut sp as *mut _ as *mut c_void,
@@ -4177,6 +4365,230 @@ impl Qwen4Kernels {
                 &mut params,
             )
         }
+    }
+
+    // ==================== Batch-3 Multi-Step MTP K=2 Kernels ====================
+
+    pub fn causal_conv1d_step3_spec_f32_bf16w(
+        &self,
+        stream: &HipStream,
+        x_new: &DeviceBuffer,
+        conv_state: &DeviceBuffer,
+        conv_backup0: &DeviceBuffer,
+        conv_backup1: &DeviceBuffer,
+        weight_bf16: &DeviceBuffer,
+        out: &DeviceBuffer,
+        channels: u32,
+    ) -> Result<()> {
+        let mut xp = x_new.as_ptr();
+        let mut sp = conv_state.as_ptr();
+        let mut b0p = conv_backup0.as_ptr();
+        let mut b1p = conv_backup1.as_ptr();
+        let mut wp = weight_bf16.as_ptr();
+        let mut op = out.as_ptr();
+        let mut ch = channels;
+        let mut params = [
+            &mut xp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut b0p as *mut _ as *mut c_void,
+            &mut b1p as *mut _ as *mut c_void,
+            &mut wp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut ch as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_causal_conv1d_step3_spec.launch(
+                [channels.div_ceil(256), 1, 1],
+                [256, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    pub fn gated_deltanet_rmsnorm_step3_spec_f32(
+        &self,
+        stream: &HipStream,
+        mixed_qkv: &DeviceBuffer,
+        decay_all: &DeviceBuffer,
+        beta_all: &DeviceBuffer,
+        gate_z: &DeviceBuffer,
+        norm_w: &DeviceBuffer,
+        state_s: &DeviceBuffer,
+        state_backup0: &DeviceBuffer,
+        state_backup1: &DeviceBuffer,
+        out_normed: &DeviceBuffer,
+        num_k_heads: u32,
+        num_v_heads: u32,
+        eps: f32,
+    ) -> Result<()> {
+        let mut mp = mixed_qkv.as_ptr();
+        let mut dp = decay_all.as_ptr();
+        let mut bp = beta_all.as_ptr();
+        let mut zp = gate_z.as_ptr();
+        let mut wp = norm_w.as_ptr();
+        let mut sp = state_s.as_ptr();
+        let mut b0p = state_backup0.as_ptr();
+        let mut b1p = state_backup1.as_ptr();
+        let mut op = out_normed.as_ptr();
+        let mut nkh = num_k_heads;
+        let mut nvh = num_v_heads;
+        let mut e = eps;
+        let mut params = [
+            &mut mp as *mut _ as *mut c_void,
+            &mut dp as *mut _ as *mut c_void,
+            &mut bp as *mut _ as *mut c_void,
+            &mut zp as *mut _ as *mut c_void,
+            &mut wp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut b0p as *mut _ as *mut c_void,
+            &mut b1p as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut nkh as *mut _ as *mut c_void,
+            &mut nvh as *mut _ as *mut c_void,
+            &mut e as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_gated_deltanet_rmsnorm_step3_spec.launch(
+                [num_v_heads, 1, 1],
+                [128, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    pub fn dilated_conv1d_step3_spec_f32_bf16w(
+        &self,
+        stream: &HipStream,
+        x_new: &DeviceBuffer,
+        conv_state: &DeviceBuffer,
+        conv_backup0: &DeviceBuffer,
+        conv_backup1: &DeviceBuffer,
+        weight_bf16: &DeviceBuffer,
+        out: &DeviceBuffer,
+        channels: u32,
+        kernel_dim: u32,
+        dilation: u32,
+    ) -> Result<()> {
+        let mut xp = x_new.as_ptr();
+        let mut sp = conv_state.as_ptr();
+        let mut b0p = conv_backup0.as_ptr();
+        let mut b1p = conv_backup1.as_ptr();
+        let mut wp = weight_bf16.as_ptr();
+        let mut op = out.as_ptr();
+        let mut ch = channels;
+        let mut kd = kernel_dim;
+        let mut dil = dilation;
+        let mut params = [
+            &mut xp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut b0p as *mut _ as *mut c_void,
+            &mut b1p as *mut _ as *mut c_void,
+            &mut wp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut ch as *mut _ as *mut c_void,
+            &mut kd as *mut _ as *mut c_void,
+            &mut dil as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_dilated_conv1d_step3_spec.launch(
+                [channels.div_ceil(256), 1, 1],
+                [256, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    pub fn kv_cache_append3_posptr_f32(
+        &self,
+        stream: &HipStream,
+        k_new: &DeviceBuffer,
+        v_new: &DeviceBuffer,
+        k_cache: &DeviceBuffer,
+        v_cache: &DeviceBuffer,
+        pos_dev: &DeviceBuffer,
+        kv_dim: u32,
+    ) -> Result<()> {
+        let mut kn = k_new.as_ptr();
+        let mut vn = v_new.as_ptr();
+        let mut kc = k_cache.as_ptr();
+        let mut vc = v_cache.as_ptr();
+        let mut pp = pos_dev.as_ptr();
+        let mut kd = kv_dim;
+        let mut params = [
+            &mut kn as *mut _ as *mut c_void,
+            &mut vn as *mut _ as *mut c_void,
+            &mut kc as *mut _ as *mut c_void,
+            &mut vc as *mut _ as *mut c_void,
+            &mut pp as *mut _ as *mut c_void,
+            &mut kd as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_kv_append3_posptr
+                .launch([kv_dim.div_ceil(256), 1, 1], [256, 1, 1], 0, stream, &mut params)
+        }
+    }
+
+    pub fn gqa_decode_attn3_posptr_f32(
+        &self,
+        stream: &HipStream,
+        q: &DeviceBuffer,
+        k_cache: &DeviceBuffer,
+        v_cache: &DeviceBuffer,
+        out: &DeviceBuffer,
+        pos_dev: &DeviceBuffer,
+        num_q_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        attn_scale: f32,
+    ) -> Result<()> {
+        let mut qp = q.as_ptr();
+        let mut kp = k_cache.as_ptr();
+        let mut vp = v_cache.as_ptr();
+        let mut op = out.as_ptr();
+        let mut pp = pos_dev.as_ptr();
+        let mut nqh = num_q_heads;
+        let mut nkvh = num_kv_heads;
+        let mut hd = head_dim;
+        let mut sc = attn_scale;
+        let mut params = [
+            &mut qp as *mut _ as *mut c_void,
+            &mut kp as *mut _ as *mut c_void,
+            &mut vp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut pp as *mut _ as *mut c_void,
+            &mut nqh as *mut _ as *mut c_void,
+            &mut nkvh as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+            &mut sc as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_gqa_decode_attn3_posptr
+                .launch([num_q_heads, 3, 1], [head_dim, 1, 1], 0, stream, &mut params)
+        }
+    }
+
+    pub fn argmax3_f32(
+        &self,
+        stream: &HipStream,
+        logits: &DeviceBuffer,
+        out_idx: &DeviceBuffer,
+        n: u32,
+    ) -> Result<()> {
+        let mut lp = logits.as_ptr();
+        let mut op = out_idx.as_ptr();
+        let mut len = n;
+        let mut params = [
+            &mut lp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut len as *mut _ as *mut c_void,
+        ];
+        unsafe { self.fn_argmax3.launch([3, 1, 1], [256, 1, 1], 0, stream, &mut params) }
     }
 }
 

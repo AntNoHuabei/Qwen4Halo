@@ -22,6 +22,7 @@ pub struct GenerationParams {
     pub top_p: f32,
     pub enable_thinking: bool,
     pub use_mtp: bool,
+    pub mtp_steps: usize,
     pub stop: Vec<String>,
 }
 
@@ -33,6 +34,7 @@ impl Default for GenerationParams {
             top_p: 0.9,
             enable_thinking: false,
             use_mtp: true,
+            mtp_steps: 1,
             stop: Vec::new(),
         }
     }
@@ -511,7 +513,104 @@ impl ChatSession {
             Ok(true)
         };
 
-        if use_mtp_spec {
+        if use_mtp_spec && params.mtp_steps >= 2 {
+            while generated_ids.len() < max_gen {
+                if next_tok == self.tokenizer.eos_id || next_tok == self.tokenizer.pad_id {
+                    finish_reason = "stop".to_string();
+                    break;
+                }
+                if !emit_token(
+                    next_tok,
+                    &self.tokenizer,
+                    &mut utf8,
+                    &mut full_text,
+                    &mut generated_ids,
+                    &mut finish_reason,
+                )? {
+                    break;
+                }
+                if generated_ids.len() >= max_gen {
+                    break;
+                }
+                if generated_ids.len() + 2 >= max_gen || self.model.seq_pos + 3 >= max_seq {
+                    let next = self.model.forward_token_greedy(next_tok)?;
+                    self.cached_tokens.push(next_tok);
+                    next_tok = next;
+                    continue;
+                }
+
+                let mtp_pos = self.model.seq_pos - 1;
+                let d1 = self.model.mtp_draft_token(next_tok, mtp_pos)?.unwrap();
+                let d2 = self.model.mtp_draft_token_chained(d1, mtp_pos + 1)?.unwrap();
+                let (v0, v1, v2) = self.model.forward_verify3_greedy(next_tok, d1, d2)?;
+                mtp_total += 1;
+                let accepted_drafts = if v0 == d1 {
+                    if v1 == d2 { 2 } else { 1 }
+                } else {
+                    0
+                };
+                mtp_hits += accepted_drafts;
+                self.model.commit_verify3_step(accepted_drafts, d1, d2)?;
+                self.cached_tokens.push(next_tok);
+
+                match accepted_drafts {
+                    2 => {
+                        self.cached_tokens.push(d1);
+                        self.cached_tokens.push(d2);
+                        if d1 == self.tokenizer.eos_id || d1 == self.tokenizer.pad_id {
+                            finish_reason = "stop".to_string();
+                            break;
+                        }
+                        if !emit_token(
+                            d1,
+                            &self.tokenizer,
+                            &mut utf8,
+                            &mut full_text,
+                            &mut generated_ids,
+                            &mut finish_reason,
+                        )? {
+                            break;
+                        }
+                        if d2 == self.tokenizer.eos_id || d2 == self.tokenizer.pad_id {
+                            finish_reason = "stop".to_string();
+                            break;
+                        }
+                        if !emit_token(
+                            d2,
+                            &self.tokenizer,
+                            &mut utf8,
+                            &mut full_text,
+                            &mut generated_ids,
+                            &mut finish_reason,
+                        )? {
+                            break;
+                        }
+                        next_tok = v2;
+                    }
+                    1 => {
+                        self.cached_tokens.push(d1);
+                        if d1 == self.tokenizer.eos_id || d1 == self.tokenizer.pad_id {
+                            finish_reason = "stop".to_string();
+                            break;
+                        }
+                        if !emit_token(
+                            d1,
+                            &self.tokenizer,
+                            &mut utf8,
+                            &mut full_text,
+                            &mut generated_ids,
+                            &mut finish_reason,
+                        )? {
+                            break;
+                        }
+                        next_tok = v1;
+                    }
+                    _ => {
+                        next_tok = v0;
+                    }
+                }
+            }
+        } else if use_mtp_spec {
             while generated_ids.len() < max_gen {
                 if next_tok == self.tokenizer.eos_id || next_tok == self.tokenizer.pad_id {
                     finish_reason = "stop".to_string();

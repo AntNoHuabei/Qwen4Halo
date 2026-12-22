@@ -65,6 +65,8 @@ pub struct LinearAttentionStatePool {
     pub conv_states: Vec<DeviceBuffer>,
     pub ssm_backups: Vec<DeviceBuffer>,
     pub conv_backups: Vec<DeviceBuffer>,
+    pub ssm_backups1: Vec<DeviceBuffer>,
+    pub conv_backups1: Vec<DeviceBuffer>,
 }
 
 impl LinearAttentionStatePool {
@@ -84,6 +86,8 @@ impl LinearAttentionStatePool {
         let mut conv_states = Vec::with_capacity(num_linear_layers);
         let mut ssm_backups = Vec::with_capacity(num_linear_layers);
         let mut conv_backups = Vec::with_capacity(num_linear_layers);
+        let mut ssm_backups1 = Vec::with_capacity(num_linear_layers);
+        let mut conv_backups1 = Vec::with_capacity(num_linear_layers);
         for _ in 0..num_linear_layers {
             let s = rt.alloc_device(ssm_bytes)?;
             s.zero()?;
@@ -93,10 +97,16 @@ impl LinearAttentionStatePool {
             sb.zero()?;
             let cb = rt.alloc_device(conv_bytes)?;
             cb.zero()?;
+            let sb1 = rt.alloc_device(ssm_bytes)?;
+            sb1.zero()?;
+            let cb1 = rt.alloc_device(conv_bytes)?;
+            cb1.zero()?;
             ssm_states.push(s);
             conv_states.push(c);
             ssm_backups.push(sb);
             conv_backups.push(cb);
+            ssm_backups1.push(sb1);
+            conv_backups1.push(cb1);
         }
 
         Ok(Self {
@@ -110,6 +120,8 @@ impl LinearAttentionStatePool {
             conv_states,
             ssm_backups,
             conv_backups,
+            ssm_backups1,
+            conv_backups1,
         })
     }
 
@@ -118,6 +130,16 @@ impl LinearAttentionStatePool {
             dst.copy_from_device(src)?;
         }
         for (dst, src) in self.conv_states.iter().zip(self.conv_backups.iter()) {
+            dst.copy_from_device(src)?;
+        }
+        Ok(())
+    }
+
+    pub fn restore_from_backup1(&self) -> Result<()> {
+        for (dst, src) in self.ssm_states.iter().zip(self.ssm_backups1.iter()) {
+            dst.copy_from_device(src)?;
+        }
+        for (dst, src) in self.conv_states.iter().zip(self.conv_backups1.iter()) {
             dst.copy_from_device(src)?;
         }
         Ok(())

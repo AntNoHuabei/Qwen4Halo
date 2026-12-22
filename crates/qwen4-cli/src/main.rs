@@ -93,9 +93,12 @@ enum Commands {
         /// Measure 1-layer MTP Draft Head acceptance rate across generated tokens
         #[arg(long)]
         check_mtp: bool,
-        /// Enable 1-layer MTP Speculative Decoding (Batch-2 Verify HIP Graph, lossless greedy)
+        /// Enable 1-layer MTP Speculative Decoding (Batch-2/3 Verify HIP Graph, lossless greedy)
         #[arg(long)]
         mtp: bool,
+        /// Number of chained MTP draft tokens per verify step (1 = Batch-2 Verify, 2 = Batch-3 Verify)
+        #[arg(long, default_value_t = 1)]
+        mtp_steps: usize,
         /// Optional image path (PNG/JPG/BMP/WebP) for Phase 2 Multimodal Vision + 3D M-RoPE inference
         #[arg(long)]
         image: Option<PathBuf>,
@@ -126,6 +129,9 @@ enum Commands {
         /// Disable 1-layer MTP speculative decoding (enabled by default when temperature=0)
         #[arg(long)]
         no_mtp: bool,
+        /// Number of chained MTP draft tokens per verify step (1 = Batch-2, 2 = Batch-3)
+        #[arg(long, default_value_t = 1)]
+        mtp_steps: usize,
     },
     /// Start an OpenAI-compatible HTTP/SSE API server (`/v1/chat/completions`, `/v1/models`, `/health`)
     Serve {
@@ -150,6 +156,9 @@ enum Commands {
         /// Disable 1-layer MTP speculative decoding (enabled by default when temperature=0)
         #[arg(long)]
         no_mtp: bool,
+        /// Number of chained MTP draft tokens per verify step (1 = Batch-2, 2 = Batch-3)
+        #[arg(long, default_value_t = 1)]
+        mtp_steps: usize,
     },
 }
 
@@ -585,6 +594,7 @@ fn main() -> Result<()> {
             profile,
             check_mtp,
             mtp,
+            mtp_steps,
             image,
         } => {
             let t_load = Instant::now();
@@ -610,6 +620,7 @@ fn main() -> Result<()> {
                     top_p: 0.9,
                     enable_thinking: false,
                     use_mtp: mtp,
+                    mtp_steps,
                     stop: Vec::new(),
                 };
                 print!("\nAssistant: ");
@@ -705,7 +716,95 @@ fn main() -> Result<()> {
                 Some(t) => t,
                 None => sampler.sample(&mut logits, &generated),
             };
-            if use_mtp_spec {
+            if use_mtp_spec && mtp_steps >= 2 {
+                let mut mtp_d1_hits = 0usize;
+                let mut mtp_d2_hits = 0usize;
+                while generated.len() < max_tokens {
+                    if next_tok == tokenizer.eos_id || next_tok == tokenizer.pad_id {
+                        break;
+                    }
+                    generated.push(next_tok);
+                    print!("{}", tokenizer.decode(&[next_tok]));
+                    io::stdout().flush()?;
+
+                    if generated.len() >= max_tokens {
+                        break;
+                    }
+                    if generated.len() + 2 >= max_tokens {
+                        next_tok = model.forward_token_greedy(next_tok)?;
+                        continue;
+                    }
+
+                    let mtp_pos = model.seq_pos - 1;
+                    let t0 = Instant::now();
+                    let d1 = model.mtp_draft_token(next_tok, mtp_pos)?.unwrap();
+                    let d2 = model.mtp_draft_token_chained(d1, mtp_pos + 1)?.unwrap();
+                    mtp_draft_s += t0.elapsed().as_secs_f64();
+
+                    let t1 = Instant::now();
+                    let (v0, v1, v2) = model.forward_verify3_greedy(next_tok, d1, d2)?;
+                    verify2_s += t1.elapsed().as_secs_f64();
+
+                    mtp_total += 1;
+                    let accepted_drafts = if v0 == d1 {
+                        mtp_d1_hits += 1;
+                        if v1 == d2 {
+                            mtp_d2_hits += 1;
+                            2
+                        } else {
+                            1
+                        }
+                    } else {
+                        0
+                    };
+                    mtp_hits += accepted_drafts;
+
+                    let t2 = Instant::now();
+                    model.commit_verify3_step(accepted_drafts, d1, d2)?;
+                    commit_s += t2.elapsed().as_secs_f64();
+
+                    match accepted_drafts {
+                        2 => {
+                            if d1 == tokenizer.eos_id || d1 == tokenizer.pad_id {
+                                break;
+                            }
+                            generated.push(d1);
+                            print!("{}", tokenizer.decode(&[d1]));
+                            if d2 == tokenizer.eos_id || d2 == tokenizer.pad_id {
+                                io::stdout().flush()?;
+                                break;
+                            }
+                            generated.push(d2);
+                            print!("{}", tokenizer.decode(&[d2]));
+                            io::stdout().flush()?;
+                            next_tok = v2;
+                        }
+                        1 => {
+                            if d1 == tokenizer.eos_id || d1 == tokenizer.pad_id {
+                                break;
+                            }
+                            generated.push(d1);
+                            print!("{}", tokenizer.decode(&[d1]));
+                            io::stdout().flush()?;
+                            next_tok = v1;
+                        }
+                        _ => {
+                            next_tok = v0;
+                        }
+                    }
+                }
+                if mtp_total > 0 {
+                    println!(
+                        "\n[MTP K=2 Detail] d1={}/{} ({:.1}%) | d2={}/{} ({:.1}%)",
+                        mtp_d1_hits,
+                        mtp_total,
+                        mtp_d1_hits as f64 / mtp_total as f64 * 100.0,
+                        mtp_d2_hits,
+                        mtp_total,
+                        mtp_d2_hits as f64 / mtp_total as f64 * 100.0
+                    );
+                }
+            } else if use_mtp_spec {
                 while generated.len() < max_tokens {
                     if next_tok == tokenizer.eos_id || next_tok == tokenizer.pad_id {
                         break;
@@ -810,7 +909,7 @@ fn main() -> Result<()> {
                 if use_mtp_spec {
                     let n = mtp_total as f64;
                     println!(
-                        "MTP Timing Breakdown: draft={:.2}ms | verify2={:.2}ms | commit={:.2}ms (per verify)",
+                        "MTP Timing Breakdown: draft={:.2}ms | verify={:.2}ms | commit={:.2}ms (per verify)",
                         mtp_draft_s * 1e3 / n,
                         verify2_s * 1e3 / n,
                         commit_s * 1e3 / n
@@ -828,6 +927,7 @@ fn main() -> Result<()> {
             temperature,
             thinking,
             no_mtp,
+            mtp_steps,
         } => {
             let t_load = Instant::now();
             let tokenizer = Qwen4Tokenizer::from_model_dir(&model_dir)?;
@@ -838,7 +938,11 @@ fn main() -> Result<()> {
                 q4halo.display(),
                 t_load.elapsed().as_secs_f64(),
                 max_seq_len,
-                if use_mtp { "ON" } else { "OFF" }
+                if use_mtp {
+                    if mtp_steps >= 2 { "ON (K=2)" } else { "ON (K=1)" }
+                } else {
+                    "OFF"
+                }
             );
             println!("Commands: /clear (reset history), /system <prompt>, /exit\n");
 
@@ -858,6 +962,7 @@ fn main() -> Result<()> {
                 top_p: 0.9,
                 enable_thinking: thinking,
                 use_mtp: !no_mtp,
+                mtp_steps,
                 stop: Vec::new(),
             };
 
@@ -947,6 +1052,7 @@ fn main() -> Result<()> {
             max_seq_len,
             thinking,
             no_mtp,
+            mtp_steps,
         } => {
             let t_load = Instant::now();
             let tokenizer = Qwen4Tokenizer::from_model_dir(&model_dir)?;
@@ -958,7 +1064,7 @@ fn main() -> Result<()> {
                 max_seq_len
             );
             let session = ChatSession::new(model, tokenizer, model_dir);
-            server::run_openai_server(session, &host, port, !no_mtp, thinking)
+            server::run_openai_server(session, &host, port, !no_mtp, mtp_steps, thinking)
         }
     }
 }
