@@ -149,6 +149,8 @@ pub struct Qwen4Kernels {
     fn_swiglu_mul_batch: HipFunction,
     fn_add_gated_residual_batch: HipFunction,
     fn_zero_f32: HipFunction,
+    fn_f32_to_bf16_vec4: HipFunction,
+    fn_dequant_q4g64_to_bf16: HipFunction,
 }
 
 impl Qwen4Kernels {
@@ -326,6 +328,8 @@ impl Qwen4Kernels {
         let fn_add_gated_residual_batch =
             mod_prefill_wmma.get_function("add_gated_residual_batch_f32")?;
         let fn_zero_f32 = mod_prefill_wmma.get_function("zero_f32")?;
+        let fn_f32_to_bf16_vec4 = mod_prefill_wmma.get_function("f32_to_bf16_vec4")?;
+        let fn_dequant_q4g64_to_bf16 = mod_prefill_wmma.get_function("dequant_q4g64_to_bf16")?;
         let fn_moe_gate_up_swiglu_batch_q4 =
             mod_prefill_q4.get_function("moe_topk_gate_up_swiglu_batch_q4g64")?;
         let fn_moe_down_accum_batch_q4 =
@@ -478,6 +482,8 @@ impl Qwen4Kernels {
             fn_swiglu_mul_batch,
             fn_add_gated_residual_batch,
             fn_zero_f32,
+            fn_f32_to_bf16_vec4,
+            fn_dequant_q4g64_to_bf16,
         })
     }
 
@@ -4138,6 +4144,65 @@ impl Qwen4Kernels {
         unsafe { self.fn_zero_f32.launch([n.div_ceil(256), 1, 1], [256, 1, 1], 0, stream, &mut params) }
     }
 
+    pub fn f32_to_bf16_vec4(
+        &self,
+        stream: &HipStream,
+        src: &DeviceBuffer,
+        dst: &DeviceBuffer,
+        n: u32,
+    ) -> Result<()> {
+        let mut sp = src.as_ptr();
+        let mut dp = dst.as_ptr();
+        let mut nn = n;
+        let mut params = [
+            &mut sp as *mut _ as *mut c_void,
+            &mut dp as *mut _ as *mut c_void,
+            &mut nn as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_f32_to_bf16_vec4.launch(
+                [n.div_ceil(4).div_ceil(256), 1, 1],
+                [256, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    pub fn dequant_q4g64_to_bf16(
+        &self,
+        stream: &HipStream,
+        w_qs: &DeviceBuffer,
+        w_scales: &DeviceBuffer,
+        dst_bf16: &DeviceBuffer,
+        m: u32,
+        k: u32,
+    ) -> Result<()> {
+        let mut qp = w_qs.as_ptr();
+        let mut sp = w_scales.as_ptr();
+        let mut dp = dst_bf16.as_ptr();
+        let mut mm = m;
+        let mut kk = k;
+        let mut params = [
+            &mut qp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut dp as *mut _ as *mut c_void,
+            &mut mm as *mut _ as *mut c_void,
+            &mut kk as *mut _ as *mut c_void,
+        ];
+        let total8 = ((m as u64) * (k as u64)) >> 3;
+        unsafe {
+            self.fn_dequant_q4g64_to_bf16.launch(
+                [total8.div_ceil(256) as u32, 1, 1],
+                [256, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
     pub fn moe_build_expert_groups_f32(
         &self,
         stream: &HipStream,
@@ -4223,7 +4288,7 @@ impl Qwen4Kernels {
         unsafe {
             self.fn_moe_grouped_gate_up_swiglu_q4.launch(
                 [inter_dim.div_ceil(64), num_experts, 1],
-                [128, 1, 1],
+                [256, 1, 1],
                 0,
                 stream,
                 &mut params,
@@ -4277,7 +4342,7 @@ impl Qwen4Kernels {
         unsafe {
             self.fn_moe_grouped_down_accum_q4.launch(
                 [hidden.div_ceil(64), num_experts, 1],
-                [128, 1, 1],
+                [256, 1, 1],
                 0,
                 stream,
                 &mut params,

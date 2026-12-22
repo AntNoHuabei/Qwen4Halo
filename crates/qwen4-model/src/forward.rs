@@ -655,6 +655,8 @@ struct PrefillBatchScratch {
     ple_gated: DeviceBuffer,
     ple_gated_norm: DeviceBuffer,
     ple_conv_out: DeviceBuffer,
+    x_bf16_scratch: DeviceBuffer,
+    w_bf16_scratch: DeviceBuffer,
 }
 
 impl PrefillBatchScratch {
@@ -713,6 +715,8 @@ impl PrefillBatchScratch {
             ple_gated: rt.alloc_device(b * hc_hidden * 4)?,
             ple_gated_norm: rt.alloc_device(b * hc_hidden * 4)?,
             ple_conv_out: rt.alloc_device(b * hc_hidden * 4)?,
+            x_bf16_scratch: rt.alloc_device(b * hc_hidden * 2)?,
+            w_bf16_scratch: rt.alloc_device(32 * 1024 * 1024)?,
         })
     }
 }
@@ -2858,6 +2862,61 @@ impl Qwen4Model {
 
     // ==================== Batch-8 Weight-Sharing Prefill Engine ====================
 
+    fn matvec_prefill(
+        &self,
+        lin: &GpuLinear,
+        x: &DeviceBuffer,
+        y: &DeviceBuffer,
+        batch: u32,
+    ) -> Result<()> {
+        if batch >= 64 {
+            let ps = &self.prefill_scratch;
+            match lin {
+                GpuLinear::Q4G64 { qs, scales, m, k }
+                    if k.is_multiple_of(64)
+                        && ((*m as usize) * (*k as usize) * 2 <= 32 * 1024 * 1024) =>
+                {
+                    self.ops
+                        .f32_to_bf16_vec4(&self.stream, x, &ps.x_bf16_scratch, batch * *k)?;
+                    self.ops.dequant_q4g64_to_bf16(
+                        &self.stream,
+                        qs,
+                        scales,
+                        &ps.w_bf16_scratch,
+                        *m,
+                        *k,
+                    )?;
+                    self.ops.wmma_gemm_bf16_nt_f32(
+                        &self.stream,
+                        &ps.x_bf16_scratch,
+                        &ps.w_bf16_scratch,
+                        y,
+                        batch,
+                        *m,
+                        *k,
+                    )?;
+                    return Ok(());
+                }
+                GpuLinear::Bf16 { w, m, k } if k.is_multiple_of(32) => {
+                    self.ops
+                        .f32_to_bf16_vec4(&self.stream, x, &ps.x_bf16_scratch, batch * *k)?;
+                    self.ops.wmma_gemm_bf16_nt_f32(
+                        &self.stream,
+                        &ps.x_bf16_scratch,
+                        w,
+                        y,
+                        batch,
+                        *m,
+                        *k,
+                    )?;
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        lin.matvec_batch(&self.ops, &self.stream, x, y, batch)
+    }
+
     fn run_hc_pre_batch(&self, hc: &GpuHyperConnection, batch: u32) -> Result<()> {
         let tc = &self.config.text_config;
         let eps = tc.rms_norm_eps as f32;
@@ -2874,9 +2933,7 @@ impl Qwen4Model {
             1.0,
         )?;
         if batch > 8 {
-            hc.down.matvec_batch(
-                &self.ops, &self.stream, &ps.hc_normed, &ps.hc_lowrank, batch,
-            )?;
+            self.matvec_prefill(&hc.down, &ps.hc_normed, &ps.hc_lowrank, batch)?;
             self.ops.silu_div_inplace_f32(
                 &self.stream,
                 &ps.hc_lowrank,
@@ -2884,13 +2941,9 @@ impl Qwen4Model {
                 batch * tc.hc_lowrank as u32,
             )?;
             if let Some(ref inj) = hc.block_inject {
-                inj.matvec_batch(
-                    &self.ops, &self.stream, &ps.hc_normed, &ps.hc_inj_logits, batch,
-                )?;
+                self.matvec_prefill(inj, &ps.hc_normed, &ps.hc_inj_logits, batch)?;
             }
-            hc.up.matvec_batch(
-                &self.ops, &self.stream, &ps.hc_lowrank, &ps.hc_up_logits, batch,
-            )?;
+            self.matvec_prefill(&hc.up, &ps.hc_lowrank, &ps.hc_up_logits, batch)?;
             self.ops.hc_gated_mean_batch_f32(
                 &self.stream,
                 &ps.hc_normed,
@@ -3049,10 +3102,10 @@ impl Qwen4Model {
                             w.in_proj_b.matvec_batch(&self.ops, &self.stream, &ps.block_in, &ps.lin_b, batch)?;
                         }
                     } else {
-                        w.in_proj_qkv.matvec_batch(&self.ops, &self.stream, &ps.block_in, &ps.lin_qkv, batch)?;
-                        w.in_proj_z.matvec_batch(&self.ops, &self.stream, &ps.block_in, &ps.lin_z, batch)?;
-                        w.in_proj_a.matvec_batch(&self.ops, &self.stream, &ps.block_in, &ps.lin_a, batch)?;
-                        w.in_proj_b.matvec_batch(&self.ops, &self.stream, &ps.block_in, &ps.lin_b, batch)?;
+                        self.matvec_prefill(&w.in_proj_qkv, &ps.block_in, &ps.lin_qkv, batch)?;
+                        self.matvec_prefill(&w.in_proj_z, &ps.block_in, &ps.lin_z, batch)?;
+                        self.matvec_prefill(&w.in_proj_a, &ps.block_in, &ps.lin_a, batch)?;
+                        self.matvec_prefill(&w.in_proj_b, &ps.block_in, &ps.lin_b, batch)?;
                     }
 
                     self.ops.causal_conv1d_batch_f32_bf16w(
@@ -3081,9 +3134,7 @@ impl Qwen4Model {
                         tc.linear_num_value_heads as u32,
                         eps,
                     )?;
-                    w.out_proj.matvec_batch(
-                        &self.ops, &self.stream, &ps.lin_norm_out, &ps.block_out, batch,
-                    )?;
+                    self.matvec_prefill(&w.out_proj, &ps.lin_norm_out, &ps.block_out, batch)?;
                 }
                 GpuAttnWeights::Full { pool_idx, w } => {
                     let nqh = tc.num_attention_heads as u32;
@@ -3092,12 +3143,12 @@ impl Qwen4Model {
                     let rot_dim = ((tc.head_dim as f64) * tc.partial_rotary_factor).round() as u32;
                     let theta = tc.rope_parameters.rope_theta as f32;
 
-                    w.q_proj.matvec_batch(&self.ops, &self.stream, &ps.block_in, &ps.full_q_and_gate, batch)?;
+                    self.matvec_prefill(&w.q_proj, &ps.block_in, &ps.full_q_and_gate, batch)?;
                     self.ops.split_q_gate_f32(
                         &self.stream, &ps.full_q_and_gate, &ps.full_q, &ps.full_gate, batch * nqh, hd,
                     )?;
-                    w.k_proj.matvec_batch(&self.ops, &self.stream, &ps.block_in, &ps.full_k, batch)?;
-                    w.v_proj.matvec_batch(&self.ops, &self.stream, &ps.block_in, &ps.full_v, batch)?;
+                    self.matvec_prefill(&w.k_proj, &ps.block_in, &ps.full_k, batch)?;
+                    self.matvec_prefill(&w.v_proj, &ps.block_in, &ps.full_v, batch)?;
 
                     self.ops.rmsnorm_grouped_f32_bf16w(
                         &self.stream, &ps.full_q, &w.q_norm, &ps.full_q, batch * nqh, hd, false, eps, 1.0,
@@ -3136,9 +3187,7 @@ impl Qwen4Model {
                     self.ops.mul_sigmoid_inplace_f32(
                         &self.stream, &ps.full_attn_out, &ps.full_gate, batch * nqh * hd,
                     )?;
-                    w.o_proj.matvec_batch(
-                        &self.ops, &self.stream, &ps.full_attn_out, &ps.block_out, batch,
-                    )?;
+                    self.matvec_prefill(&w.o_proj, &ps.full_attn_out, &ps.block_out, batch)?;
                 }
             }
 
@@ -3221,24 +3270,16 @@ impl Qwen4Model {
             }
 
             if batch > 8 {
-                mlp.shared_gate.matvec_batch(
-                    &self.ops, &self.stream, &ps.block_in, &ps.shared_act_buf, batch,
-                )?;
-                mlp.shared_up.matvec_batch(
-                    &self.ops, &self.stream, &ps.block_in, &ps.shared_up_buf, batch,
-                )?;
+                self.matvec_prefill(&mlp.shared_gate, &ps.block_in, &ps.shared_act_buf, batch)?;
+                self.matvec_prefill(&mlp.shared_up, &ps.block_in, &ps.shared_up_buf, batch)?;
                 self.ops.swiglu_mul_batch_f32(
                     &self.stream,
                     &ps.shared_act_buf,
                     &ps.shared_up_buf,
                     batch * tc.shared_expert_intermediate_size as u32,
                 )?;
-                mlp.shared_expert_gate.matvec_batch(
-                    &self.ops, &self.stream, &ps.block_in, &ps.shared_scalar, batch,
-                )?;
-                mlp.shared_down.matvec_batch(
-                    &self.ops, &self.stream, &ps.shared_act_buf, &ps.shared_down_buf, batch,
-                )?;
+                self.matvec_prefill(&mlp.shared_expert_gate, &ps.block_in, &ps.shared_scalar, batch)?;
+                self.matvec_prefill(&mlp.shared_down, &ps.shared_act_buf, &ps.shared_down_buf, batch)?;
                 self.ops.add_gated_residual_batch_f32(
                     &self.stream, &ps.block_out, &ps.shared_down_buf, &ps.shared_scalar, batch, hidden,
                 )?;
@@ -3486,10 +3527,10 @@ impl Qwen4Model {
                             w.in_proj_b.matvec_batch(&self.ops, &self.stream, &ps.block_in, &ps.lin_b, batch)?;
                         }
                     } else {
-                        w.in_proj_qkv.matvec_batch(&self.ops, &self.stream, &ps.block_in, &ps.lin_qkv, batch)?;
-                        w.in_proj_z.matvec_batch(&self.ops, &self.stream, &ps.block_in, &ps.lin_z, batch)?;
-                        w.in_proj_a.matvec_batch(&self.ops, &self.stream, &ps.block_in, &ps.lin_a, batch)?;
-                        w.in_proj_b.matvec_batch(&self.ops, &self.stream, &ps.block_in, &ps.lin_b, batch)?;
+                        self.matvec_prefill(&w.in_proj_qkv, &ps.block_in, &ps.lin_qkv, batch)?;
+                        self.matvec_prefill(&w.in_proj_z, &ps.block_in, &ps.lin_z, batch)?;
+                        self.matvec_prefill(&w.in_proj_a, &ps.block_in, &ps.lin_a, batch)?;
+                        self.matvec_prefill(&w.in_proj_b, &ps.block_in, &ps.lin_b, batch)?;
                     }
 
                     self.ops.causal_conv1d_step3_spec_f32_bf16w(
@@ -3520,9 +3561,7 @@ impl Qwen4Model {
                         tc.linear_num_value_heads as u32,
                         eps,
                     )?;
-                    w.out_proj.matvec_batch(
-                        &self.ops, &self.stream, &ps.lin_norm_out, &ps.block_out, batch,
-                    )?;
+                    self.matvec_prefill(&w.out_proj, &ps.lin_norm_out, &ps.block_out, batch)?;
                 }
                 GpuAttnWeights::Full { pool_idx, w } => {
                     let nqh = tc.num_attention_heads as u32;
@@ -3531,12 +3570,12 @@ impl Qwen4Model {
                     let rot_dim = ((tc.head_dim as f64) * tc.partial_rotary_factor).round() as u32;
                     let theta = tc.rope_parameters.rope_theta as f32;
 
-                    w.q_proj.matvec_batch(&self.ops, &self.stream, &ps.block_in, &ps.full_q_and_gate, batch)?;
+                    self.matvec_prefill(&w.q_proj, &ps.block_in, &ps.full_q_and_gate, batch)?;
                     self.ops.split_q_gate_f32(
                         &self.stream, &ps.full_q_and_gate, &ps.full_q, &ps.full_gate, batch * nqh, hd,
                     )?;
-                    w.k_proj.matvec_batch(&self.ops, &self.stream, &ps.block_in, &ps.full_k, batch)?;
-                    w.v_proj.matvec_batch(&self.ops, &self.stream, &ps.block_in, &ps.full_v, batch)?;
+                    self.matvec_prefill(&w.k_proj, &ps.block_in, &ps.full_k, batch)?;
+                    self.matvec_prefill(&w.v_proj, &ps.block_in, &ps.full_v, batch)?;
 
                     self.ops.rmsnorm_grouped_f32_bf16w(
                         &self.stream, &ps.full_q, &w.q_norm, &ps.full_q, batch * nqh, hd, false, eps, 1.0,
