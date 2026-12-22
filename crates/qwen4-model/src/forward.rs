@@ -606,9 +606,9 @@ pub struct GpuDecoderLayer {
     pub ple: Option<GpuPleLayer>,
 }
 
-const PREFILL_MAX_B: usize = 256;
+const PREFILL_MAX_B: usize = 512;
 
-/// Reusable Batch-256 scratchpad for Hardware WMMA + Register-Hoisted Grouped-MoE Prefill (~260 MB VRAM).
+/// Reusable Batch-512 scratchpad for Hardware WMMA + WMMA Grouped-MoE Prefill (~520 MB VRAM).
 struct PrefillBatchScratch {
     token_ids: DeviceBuffer,
     pos_t: DeviceBuffer,

@@ -143,6 +143,8 @@ pub struct Qwen4Kernels {
     fn_moe_grouped_gate_up_swiglu_q4: HipFunction,
     fn_moe_grouped_down_accum_q4: HipFunction,
     fn_gated_deltanet_rmsnorm_batch128: HipFunction,
+    fn_gated_deltanet_chunk32_wmma: HipFunction,
+    fn_gqa_flash_attn_prefill_wmma: HipFunction,
     fn_hc_gated_mean_batch: HipFunction,
     fn_swiglu_mul_batch: HipFunction,
     fn_add_gated_residual_batch: HipFunction,
@@ -315,6 +317,10 @@ impl Qwen4Kernels {
             mod_prefill_wmma.get_function("moe_grouped_down_accum_q4g64")?;
         let fn_gated_deltanet_rmsnorm_batch128 =
             mod_prefill_wmma.get_function("gated_deltanet_rmsnorm_batch128_f32")?;
+        let fn_gated_deltanet_chunk32_wmma =
+            mod_prefill_wmma.get_function("gated_deltanet_chunk32_wmma_f32")?;
+        let fn_gqa_flash_attn_prefill_wmma =
+            mod_prefill_wmma.get_function("gqa_flash_attn_prefill_wmma_f32")?;
         let fn_hc_gated_mean_batch = mod_prefill_wmma.get_function("hc_gated_mean_batch_f32")?;
         let fn_swiglu_mul_batch = mod_prefill_wmma.get_function("swiglu_mul_batch_f32")?;
         let fn_add_gated_residual_batch =
@@ -466,6 +472,8 @@ impl Qwen4Kernels {
             fn_moe_grouped_gate_up_swiglu_q4,
             fn_moe_grouped_down_accum_q4,
             fn_gated_deltanet_rmsnorm_batch128,
+            fn_gated_deltanet_chunk32_wmma,
+            fn_gqa_flash_attn_prefill_wmma,
             fn_hc_gated_mean_batch,
             fn_swiglu_mul_batch,
             fn_add_gated_residual_batch,
@@ -4101,6 +4109,17 @@ impl Qwen4Kernels {
             &mut nvh as *mut _ as *mut c_void,
             &mut e as *mut _ as *mut c_void,
         ];
+        if batch >= 16 {
+            return unsafe {
+                self.fn_gated_deltanet_chunk32_wmma.launch(
+                    [num_v_heads, 1, 1],
+                    [256, 1, 1],
+                    0,
+                    stream,
+                    &mut params,
+                )
+            };
+        }
         unsafe {
             self.fn_gated_deltanet_rmsnorm_batch128.launch(
                 [num_v_heads, 1, 1],
@@ -4203,7 +4222,7 @@ impl Qwen4Kernels {
         ];
         unsafe {
             self.fn_moe_grouped_gate_up_swiglu_q4.launch(
-                [inter_dim.div_ceil(4), num_experts, 1],
+                [inter_dim.div_ceil(64), num_experts, 1],
                 [128, 1, 1],
                 0,
                 stream,
@@ -4257,8 +4276,8 @@ impl Qwen4Kernels {
         ];
         unsafe {
             self.fn_moe_grouped_down_accum_q4.launch(
-                [hidden.div_ceil(16), num_experts, 1],
-                [256, 1, 1],
+                [hidden.div_ceil(64), num_experts, 1],
+                [128, 1, 1],
                 0,
                 stream,
                 &mut params,
@@ -4414,8 +4433,30 @@ impl Qwen4Kernels {
         let mut bb = batch;
         let mut nqh = num_q_heads;
         let mut nkvh = num_kv_heads;
-        let mut hd = head_dim;
         let mut sc = attn_scale;
+        if batch >= 16 && head_dim == 256 {
+            let mut params = [
+                &mut qp as *mut _ as *mut c_void,
+                &mut kp as *mut _ as *mut c_void,
+                &mut vp as *mut _ as *mut c_void,
+                &mut op as *mut _ as *mut c_void,
+                &mut bp as *mut _ as *mut c_void,
+                &mut bb as *mut _ as *mut c_void,
+                &mut nqh as *mut _ as *mut c_void,
+                &mut nkvh as *mut _ as *mut c_void,
+                &mut sc as *mut _ as *mut c_void,
+            ];
+            return unsafe {
+                self.fn_gqa_flash_attn_prefill_wmma.launch(
+                    [num_q_heads, batch.div_ceil(16), 1],
+                    [256, 1, 1],
+                    0,
+                    stream,
+                    &mut params,
+                )
+            };
+        }
+        let mut hd = head_dim;
         let mut params = [
             &mut qp as *mut _ as *mut c_void,
             &mut kp as *mut _ as *mut c_void,
