@@ -1,0 +1,9 @@
+[package]
+name = "qwen4-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+qwen4-hip = { path = "../qwen4-hip" }
+thiserror.workspace = true

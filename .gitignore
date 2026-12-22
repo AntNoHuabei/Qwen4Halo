@@ -22,6 +22,7 @@ build/
 dist/
 target/
 out/
+*.hsaco
 __pycache__/
 *.py[cod]
 .venv/

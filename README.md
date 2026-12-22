@@ -1,27 +1,69 @@
 # Qwen4Halo
 
-专为 **AMD Ryzen AI Max (Strix Halo)** 平台打造的 **Qwen4** 专用推理项目。
+专为 **AMD Ryzen AI Max (Strix Halo / Radeon 8060S, `gfx1151`, 128GB Unified Memory)** 打造的 **Qwen4-35B-A3B** 专用推理引擎。
 
-## 项目目标
+## 核心定位与设计目标
 
-面向 Strix Halo 独特的硬件架构（统一内存 / 大容量高带宽 LPDDR5X、RDNA 3.5 核显、XDNA 2 NPU 与 Zen 5 CPU），探索并实现针对 Qwen4 模型家族的高效本地推理方案。
+- **极致硬件契合**：面向 Windows + ROCm/HIP (`gfx1151`, RDNA 3.5, 40 CUs, 256-bit LPDDR5X 统一内存) 手写定制算子，充分释放带宽与 WMMA 矩阵算力。
+- **专模专用**：针对 `Qwen/Qwen4-35B-A3B` 的混合架构（30 层 Linear Attention + 10 层 Full Attention + Indexer 稀疏注意力 + 256 专家 Top-8 MoE + 4-stream Hyper-Connections + N-gram/PLE + MTP）深度定制，而非通用图执行器。
+- **全指标拉满**：
+  - **Decode 带宽利用率**：Fused Dequant-GEMV + Wave32 128-bit 宽加载 + **HIP Graph** 消除 Windows WDDM Launch 开销 + MTP 推测解码；
+  - **Prefill 吞吐**：RDNA 3.5 **WMMA (`16x16x16`)** Grouped MoE GEMM + FlashAttention；
+  - **超长上下文**：Paged KV Cache（仅 10 层 Full Attention 需要 KV Cache）+ Linear Attention FP32 Recurrent State + Indexer 稀疏注意力。
+- **纯文本先行，天然兼顾多模态**：第一阶段聚焦纯文本推理与 MTP，但在架构层从第一天预留 `InputEmbeddings` 统一入口、3D M-RoPE (`mrope_section: [11, 11, 10]`) 以及分段式权重容器，第二阶段无缝接入 27 层 Vision Tower。
 
-核心关注方向：
-- 充分利用 Strix Halo 大容量统一内存（Unified Memory），支持大参数量 Qwen4 模型及长上下文推理
-- 针对 RDNA 3.5 iGPU（及可选 CPU / NPU 协同）定制计算与访存优化
-- 围绕 Qwen4 模型结构与量化格式进行端到端专用优化
+## 技术栈
 
-## 技术栈与架构
+- **主机端语言**：Rust（Workspace 架构，零额外开销、强类型内存与资源管理）
+- **计算后端**：Windows ROCm 7.2 / HIP（Rust 通过 `libloading` 动态加载 `amdhip64*.dll`，不强依赖庞大的 rocBLAS/MIOpen）
+- **自定义 Kernel**：HIP C++（离线 `hipcc --genco --offload-arch=gfx1151` 编译为 `.hsaco` Code Object，由 Rust 运行时加载执行）
+- **权重格式与量化策略**（面向 128GB 统一内存，放弃 GGUF 约束）：
+  - **BF16 基准档**：直接零拷贝读取官方 `safetensors`，用于开发期逐层精度对齐；
+  - **`.q4halo` 自研分段格式**（按 Wave32 / WMMA 硬件布局离线预重排，启动 `mmap` 秒开）：
+    - **Q8 无损主力档**：敏感小层（Norm / Router / HC / Linear-Attn SSM / Indexer / MTP）FP16/FP32，其余全 Q8；
+    - **Q4 极速主力档**：仅 256 个 Routed MoE Experts 使用 Group-INT4 (`G=64`)，其余层保持 Q8/FP16/FP32；
+    - 独立分段存储 `text_core` / `ngram_ple` / `mtp` / `vision`（按需加载）。
 
-> 🚧 **规划中**：当前仓库刚完成初始化，具体推理后端、计算框架、编程语言与量化路线将在下一步确定并补充至本文档。
+## 工程目录结构
 
-## 开发状态
+```text
+Qwen4Halo/
+├── Cargo.toml                  # Rust workspace
+├── crates/
+│   ├── qwen4-weights/          # safetensors 零拷贝加载 + .q4halo 离线量化打包与读取
+│   ├── qwen4-hip/              # 动态加载 amdhip64 DLL、UMA 内存池、HIP Graph、.hsaco 加载
+│   ├── qwen4-core/             # Tensor/Buffer、Paged KV Cache、Linear-Attn State、Tokenizer、Sampler
+│   ├── qwen4-model/            # Qwen4-35B-A3B 专用前向引擎（含 3D M-RoPE & InputEmbeddings 视觉预留）
+│   └── qwen4-cli/              # CLI 推理、逐层精度校验、8060S 带宽/延迟 Benchmark
+└── kernels/                    # HIP C++ 自定义算子（编译为 gfx1151 .hsaco）
+    ├── common/                 # Wave32 工具、WMMA 封装、Group-Q4/Q8 解包
+    ├── bench/                  # 8060S 带宽与 WDDM Launch/Graph 延迟微基准算子
+    ├── gemv/                   # Decode 专用 Fused Dequant GEMV / MoE Top-8 GEMV
+    ├── gemm/                   # Prefill 专用 WMMA Grouped GEMM
+    ├── attention/              # Linear Attention (Gated DeltaNet + Conv1d)、Full Attention + Indexer、M-RoPE
+    └── elementwise/            # RMSNorm、Hyper-Connections (4-stream)、SwiGLU、Router TopK
+```
 
-- [x] 初始化 Git 仓库与基础文档
-- [ ] 确定技术栈与硬件加速后端方案
-- [ ] 搭建项目工程结构与基准测试框架
-- [ ] 实现 Qwen4 模型加载与基础推理
-- [ ] Strix Halo 专项性能优化
+## 开发路线图
+
+- [x] 初始化 Git 仓库与技术栈定型
+- [x] **M0 — 硬件摸底与底座**：搭建 Rust Workspace、`qwen4-hip` 动态绑定与 `gfx1151` `.hsaco` 编译管线；完成 8060S 实测摸底
+- [ ] **M1 — 权重与配置解析**：完成 `qwen4-weights`（直读 `Qwen4-35B-A3B` `safetensors` 与 `config.json`）及 Tokenizer 集成
+- [ ] **M2 — 纯文本 BF16 端到端跑通**：实现 30 层 Linear Attention + 10 层 Full Attention (含 M-RoPE & Indexer) + MoE + Hyper-Connections + N-gram/PLE，与官方实现逐层精度对齐
+- [ ] **M3 — `.q4halo` 混合精度量化与极限性能调优**：实现 Q8 / Group-Q4 离线打包、Fused MoE GEMV / WMMA Grouped GEMM、HIP Graph 全图捕获与 MTP 推测解码
+- [ ] **M4 — 第二阶段多模态扩展**：接入 27 层 Vision Tower 与 3D M-RoPE 图文推理
+
+## M0 实测硬件基线（Radeon 8060S + Windows ROCm 7.2）
+
+通过 `cargo run --release -p qwen4-cli -- bench` 在本机实测：
+
+| 指标 | 实测结果 | 架构意义 |
+| :--- | :--- | :--- |
+| GPU 架构与规模 | `gfx1151` · 20 WGPs (40 CUs) · Wave32 · 2900 MHz | 确认 RDNA 3.5 满血规格，`cooperativeLaunch = false`（不依赖 grid-wide sync） |
+| `hipMalloc` 只读带宽 (256 MB / 1 GB) | **222.23 / 216.36 GB/s**（Copy: ~190 GB/s） | 达到 256 GB/s 理论带宽的 ~87%，Decode 带宽上限极高 |
+| `HostMapped` UMA 只读带宽 (512 MB) | **219.53 GB/s** | 零拷贝统一内存与 `hipMalloc` **同速无衰减**，非常适合 N-gram/PLE 超大查表与免拷贝加载 |
+| WDDM Launch vs HIP Graph (200 kernels) | **1.74 µs** vs **1.71 µs** / kernel | ROCm 7.2 Windows 调度开销极低，整层 40 层前向调度开销仅亚毫秒级 |
+| 单次 `hipMalloc` 上限探测 | **72 GB OK**（总可用 76.79 GB） | Q8/Q4 权重与超长上下文 KV Cache 可轻松全量常驻 |
 
 ## License
 

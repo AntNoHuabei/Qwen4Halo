@@ -1,0 +1,478 @@
+pub mod ffi;
+
+use std::ffi::{CString, c_int, c_uint, c_void};
+use std::ptr;
+use std::sync::Arc;
+
+use ffi::*;
+pub use ffi::{HipError, Result};
+
+/// Embedded `gfx1151` benchmark code object compiled by `build.rs`.
+pub const BENCH_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bench_kernels.hsaco"));
+
+#[derive(Debug, Clone)]
+pub struct DeviceInfo {
+    pub ordinal: i32,
+    pub name: String,
+    pub arch_major: i32,
+    pub arch_minor: i32,
+    pub multiprocessor_count: i32,
+    pub warp_size: i32,
+    pub clock_khz: i32,
+    pub memory_clock_khz: i32,
+    pub l2_cache_bytes: i32,
+    pub shared_mem_per_block: i32,
+    pub is_integrated: bool,
+    pub can_map_host_memory: bool,
+    pub cooperative_launch: bool,
+    pub free_mem_bytes: usize,
+    pub total_mem_bytes: usize,
+}
+
+#[derive(Clone)]
+pub struct HipRuntime {
+    api: Arc<HipApi>,
+}
+
+impl HipRuntime {
+    pub fn init(device_ordinal: i32) -> Result<Self> {
+        let api = Arc::new(HipApi::load()?);
+        unsafe {
+            api.check("hipSetDevice", (api.hipSetDevice)(device_ordinal))?;
+        }
+        Ok(Self { api })
+    }
+
+    pub fn loaded_dll(&self) -> &str {
+        &self.api.loaded_path
+    }
+
+    pub fn device_count(&self) -> Result<i32> {
+        let mut count: c_int = 0;
+        unsafe {
+            self.api
+                .check("hipGetDeviceCount", (self.api.hipGetDeviceCount)(&mut count))?;
+        }
+        Ok(count)
+    }
+
+    fn attr(&self, attr: c_int, device: i32) -> Result<i32> {
+        let mut val: c_int = 0;
+        unsafe {
+            self.api.check(
+                "hipDeviceGetAttribute",
+                (self.api.hipDeviceGetAttribute)(&mut val, attr, device),
+            )?;
+        }
+        Ok(val)
+    }
+
+    pub fn mem_info(&self) -> Result<(usize, usize)> {
+        let mut free: usize = 0;
+        let mut total: usize = 0;
+        unsafe {
+            self.api
+                .check("hipMemGetInfo", (self.api.hipMemGetInfo)(&mut free, &mut total))?;
+        }
+        Ok((free, total))
+    }
+
+    pub fn device_info(&self, ordinal: i32) -> Result<DeviceInfo> {
+        let mut dev: hipDevice_t = 0;
+        let mut name_buf = [0u8; 256];
+        unsafe {
+            self.api
+                .check("hipDeviceGet", (self.api.hipDeviceGet)(&mut dev, ordinal))?;
+            self.api.check(
+                "hipDeviceGetName",
+                (self.api.hipDeviceGetName)(
+                    name_buf.as_mut_ptr() as *mut _,
+                    name_buf.len() as c_int,
+                    dev,
+                ),
+            )?;
+        }
+        let end = name_buf.iter().position(|&b| b == 0).unwrap_or(name_buf.len());
+        let name = String::from_utf8_lossy(&name_buf[..end]).into_owned();
+        let (free_mem_bytes, total_mem_bytes) = self.mem_info()?;
+
+        Ok(DeviceInfo {
+            ordinal,
+            name,
+            arch_major: self.attr(HIP_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, ordinal)?,
+            arch_minor: self.attr(HIP_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, ordinal)?,
+            multiprocessor_count: self.attr(HIP_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, ordinal)?,
+            warp_size: self.attr(HIP_DEVICE_ATTRIBUTE_WARP_SIZE, ordinal)?,
+            clock_khz: self.attr(HIP_DEVICE_ATTRIBUTE_CLOCK_RATE, ordinal)?,
+            memory_clock_khz: self.attr(HIP_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE, ordinal)?,
+            l2_cache_bytes: self.attr(HIP_DEVICE_ATTRIBUTE_L2_CACHE_SIZE, ordinal)?,
+            shared_mem_per_block: self.attr(HIP_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK, ordinal)?,
+            is_integrated: self.attr(HIP_DEVICE_ATTRIBUTE_INTEGRATED, ordinal)? != 0,
+            can_map_host_memory: self.attr(HIP_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY, ordinal)? != 0,
+            cooperative_launch: self.attr(HIP_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH, ordinal)? != 0,
+            free_mem_bytes,
+            total_mem_bytes,
+        })
+    }
+
+    pub fn device_synchronize(&self) -> Result<()> {
+        unsafe {
+            self.api
+                .check("hipDeviceSynchronize", (self.api.hipDeviceSynchronize)())
+        }
+    }
+
+    pub fn alloc_device(&self, bytes: usize) -> Result<DeviceBuffer> {
+        let mut ptr: *mut c_void = ptr::null_mut();
+        unsafe {
+            self.api
+                .check("hipMalloc", (self.api.hipMalloc)(&mut ptr, bytes))?;
+        }
+        Ok(DeviceBuffer {
+            api: self.api.clone(),
+            ptr,
+            len: bytes,
+        })
+    }
+
+    pub fn alloc_host_mapped(&self, bytes: usize, flags: u32) -> Result<HostMappedBuffer> {
+        let mut host_ptr: *mut c_void = ptr::null_mut();
+        let mut dev_ptr: *mut c_void = ptr::null_mut();
+        unsafe {
+            self.api.check(
+                "hipHostMalloc",
+                (self.api.hipHostMalloc)(&mut host_ptr, bytes, flags as c_uint),
+            )?;
+            if let Err(e) = self.api.check(
+                "hipHostGetDevicePointer",
+                (self.api.hipHostGetDevicePointer)(&mut dev_ptr, host_ptr, 0),
+            ) {
+                let _ = (self.api.hipHostFree)(host_ptr);
+                return Err(e);
+            }
+        }
+        Ok(HostMappedBuffer {
+            api: self.api.clone(),
+            host_ptr,
+            dev_ptr,
+            len: bytes,
+        })
+    }
+
+    pub fn create_stream(&self) -> Result<HipStream> {
+        let mut raw: hipStream_t = ptr::null_mut();
+        unsafe {
+            self.api
+                .check("hipStreamCreate", (self.api.hipStreamCreate)(&mut raw))?;
+        }
+        Ok(HipStream {
+            api: self.api.clone(),
+            raw,
+        })
+    }
+
+    pub fn create_event(&self) -> Result<HipEvent> {
+        let mut raw: hipEvent_t = ptr::null_mut();
+        unsafe {
+            self.api
+                .check("hipEventCreate", (self.api.hipEventCreate)(&mut raw))?;
+        }
+        Ok(HipEvent {
+            api: self.api.clone(),
+            raw,
+        })
+    }
+
+    pub fn load_module(&self, hsaco: &[u8]) -> Result<HipModule> {
+        let mut raw: hipModule_t = ptr::null_mut();
+        unsafe {
+            self.api.check(
+                "hipModuleLoadData",
+                (self.api.hipModuleLoadData)(&mut raw, hsaco.as_ptr() as *const c_void),
+            )?;
+        }
+        Ok(HipModule {
+            api: self.api.clone(),
+            raw,
+        })
+    }
+}
+
+pub struct DeviceBuffer {
+    api: Arc<HipApi>,
+    ptr: *mut c_void,
+    len: usize,
+}
+
+impl DeviceBuffer {
+    pub fn as_ptr(&self) -> *mut c_void {
+        self.ptr
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn zero(&self) -> Result<()> {
+        unsafe {
+            self.api
+                .check("hipMemset", (self.api.hipMemset)(self.ptr, 0, self.len))
+        }
+    }
+}
+
+impl Drop for DeviceBuffer {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                let _ = (self.api.hipFree)(self.ptr);
+            }
+        }
+    }
+}
+
+pub struct HostMappedBuffer {
+    api: Arc<HipApi>,
+    host_ptr: *mut c_void,
+    dev_ptr: *mut c_void,
+    len: usize,
+}
+
+impl HostMappedBuffer {
+    pub fn host_ptr(&self) -> *mut c_void {
+        self.host_ptr
+    }
+
+    pub fn device_ptr(&self) -> *mut c_void {
+        self.dev_ptr
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn zero(&self) {
+        unsafe {
+            std::ptr::write_bytes(self.host_ptr as *mut u8, 0, self.len);
+        }
+    }
+}
+
+impl Drop for HostMappedBuffer {
+    fn drop(&mut self) {
+        if !self.host_ptr.is_null() {
+            unsafe {
+                let _ = (self.api.hipHostFree)(self.host_ptr);
+            }
+        }
+    }
+}
+
+pub struct HipStream {
+    api: Arc<HipApi>,
+    raw: hipStream_t,
+}
+
+impl HipStream {
+    pub fn raw(&self) -> hipStream_t {
+        self.raw
+    }
+
+    pub fn synchronize(&self) -> Result<()> {
+        unsafe {
+            self.api
+                .check("hipStreamSynchronize", (self.api.hipStreamSynchronize)(self.raw))
+        }
+    }
+
+    pub fn record(&self, event: &HipEvent) -> Result<()> {
+        unsafe {
+            self.api
+                .check("hipEventRecord", (self.api.hipEventRecord)(event.raw, self.raw))
+        }
+    }
+
+    pub fn begin_capture(&self) -> Result<()> {
+        unsafe {
+            self.api.check(
+                "hipStreamBeginCapture",
+                (self.api.hipStreamBeginCapture)(self.raw, HIP_STREAM_CAPTURE_MODE_GLOBAL),
+            )
+        }
+    }
+
+    pub fn end_capture(&self) -> Result<HipGraphExec> {
+        let mut graph: hipGraph_t = ptr::null_mut();
+        let mut graph_exec: hipGraphExec_t = ptr::null_mut();
+        unsafe {
+            self.api.check(
+                "hipStreamEndCapture",
+                (self.api.hipStreamEndCapture)(self.raw, &mut graph),
+            )?;
+            let inst_res = self.api.check(
+                "hipGraphInstantiate",
+                (self.api.hipGraphInstantiate)(
+                    &mut graph_exec,
+                    graph,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    0,
+                ),
+            );
+            let _ = (self.api.hipGraphDestroy)(graph);
+            inst_res?;
+        }
+        Ok(HipGraphExec {
+            api: self.api.clone(),
+            raw: graph_exec,
+        })
+    }
+}
+
+impl Drop for HipStream {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe {
+                let _ = (self.api.hipStreamDestroy)(self.raw);
+            }
+        }
+    }
+}
+
+pub struct HipEvent {
+    api: Arc<HipApi>,
+    raw: hipEvent_t,
+}
+
+impl HipEvent {
+    pub fn synchronize(&self) -> Result<()> {
+        unsafe {
+            self.api
+                .check("hipEventSynchronize", (self.api.hipEventSynchronize)(self.raw))
+        }
+    }
+
+    pub fn elapsed_ms(&self, end: &HipEvent) -> Result<f32> {
+        let mut ms: f32 = 0.0;
+        unsafe {
+            self.api.check(
+                "hipEventElapsedTime",
+                (self.api.hipEventElapsedTime)(&mut ms, self.raw, end.raw),
+            )?;
+        }
+        Ok(ms)
+    }
+}
+
+impl Drop for HipEvent {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe {
+                let _ = (self.api.hipEventDestroy)(self.raw);
+            }
+        }
+    }
+}
+
+pub struct HipModule {
+    api: Arc<HipApi>,
+    raw: hipModule_t,
+}
+
+impl HipModule {
+    pub fn get_function(&self, name: &str) -> Result<HipFunction> {
+        let cname = CString::new(name).expect("kernel name must not contain NUL");
+        let mut func: hipFunction_t = ptr::null_mut();
+        unsafe {
+            self.api.check(
+                "hipModuleGetFunction",
+                (self.api.hipModuleGetFunction)(&mut func, self.raw, cname.as_ptr()),
+            )?;
+        }
+        Ok(HipFunction {
+            api: self.api.clone(),
+            raw: func,
+        })
+    }
+}
+
+impl Drop for HipModule {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe {
+                let _ = (self.api.hipModuleUnload)(self.raw);
+            }
+        }
+    }
+}
+
+pub struct HipFunction {
+    api: Arc<HipApi>,
+    raw: hipFunction_t,
+}
+
+impl HipFunction {
+    /// Launch kernel with raw argument pointer list (`kernelParams`).
+    ///
+    /// # Safety
+    /// Caller must ensure `params` match the kernel's exact ABI and remain valid until launch returns.
+    pub unsafe fn launch(
+        &self,
+        grid: [u32; 3],
+        block: [u32; 3],
+        shared_mem_bytes: u32,
+        stream: &HipStream,
+        params: &mut [*mut c_void],
+    ) -> Result<()> {
+        unsafe {
+            self.api.check(
+                "hipModuleLaunchKernel",
+                (self.api.hipModuleLaunchKernel)(
+                    self.raw,
+                    grid[0],
+                    grid[1],
+                    grid[2],
+                    block[0],
+                    block[1],
+                    block[2],
+                    shared_mem_bytes,
+                    stream.raw(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+            )
+        }
+    }
+}
+
+pub struct HipGraphExec {
+    api: Arc<HipApi>,
+    raw: hipGraphExec_t,
+}
+
+impl HipGraphExec {
+    pub fn launch(&self, stream: &HipStream) -> Result<()> {
+        unsafe {
+            self.api
+                .check("hipGraphLaunch", (self.api.hipGraphLaunch)(self.raw, stream.raw()))
+        }
+    }
+}
+
+impl Drop for HipGraphExec {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe {
+                let _ = (self.api.hipGraphExecDestroy)(self.raw);
+            }
+        }
+    }
+}

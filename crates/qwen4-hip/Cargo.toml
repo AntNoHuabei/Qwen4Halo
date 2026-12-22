@@ -1,0 +1,8 @@
+[package]
+name = "qwen4-hip"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+libloading.workspace = true
+thiserror.workspace = true

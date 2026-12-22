@@ -1,0 +1,11 @@
+[package]
+name = "qwen4-model"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+qwen4-core = { path = "../qwen4-core" }
+qwen4-hip = { path = "../qwen4-hip" }
+qwen4-weights = { path = "../qwen4-weights" }
+thiserror.workspace = true

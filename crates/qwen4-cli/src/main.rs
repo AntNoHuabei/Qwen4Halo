@@ -1,0 +1,300 @@
+use std::ffi::c_void;
+use std::time::Instant;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use qwen4_hip::ffi::{HIP_HOST_MALLOC_MAPPED, HIP_HOST_MALLOC_NON_COHERENT};
+use qwen4_hip::{BENCH_HSACO, HipRuntime};
+
+#[derive(Parser)]
+#[command(name = "qwen4-cli", about = "Qwen4Halo — Strix Halo specialized inference engine")]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Print Strix Halo GPU & ROCm/HIP runtime details
+    Info,
+    /// Run M0 hardware microbenchmarks (allocation limit, VRAM vs UMA bandwidth, HIP Graph latency)
+    Bench {
+        /// Skip probing large VRAM allocations (up to 64 GB)
+        #[arg(long)]
+        skip_alloc_probe: bool,
+    },
+}
+
+fn format_gb(bytes: usize) -> String {
+    format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+}
+
+fn cmd_info() -> Result<()> {
+    let rt = HipRuntime::init(0)?;
+    let count = rt.device_count()?;
+    let info = rt.device_info(0)?;
+
+    println!("=== Qwen4Halo HIP Runtime ===");
+    println!("Loaded DLL:            {}", rt.loaded_dll());
+    println!("Device Count:          {count}");
+    println!("Device #0:             {}", info.name);
+    println!("GCN/RDNA Arch:         gfx{}{}", info.arch_major, info.arch_minor);
+    println!("WGPs / CUs:            {} WGPs (~{} CUs)", info.multiprocessor_count, info.multiprocessor_count * 2);
+    println!("Warp Size:             {}", info.warp_size);
+    println!("GPU Clock:             {} MHz", info.clock_khz / 1000);
+    println!("L2 Cache:              {} KB", info.l2_cache_bytes / 1024);
+    println!("Shared Mem / Block:    {} KB", info.shared_mem_per_block / 1024);
+    println!("Integrated (UMA):      {}", info.is_integrated);
+    println!("Can Map Host Mem:      {}", info.can_map_host_memory);
+    println!("Cooperative Launch:    {}", info.cooperative_launch);
+    println!(
+        "HIP Global Mem:        {} free / {} total",
+        format_gb(info.free_mem_bytes),
+        format_gb(info.total_mem_bytes)
+    );
+    Ok(())
+}
+
+fn cmd_bench(skip_alloc_probe: bool) -> Result<()> {
+    let rt = HipRuntime::init(0)?;
+    let info = rt.device_info(0)?;
+    println!("=== Qwen4Halo M0 Hardware Benchmark ===");
+    println!(
+        "Device: {} (gfx{}{}, {} WGPs, {} total mem)",
+        info.name,
+        info.arch_major,
+        info.arch_minor,
+        info.multiprocessor_count,
+        format_gb(info.total_mem_bytes)
+    );
+    println!("DLL:    {}\n", rt.loaded_dll());
+
+    let module = rt.load_module(BENCH_HSACO)?;
+    let fn_copy = module.get_function("bench_copy_u4")?;
+    let fn_read = module.get_function("bench_read_u4")?;
+    let fn_noop = module.get_function("bench_noop")?;
+
+    let stream = rt.create_stream()?;
+    let ev_start = rt.create_event()?;
+    let ev_end = rt.create_event()?;
+
+    // 1. Bandwidth benchmarks (exceed 32 MB MALL/Infinity Cache to measure true LPDDR5X bandwidth)
+    println!("--- [1] Memory Bandwidth (128-bit uint4 vectorized, gfx1151) ---");
+    let block = [256u32, 1, 1];
+    let grid = [(info.multiprocessor_count as u32) * 32, 1, 1];
+    let sink = rt.alloc_device(64)?;
+    sink.zero()?;
+
+    for &size_mb in &[256usize, 1024usize] {
+        let bytes = size_mb * 1024 * 1024;
+        let num_u4 = (bytes / 16) as u64;
+        let iters = if size_mb <= 256 { 20 } else { 10 };
+
+        // 1a. VRAM (hipMalloc) Copy & Read
+        let src = rt.alloc_device(bytes)?;
+        let dst = rt.alloc_device(bytes)?;
+        src.zero()?;
+        dst.zero()?;
+        rt.device_synchronize()?;
+
+        let mut src_ptr = src.as_ptr();
+        let mut dst_ptr = dst.as_ptr();
+        let mut sink_ptr = sink.as_ptr();
+        let mut n = num_u4;
+
+        // Warmup
+        unsafe {
+            let mut params = [
+                &mut src_ptr as *mut _ as *mut c_void,
+                &mut dst_ptr as *mut _ as *mut c_void,
+                &mut n as *mut _ as *mut c_void,
+            ];
+            fn_copy.launch(grid, block, 0, &stream, &mut params)?;
+        }
+        stream.synchronize()?;
+
+        stream.record(&ev_start)?;
+        for _ in 0..iters {
+            unsafe {
+                let mut params = [
+                    &mut src_ptr as *mut _ as *mut c_void,
+                    &mut dst_ptr as *mut _ as *mut c_void,
+                    &mut n as *mut _ as *mut c_void,
+                ];
+                fn_copy.launch(grid, block, 0, &stream, &mut params)?;
+            }
+        }
+        stream.record(&ev_end)?;
+        ev_end.synchronize()?;
+        let copy_ms = ev_start.elapsed_ms(&ev_end)? as f64 / iters as f64;
+        let copy_gbs = (2.0 * bytes as f64) / (copy_ms * 1e-3) / 1e9;
+
+        // Read-only (Decode GEMV traffic profile)
+        unsafe {
+            let mut params = [
+                &mut src_ptr as *mut _ as *mut c_void,
+                &mut sink_ptr as *mut _ as *mut c_void,
+                &mut n as *mut _ as *mut c_void,
+            ];
+            fn_read.launch(grid, block, 0, &stream, &mut params)?;
+        }
+        stream.synchronize()?;
+
+        stream.record(&ev_start)?;
+        for _ in 0..iters {
+            unsafe {
+                let mut params = [
+                    &mut src_ptr as *mut _ as *mut c_void,
+                    &mut sink_ptr as *mut _ as *mut c_void,
+                    &mut n as *mut _ as *mut c_void,
+                ];
+                fn_read.launch(grid, block, 0, &stream, &mut params)?;
+            }
+        }
+        stream.record(&ev_end)?;
+        ev_end.synchronize()?;
+        let read_ms = ev_start.elapsed_ms(&ev_end)? as f64 / iters as f64;
+        let read_gbs = (bytes as f64) / (read_ms * 1e-3) / 1e9;
+
+        println!(
+            "  hipMalloc ({:>4} MB):  Copy (R+W) = {:6.2} GB/s ({:.2} ms) | Read-Only = {:6.2} GB/s ({:.2} ms)",
+            size_mb, copy_gbs, copy_ms, read_gbs, read_ms
+        );
+    }
+
+    // 1b. Host-Mapped UMA (hipHostMallocMapped | NonCoherent) Read-only 512 MB
+    {
+        let size_mb = 512usize;
+        let bytes = size_mb * 1024 * 1024;
+        let num_u4 = (bytes / 16) as u64;
+        let iters = 10;
+        match rt.alloc_host_mapped(bytes, HIP_HOST_MALLOC_MAPPED | HIP_HOST_MALLOC_NON_COHERENT) {
+            Ok(host_buf) => {
+                host_buf.zero();
+                let mut src_ptr = host_buf.device_ptr();
+                let mut sink_ptr = sink.as_ptr();
+                let mut n = num_u4;
+
+                unsafe {
+                    let mut params = [
+                        &mut src_ptr as *mut _ as *mut c_void,
+                        &mut sink_ptr as *mut _ as *mut c_void,
+                        &mut n as *mut _ as *mut c_void,
+                    ];
+                    fn_read.launch(grid, block, 0, &stream, &mut params)?;
+                }
+                stream.synchronize()?;
+
+                stream.record(&ev_start)?;
+                for _ in 0..iters {
+                    unsafe {
+                        let mut params = [
+                            &mut src_ptr as *mut _ as *mut c_void,
+                            &mut sink_ptr as *mut _ as *mut c_void,
+                            &mut n as *mut _ as *mut c_void,
+                        ];
+                        fn_read.launch(grid, block, 0, &stream, &mut params)?;
+                    }
+                }
+                stream.record(&ev_end)?;
+                ev_end.synchronize()?;
+                let read_ms = ev_start.elapsed_ms(&ev_end)? as f64 / iters as f64;
+                let read_gbs = (bytes as f64) / (read_ms * 1e-3) / 1e9;
+                println!(
+                    "  HostMapped ({:>3} MB):  Read-Only = {:6.2} GB/s ({:.2} ms)",
+                    size_mb, read_gbs, read_ms
+                );
+            }
+            Err(e) => {
+                println!("  HostMapped ({size_mb} MB):  FAILED ({e})");
+            }
+        }
+    }
+
+    // 2. WDDM Launch Overhead vs HIP Graph Replay
+    println!("\n--- [2] Windows WDDM Launch Overhead vs HIP Graph (200 kernels/step) ---");
+    let kernels_per_step = 200usize;
+    let steps = 50usize;
+    let mut sink_ptr = sink.as_ptr();
+
+    // Direct launch warmup
+    for _ in 0..10 {
+        unsafe {
+            let mut params = [&mut sink_ptr as *mut _ as *mut c_void];
+            fn_noop.launch([1, 1, 1], [32, 1, 1], 0, &stream, &mut params)?;
+        }
+    }
+    stream.synchronize()?;
+
+    let t0 = Instant::now();
+    for _ in 0..steps {
+        for _ in 0..kernels_per_step {
+            unsafe {
+                let mut params = [&mut sink_ptr as *mut _ as *mut c_void];
+                fn_noop.launch([1, 1, 1], [32, 1, 1], 0, &stream, &mut params)?;
+            }
+        }
+        stream.synchronize()?;
+    }
+    let direct_us_per_step = t0.elapsed().as_secs_f64() * 1e6 / steps as f64;
+    let direct_us_per_kernel = direct_us_per_step / kernels_per_step as f64;
+    println!(
+        "  Direct Launch:  {:8.1} us/step ({:.2} us/kernel)",
+        direct_us_per_step, direct_us_per_kernel
+    );
+
+    // HIP Graph capture & replay
+    stream.begin_capture()?;
+    for _ in 0..kernels_per_step {
+        unsafe {
+            let mut params = [&mut sink_ptr as *mut _ as *mut c_void];
+            fn_noop.launch([1, 1, 1], [32, 1, 1], 0, &stream, &mut params)?;
+        }
+    }
+    let graph_exec = stream.end_capture()?;
+    // Warmup
+    graph_exec.launch(&stream)?;
+    stream.synchronize()?;
+
+    let t1 = Instant::now();
+    for _ in 0..steps {
+        graph_exec.launch(&stream)?;
+        stream.synchronize()?;
+    }
+    let graph_us_per_step = t1.elapsed().as_secs_f64() * 1e6 / steps as f64;
+    let graph_us_per_kernel = graph_us_per_step / kernels_per_step as f64;
+    println!(
+        "  HIP Graph:      {:8.1} us/step ({:.2} us/kernel)  --> {:.2}x speedup",
+        graph_us_per_step,
+        graph_us_per_kernel,
+        direct_us_per_step / graph_us_per_step
+    );
+
+    // 3. Large allocation probe
+    if !skip_alloc_probe {
+        println!("\n--- [3] Single-Allocation VRAM Limit Probe (hipMalloc) ---");
+        for &gb in &[16usize, 32, 48, 64, 72] {
+            let bytes = gb * 1024 * 1024 * 1024;
+            match rt.alloc_device(bytes) {
+                Ok(buf) => {
+                    println!("  hipMalloc({:>2} GB): OK", gb);
+                    drop(buf);
+                }
+                Err(e) => {
+                    println!("  hipMalloc({:>2} GB): FAILED ({e})", gb);
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Info => cmd_info(),
+        Commands::Bench { skip_alloc_probe } => cmd_bench(skip_alloc_probe),
+    }
+}
