@@ -162,32 +162,53 @@ extern "C" __global__ void moe_topk_gate_up_swiglu_q4g64(
     float acc_g = 0.0f;
     float acc_u = 0.0f;
 
-    for (uint32_t i = lane; i < num_u4; i += 32u) {
-        uint4 wg = wg_u4[i];
-        uint4 wu = wu_u4[i];
-        float sg = sg_row[i >> 1];
-        float su = su_row[i >> 1];
+    if (num_u4 == 64u) {
+        // Fast path for Qwen4 hidden=2048: issue ALL 4 weight loads (wg0, wg1, wu0, wu1)
+        // upfront in parallel to completely hide 120ns DRAM latency!
+        uint32_t i0 = lane;
+        uint32_t i1 = lane + 32u;
+        uint4 wg0 = wg_u4[i0], wg1 = wg_u4[i1];
+        uint4 wu0 = wu_u4[i0], wu1 = wu_u4[i1];
+        float sg0 = sg_row[i0 >> 1], sg1 = sg_row[i1 >> 1];
+        float su0 = su_row[i0 >> 1], su1 = su_row[i1 >> 1];
 
-        float4 x0 = x_f4[i * 8u + 0u];
-        float4 x1 = x_f4[i * 8u + 1u];
-        float4 x2 = x_f4[i * 8u + 2u];
-        float4 x3 = x_f4[i * 8u + 3u];
-        float4 x4 = x_f4[i * 8u + 4u];
-        float4 x5 = x_f4[i * 8u + 5u];
-        float4 x6 = x_f4[i * 8u + 6u];
-        float4 x7 = x_f4[i * 8u + 7u];
+        {
+            float4 x0 = x_f4[i0 * 8u + 0u], x1 = x_f4[i0 * 8u + 1u];
+            float4 x2 = x_f4[i0 * 8u + 2u], x3 = x_f4[i0 * 8u + 3u];
+            float4 x4 = x_f4[i0 * 8u + 4u], x5 = x_f4[i0 * 8u + 5u];
+            float4 x6 = x_f4[i0 * 8u + 6u], x7 = x_f4[i0 * 8u + 7u];
+            acc_g = fmaf(dot_q4x8_f4x2(wg0.x, x0, x1) + dot_q4x8_f4x2(wg0.y, x2, x3)
+                       + dot_q4x8_f4x2(wg0.z, x4, x5) + dot_q4x8_f4x2(wg0.w, x6, x7), sg0, acc_g);
+            acc_u = fmaf(dot_q4x8_f4x2(wu0.x, x0, x1) + dot_q4x8_f4x2(wu0.y, x2, x3)
+                       + dot_q4x8_f4x2(wu0.z, x4, x5) + dot_q4x8_f4x2(wu0.w, x6, x7), su0, acc_u);
+        }
+        {
+            float4 x0 = x_f4[i1 * 8u + 0u], x1 = x_f4[i1 * 8u + 1u];
+            float4 x2 = x_f4[i1 * 8u + 2u], x3 = x_f4[i1 * 8u + 3u];
+            float4 x4 = x_f4[i1 * 8u + 4u], x5 = x_f4[i1 * 8u + 5u];
+            float4 x6 = x_f4[i1 * 8u + 6u], x7 = x_f4[i1 * 8u + 7u];
+            acc_g = fmaf(dot_q4x8_f4x2(wg1.x, x0, x1) + dot_q4x8_f4x2(wg1.y, x2, x3)
+                       + dot_q4x8_f4x2(wg1.z, x4, x5) + dot_q4x8_f4x2(wg1.w, x6, x7), sg1, acc_g);
+            acc_u = fmaf(dot_q4x8_f4x2(wu1.x, x0, x1) + dot_q4x8_f4x2(wu1.y, x2, x3)
+                       + dot_q4x8_f4x2(wu1.z, x4, x5) + dot_q4x8_f4x2(wu1.w, x6, x7), su1, acc_u);
+        }
+    } else {
+        for (uint32_t i = lane; i < num_u4; i += 32u) {
+            uint4 wg = wg_u4[i];
+            uint4 wu = wu_u4[i];
+            float sg = sg_row[i >> 1];
+            float su = su_row[i >> 1];
 
-        float sub_g = dot_q4x8_f4x2(wg.x, x0, x1)
-                    + dot_q4x8_f4x2(wg.y, x2, x3)
-                    + dot_q4x8_f4x2(wg.z, x4, x5)
-                    + dot_q4x8_f4x2(wg.w, x6, x7);
-        float sub_u = dot_q4x8_f4x2(wu.x, x0, x1)
-                    + dot_q4x8_f4x2(wu.y, x2, x3)
-                    + dot_q4x8_f4x2(wu.z, x4, x5)
-                    + dot_q4x8_f4x2(wu.w, x6, x7);
+            float4 x0 = x_f4[i * 8u + 0u], x1 = x_f4[i * 8u + 1u];
+            float4 x2 = x_f4[i * 8u + 2u], x3 = x_f4[i * 8u + 3u];
+            float4 x4 = x_f4[i * 8u + 4u], x5 = x_f4[i * 8u + 5u];
+            float4 x6 = x_f4[i * 8u + 6u], x7 = x_f4[i * 8u + 7u];
 
-        acc_g = fmaf(sub_g, sg, acc_g);
-        acc_u = fmaf(sub_u, su, acc_u);
+            acc_g = fmaf(dot_q4x8_f4x2(wg.x, x0, x1) + dot_q4x8_f4x2(wg.y, x2, x3)
+                       + dot_q4x8_f4x2(wg.z, x4, x5) + dot_q4x8_f4x2(wg.w, x6, x7), sg, acc_g);
+            acc_u = fmaf(dot_q4x8_f4x2(wu.x, x0, x1) + dot_q4x8_f4x2(wu.y, x2, x3)
+                       + dot_q4x8_f4x2(wu.z, x4, x5) + dot_q4x8_f4x2(wu.w, x6, x7), su, acc_u);
+        }
     }
 
     acc_g = wave_reduce_sum(acc_g);
@@ -236,27 +257,55 @@ extern "C" __global__ void moe_topk_down_accum_q4g64(
     uint32_t num_u4 = inter_dim >> 5; // For inter_dim=512, num_u4=16 -> 1 uint4/lane, 100% active!
 
     float total = 0.0f;
-    for (uint32_t slot = 0; slot < top_k; ++slot) {
-        int32_t expert = topk_idx[slot];
-        float router_w = topk_w[slot];
-        const uint4* w_u4 = reinterpret_cast<const uint4*>(
-            w_qs + (uint64_t)expert * exp_q_stride + (uint64_t)row * row_q_bytes
-        );
-        const float* s_row = w_scales + (uint64_t)expert * exp_s_stride + (uint64_t)row * row_s_elems;
-        const float4* h_f4 = reinterpret_cast<const float4*>(h + (uint64_t)slot * inter_dim);
-
-        float acc = 0.0f;
-        for (uint32_t i = sub_lane; i < num_u4; i += 16u) {
-            uint4 wv = w_u4[i];
-            float scale = s_row[i >> 1];
-            float sub = dot_q4x8_f4x2(wv.x, h_f4[i * 8u + 0u], h_f4[i * 8u + 1u])
-                      + dot_q4x8_f4x2(wv.y, h_f4[i * 8u + 2u], h_f4[i * 8u + 3u])
-                      + dot_q4x8_f4x2(wv.z, h_f4[i * 8u + 4u], h_f4[i * 8u + 5u])
-                      + dot_q4x8_f4x2(wv.w, h_f4[i * 8u + 6u], h_f4[i * 8u + 7u]);
-            acc = fmaf(sub, scale, acc);
+    if (num_u4 == 16u && top_k == 8u) {
+        // Ultra-fast Qwen4 path (inter_dim=512, top_k=8):
+        // 1) Issue ALL 8 experts' uint4 + scale loads in parallel to saturate memory controller!
+        // 2) Accumulate router_w * scale * sub BEFORE reducing -> 1 half_wave_reduce_sum instead of 8!
+        uint4 wv[8];
+        float rw_sc[8];
+        #pragma unroll
+        for (uint32_t slot = 0; slot < 8u; ++slot) {
+            int32_t expert = topk_idx[slot];
+            const uint4* w_u4 = reinterpret_cast<const uint4*>(
+                w_qs + (uint64_t)expert * exp_q_stride + (uint64_t)row * row_q_bytes
+            );
+            const float* s_row = w_scales + (uint64_t)expert * exp_s_stride + (uint64_t)row * row_s_elems;
+            wv[slot] = w_u4[sub_lane];
+            rw_sc[slot] = topk_w[slot] * s_row[sub_lane >> 1];
         }
-        acc = half_wave_reduce_sum(acc);
-        total = fmaf(router_w, acc, total);
+        #pragma unroll
+        for (uint32_t slot = 0; slot < 8u; ++slot) {
+            const float4* h_f4 = reinterpret_cast<const float4*>(h + (uint64_t)slot * inter_dim);
+            float sub = dot_q4x8_f4x2(wv[slot].x, h_f4[sub_lane * 8u + 0u], h_f4[sub_lane * 8u + 1u])
+                      + dot_q4x8_f4x2(wv[slot].y, h_f4[sub_lane * 8u + 2u], h_f4[sub_lane * 8u + 3u])
+                      + dot_q4x8_f4x2(wv[slot].z, h_f4[sub_lane * 8u + 4u], h_f4[sub_lane * 8u + 5u])
+                      + dot_q4x8_f4x2(wv[slot].w, h_f4[sub_lane * 8u + 6u], h_f4[sub_lane * 8u + 7u]);
+            total = fmaf(rw_sc[slot], sub, total);
+        }
+        total = half_wave_reduce_sum(total);
+    } else {
+        for (uint32_t slot = 0; slot < top_k; ++slot) {
+            int32_t expert = topk_idx[slot];
+            float router_w = topk_w[slot];
+            const uint4* w_u4 = reinterpret_cast<const uint4*>(
+                w_qs + (uint64_t)expert * exp_q_stride + (uint64_t)row * row_q_bytes
+            );
+            const float* s_row = w_scales + (uint64_t)expert * exp_s_stride + (uint64_t)row * row_s_elems;
+            const float4* h_f4 = reinterpret_cast<const float4*>(h + (uint64_t)slot * inter_dim);
+
+            float acc = 0.0f;
+            for (uint32_t i = sub_lane; i < num_u4; i += 16u) {
+                uint4 wv = w_u4[i];
+                float scale = s_row[i >> 1];
+                float sub = dot_q4x8_f4x2(wv.x, h_f4[i * 8u + 0u], h_f4[i * 8u + 1u])
+                          + dot_q4x8_f4x2(wv.y, h_f4[i * 8u + 2u], h_f4[i * 8u + 3u])
+                          + dot_q4x8_f4x2(wv.z, h_f4[i * 8u + 4u], h_f4[i * 8u + 5u])
+                          + dot_q4x8_f4x2(wv.w, h_f4[i * 8u + 6u], h_f4[i * 8u + 7u]);
+                acc = fmaf(sub, scale, acc);
+            }
+            total = fmaf(router_w, acc, total);
+        }
+        total = half_wave_reduce_sum(total);
     }
 
     if (sub_lane == 0u) {
@@ -466,14 +515,15 @@ extern "C" __global__ void shared_down_add_gated_q4g64_f32(
     }
 }
 
-// Fused Hyper-Connections Down [m_down=256, k=8192] + SiLU(v*inv_scale) AND Block-Inject [m_inj=4, k=8192]
-// in ONE launch! Eliminates 80 tiny 4-row block_inject launches per token & shares `x` in L2/MALL.
+// Fused Hyper-Connections Down [m_down=256, k=8192] (Q4_G64) + SiLU(v*inv_scale)
+// AND Block-Inject [m_inj=4, k=8192] (BF16) in ONE launch!
+// Eliminates ALL 80 tiny 4-row BF16 block_inject launches per token!
 // Grid: ((m_down + m_inj + 3) / 4, 1, 1), Block: (128, 1, 1).
 extern "C" __global__ void hc_down_inject_q4g64_f32(
     const uint8_t* __restrict__ wd_qs,
     const float* __restrict__ wd_scales,
-    const uint8_t* __restrict__ wi_qs,
-    const float* __restrict__ wi_scales,
+    const uint16_t* __restrict__ wi_bf16,
+    const float* __restrict__ _unused_wi_scales,
     const float* __restrict__ x,
     float* __restrict__ y_down,
     float* __restrict__ y_inj,
@@ -488,14 +538,32 @@ extern "C" __global__ void hc_down_inject_q4g64_f32(
     uint32_t idx = blockIdx.x * waves_per_block + wave_in_block;
     if (idx >= m_down + m_inj) return;
 
-    const bool is_inj = (idx >= m_down);
-    uint32_t row = is_inj ? (idx - m_down) : idx;
-    const uint4* w_u4 = reinterpret_cast<const uint4*>(
-        (is_inj ? wi_qs : wd_qs) + (uint64_t)row * (k >> 1)
-    );
-    const float* s_row = (is_inj ? wi_scales : wd_scales) + (uint64_t)row * (k >> 6);
     const float4* x_f4 = reinterpret_cast<const float4*>(x);
+    if (idx >= m_down) {
+        uint32_t row = idx - m_down;
+        const uint4* w_u4 = reinterpret_cast<const uint4*>(wi_bf16 + (uint64_t)row * k);
+        uint32_t k_u4 = k >> 3;
+        float acc = 0.0f;
+        for (uint32_t i = lane; i < k_u4; i += 32u) {
+            uint4 wp = w_u4[i];
+            float4 a0 = x_f4[i * 2u], a1 = x_f4[i * 2u + 1u];
+            acc = fmaf(__uint_as_float((wp.x & 0xFFFFu) << 16), a0.x, acc);
+            acc = fmaf(__uint_as_float(wp.x & 0xFFFF0000u),     a0.y, acc);
+            acc = fmaf(__uint_as_float((wp.y & 0xFFFFu) << 16), a0.z, acc);
+            acc = fmaf(__uint_as_float(wp.y & 0xFFFF0000u),     a0.w, acc);
+            acc = fmaf(__uint_as_float((wp.z & 0xFFFFu) << 16), a1.x, acc);
+            acc = fmaf(__uint_as_float(wp.z & 0xFFFF0000u),     a1.y, acc);
+            acc = fmaf(__uint_as_float((wp.w & 0xFFFFu) << 16), a1.z, acc);
+            acc = fmaf(__uint_as_float(wp.w & 0xFFFF0000u),     a1.w, acc);
+        }
+        acc = wave_reduce_sum(acc);
+        if (lane == 0u) y_inj[row] = acc;
+        return;
+    }
 
+    uint32_t row = idx;
+    const uint4* w_u4 = reinterpret_cast<const uint4*>(wd_qs + (uint64_t)row * (k >> 1));
+    const float* s_row = wd_scales + (uint64_t)row * (k >> 6);
     uint32_t num_u4 = k >> 5;
     float acc = 0.0f;
     for (uint32_t i = lane; i < num_u4; i += 32u) {
@@ -509,12 +577,8 @@ extern "C" __global__ void hc_down_inject_q4g64_f32(
     }
     acc = wave_reduce_sum(acc);
     if (lane == 0u) {
-        if (is_inj) {
-            y_inj[row] = acc;
-        } else {
-            float v = acc * inv_scale;
-            y_down[row] = v / (1.0f + expf(-v));
-        }
+        float v = acc * inv_scale;
+        y_down[row] = v / (1.0f + expf(-v));
     }
 }
 

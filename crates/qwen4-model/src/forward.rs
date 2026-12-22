@@ -1136,19 +1136,14 @@ impl Qwen4Model {
                     m: md,
                     k,
                 },
-                Some(GpuLinear::Q4G64 {
-                    qs: iq,
-                    scales: is,
-                    m: mi,
-                    ..
-                }),
+                Some(GpuLinear::Bf16 { w: wi, m: mi, .. }),
             ) => {
                 self.ops.hc_down_inject_q4g64_f32(
                     &self.stream,
                     dq,
                     ds,
-                    iq,
-                    is,
+                    wi,
+                    ds,
                     &self.hc_normed,
                     &self.hc_lowrank,
                     &self.hc_inj_logits,
@@ -2159,19 +2154,14 @@ impl Qwen4Model {
                     m: md,
                     k,
                 },
-                Some(GpuLinear::Q4G64 {
-                    qs: iq,
-                    scales: is,
-                    m: mi,
-                    ..
-                }),
+                Some(GpuLinear::Bf16 { w: wi, m: mi, .. }),
             ) => {
                 self.ops.hc_down_inject2_q4g64_f32(
                     &self.stream,
                     dq,
                     ds,
-                    iq,
-                    is,
+                    wi,
+                    ds,
                     &self.hc_normed2,
                     &self.hc_lowrank2,
                     &self.hc_inj_logits2,
@@ -2448,30 +2438,47 @@ impl Qwen4Model {
                         &self.lin_beta2,
                         tc.linear_num_value_heads as u32,
                     )?;
-                    self.ops.gated_deltanet_step2_spec_f32(
-                        &self.stream,
-                        &self.lin_conv_out2,
-                        &self.lin_decay2,
-                        &self.lin_beta2,
-                        &self.linear_states.ssm_states[*pool_idx],
-                        &self.linear_states.ssm_backups[*pool_idx],
-                        &self.lin_attn_out2,
-                        tc.linear_num_key_heads as u32,
-                        tc.linear_num_value_heads as u32,
-                        tc.linear_key_head_dim as u32,
-                        tc.linear_value_head_dim as u32,
-                        eps,
-                    )?;
-                    self.ops.rmsnorm_gated_sigmoid_f32_bf16w(
-                        &self.stream,
-                        &self.lin_attn_out2,
-                        &self.lin_z2,
-                        &w.norm,
-                        &self.lin_norm_out2,
-                        2 * tc.linear_num_value_heads as u32,
-                        tc.linear_value_head_dim as u32,
-                        eps,
-                    )?;
+                    if tc.linear_key_head_dim == 128 && tc.linear_value_head_dim == 128 {
+                        self.ops.gated_deltanet_rmsnorm_step2_spec_f32(
+                            &self.stream,
+                            &self.lin_conv_out2,
+                            &self.lin_decay2,
+                            &self.lin_beta2,
+                            &self.lin_z2,
+                            &w.norm,
+                            &self.linear_states.ssm_states[*pool_idx],
+                            &self.linear_states.ssm_backups[*pool_idx],
+                            &self.lin_norm_out2,
+                            tc.linear_num_key_heads as u32,
+                            tc.linear_num_value_heads as u32,
+                            eps,
+                        )?;
+                    } else {
+                        self.ops.gated_deltanet_step2_spec_f32(
+                            &self.stream,
+                            &self.lin_conv_out2,
+                            &self.lin_decay2,
+                            &self.lin_beta2,
+                            &self.linear_states.ssm_states[*pool_idx],
+                            &self.linear_states.ssm_backups[*pool_idx],
+                            &self.lin_attn_out2,
+                            tc.linear_num_key_heads as u32,
+                            tc.linear_num_value_heads as u32,
+                            tc.linear_key_head_dim as u32,
+                            tc.linear_value_head_dim as u32,
+                            eps,
+                        )?;
+                        self.ops.rmsnorm_gated_sigmoid_f32_bf16w(
+                            &self.stream,
+                            &self.lin_attn_out2,
+                            &self.lin_z2,
+                            &w.norm,
+                            &self.lin_norm_out2,
+                            2 * tc.linear_num_value_heads as u32,
+                            tc.linear_value_head_dim as u32,
+                            eps,
+                        )?;
+                    }
                     w.out_proj.matvec2(
                         &self.ops,
                         &self.stream,
@@ -3325,14 +3332,30 @@ impl Qwen4Model {
                         let conv_ch = (tc.linear_num_key_heads * tc.linear_key_head_dim * 2
                             + tc.linear_num_value_heads * tc.linear_value_head_dim)
                             as u32;
-                        w.in_proj_qkv
-                            .matvec(&self.ops, &self.stream, &self.block_in, &self.lin_qkv)?;
-                        w.in_proj_z
-                            .matvec(&self.ops, &self.stream, &self.block_in, &self.lin_z)?;
-                        w.in_proj_a
-                            .matvec(&self.ops, &self.stream, &self.block_in, &self.lin_a)?;
-                        w.in_proj_b
-                            .matvec(&self.ops, &self.stream, &self.block_in, &self.lin_b)?;
+                        if let (
+                            GpuLinear::Q4G64 { qs: qq, scales: qs, m: mq, k },
+                            GpuLinear::Q4G64 { qs: zq, scales: zs, m: mz, .. },
+                            GpuLinear::Q4G64 { qs: aq, scales: as_, m: ma, .. },
+                            GpuLinear::Q4G64 { qs: bq, scales: bs, m: mb, .. },
+                        ) = (&w.in_proj_qkv, &w.in_proj_z, &w.in_proj_a, &w.in_proj_b)
+                        {
+                            self.ops.lin_in_proj_qkvzab_q4g64_f32(
+                                &self.stream,
+                                qq, qs, zq, zs, aq, as_, bq, bs,
+                                &self.block_in,
+                                &self.lin_qkv, &self.lin_z, &self.lin_a, &self.lin_b,
+                                *mq, *mz, *ma, *mb, *k,
+                            )?;
+                        } else {
+                            w.in_proj_qkv
+                                .matvec(&self.ops, &self.stream, &self.block_in, &self.lin_qkv)?;
+                            w.in_proj_z
+                                .matvec(&self.ops, &self.stream, &self.block_in, &self.lin_z)?;
+                            w.in_proj_a
+                                .matvec(&self.ops, &self.stream, &self.block_in, &self.lin_a)?;
+                            w.in_proj_b
+                                .matvec(&self.ops, &self.stream, &self.block_in, &self.lin_b)?;
+                        }
                         self.ops.causal_conv1d_step_f32_bf16w(
                             &self.stream,
                             &self.lin_qkv,
@@ -3353,28 +3376,17 @@ impl Qwen4Model {
                             &self.lin_beta,
                             tc.linear_num_value_heads as u32,
                         )?;
-                        self.ops.gated_deltanet_step_packed_qkv_f32(
+                        self.ops.gated_deltanet_rmsnorm_step_f32(
                             &self.stream,
                             &self.lin_conv_out,
                             &self.lin_decay,
                             &self.lin_beta,
-                            &self.linear_states.ssm_states[*pool_idx],
-                            &self.lin_attn_out,
-                            tc.linear_num_key_heads as u32,
-                            tc.linear_num_value_heads as u32,
-                            tc.linear_key_head_dim as u32,
-                            tc.linear_value_head_dim as u32,
-                            true,
-                            eps,
-                        )?;
-                        self.ops.rmsnorm_gated_sigmoid_f32_bf16w(
-                            &self.stream,
-                            &self.lin_attn_out,
                             &self.lin_z,
                             &w.norm,
+                            &self.linear_states.ssm_states[*pool_idx],
                             &self.lin_norm_out,
+                            tc.linear_num_key_heads as u32,
                             tc.linear_num_value_heads as u32,
-                            tc.linear_value_head_dim as u32,
                             eps,
                         )?;
                         w.out_proj.matvec(

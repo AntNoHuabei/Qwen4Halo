@@ -81,6 +81,7 @@ pub struct Qwen4Kernels {
     fn_moe_down_accum2_q4: HipFunction,
     fn_causal_conv1d_step2_spec: HipFunction,
     fn_gated_deltanet_step2_spec: HipFunction,
+    fn_gated_deltanet_rmsnorm_step2_spec: HipFunction,
     fn_kv_append2_posptr: HipFunction,
     fn_gqa_decode_attn2_posptr: HipFunction,
     fn_argmax2: HipFunction,
@@ -216,6 +217,8 @@ impl Qwen4Kernels {
             mod_spec_attn2.get_function("causal_conv1d_step2_spec_f32_bf16w")?;
         let fn_gated_deltanet_step2_spec =
             mod_spec_attn2.get_function("gated_deltanet_step2_spec_f32")?;
+        let fn_gated_deltanet_rmsnorm_step2_spec =
+            mod_spec_attn2.get_function("gated_deltanet_rmsnorm_step2_spec_f32")?;
         let fn_kv_append2_posptr =
             mod_spec_attn2.get_function("kv_cache_append2_posptr_f32")?;
         let fn_gqa_decode_attn2_posptr =
@@ -343,6 +346,7 @@ impl Qwen4Kernels {
             fn_moe_down_accum2_q4,
             fn_causal_conv1d_step2_spec,
             fn_gated_deltanet_step2_spec,
+            fn_gated_deltanet_rmsnorm_step2_spec,
             fn_kv_append2_posptr,
             fn_gqa_decode_attn2_posptr,
             fn_argmax2,
@@ -1416,7 +1420,7 @@ impl Qwen4Kernels {
         ];
         unsafe {
             self.fn_hc_broadcast_inject
-                .launch([hidden.div_ceil(256), 1, 1], [256, 1, 1], 0, stream, &mut params)
+                .launch([hidden.div_ceil(64), 1, 1], [64, 1, 1], 0, stream, &mut params)
         }
     }
 
@@ -2540,8 +2544,8 @@ impl Qwen4Kernels {
         ];
         unsafe {
             self.fn_hc_broadcast_inject2.launch(
-                [hidden.div_ceil(256), 2, 1],
-                [256, 1, 1],
+                [hidden.div_ceil(64), 2, 1],
+                [64, 1, 1],
                 0,
                 stream,
                 &mut params,
@@ -3277,7 +3281,57 @@ impl Qwen4Kernels {
         unsafe {
             self.fn_gated_deltanet_rmsnorm_step.launch(
                 [num_v_heads, 1, 1],
-                [32, 1, 1],
+                [128, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    pub fn gated_deltanet_rmsnorm_step2_spec_f32(
+        &self,
+        stream: &HipStream,
+        mixed_qkv: &DeviceBuffer,
+        decay_all: &DeviceBuffer,
+        beta_all: &DeviceBuffer,
+        gate_z: &DeviceBuffer,
+        norm_w: &DeviceBuffer,
+        state_s: &DeviceBuffer,
+        state_backup: &DeviceBuffer,
+        out_normed: &DeviceBuffer,
+        num_k_heads: u32,
+        num_v_heads: u32,
+        eps: f32,
+    ) -> Result<()> {
+        let mut mp = mixed_qkv.as_ptr();
+        let mut dp = decay_all.as_ptr();
+        let mut bp = beta_all.as_ptr();
+        let mut zp = gate_z.as_ptr();
+        let mut wp = norm_w.as_ptr();
+        let mut sp = state_s.as_ptr();
+        let mut sbp = state_backup.as_ptr();
+        let mut op = out_normed.as_ptr();
+        let mut nkh = num_k_heads;
+        let mut nvh = num_v_heads;
+        let mut e = eps;
+        let mut params = [
+            &mut mp as *mut _ as *mut c_void,
+            &mut dp as *mut _ as *mut c_void,
+            &mut bp as *mut _ as *mut c_void,
+            &mut zp as *mut _ as *mut c_void,
+            &mut wp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut sbp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut nkh as *mut _ as *mut c_void,
+            &mut nvh as *mut _ as *mut c_void,
+            &mut e as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_gated_deltanet_rmsnorm_step2_spec.launch(
+                [num_v_heads, 1, 1],
+                [128, 1, 1],
                 0,
                 stream,
                 &mut params,

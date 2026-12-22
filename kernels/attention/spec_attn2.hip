@@ -169,6 +169,106 @@ extern "C" __global__ void gated_deltanet_step2_spec_f32(
     out_all[val_dim + (uint64_t)vh * v_dim + j] = out1;
 }
 
+// High-Occupancy 128-thread Batch-2 Gated DeltaNet FP32 recurrent update with:
+//   1) Zero-overhead snapshot of S_after_0 into `state_backup`
+//   2) Fused 128-dim Sigmoid-Gated RMSNorm directly inside the kernel (eliminates 30 rmsnorm launches!)
+// Grid: (num_v_heads, 1, 1), Block: (128, 1, 1).
+extern "C" __global__ void gated_deltanet_rmsnorm_step2_spec_f32(
+    const float* __restrict__ mixed_qkv,   // [2, 2*key_dim + value_dim]
+    const float* __restrict__ decay_all,   // [2, num_v_heads]
+    const float* __restrict__ beta_all,    // [2, num_v_heads]
+    const float* __restrict__ gate_z,      // [2, num_v_heads, 128]
+    const uint16_t* __restrict__ norm_w,   // [128] BF16
+    float* __restrict__ state_s,           // [num_v_heads, 128, 128]
+    float* __restrict__ state_backup,      // [num_v_heads, 128, 128]
+    float* __restrict__ out_normed,        // [2, num_v_heads, 128]
+    uint32_t num_k_heads,
+    uint32_t num_v_heads,
+    float eps
+) {
+    uint32_t vh = blockIdx.x;
+    uint32_t j = threadIdx.x; // 0..127
+    uint32_t lane = j & 31u;
+    uint32_t wave = j >> 5;
+    if (vh >= num_v_heads || num_k_heads == 0u) return;
+
+    uint32_t kh = vh / (num_v_heads / num_k_heads);
+    uint64_t key_dim = (uint64_t)num_k_heads * 128u;
+    uint64_t val_dim = (uint64_t)num_v_heads * 128u;
+    uint64_t qkv_stride = key_dim * 2u + val_dim;
+
+    __shared__ float s_q0[128], s_k0[128], s_q1[128], s_k1[128];
+    __shared__ float s_w0[4], s_w1[4], s_w2[4], s_w3[4];
+
+    float q0 = mixed_qkv[(uint64_t)kh * 128u + j];
+    float k0 = mixed_qkv[key_dim + (uint64_t)kh * 128u + j];
+    float q1 = mixed_qkv[qkv_stride + (uint64_t)kh * 128u + j];
+    float k1 = mixed_qkv[qkv_stride + key_dim + (uint64_t)kh * 128u + j];
+
+    float r0 = wave_reduce_sum(q0 * q0);
+    float r1 = wave_reduce_sum(k0 * k0);
+    float r2 = wave_reduce_sum(q1 * q1);
+    float r3 = wave_reduce_sum(k1 * k1);
+    if (lane == 0u) { s_w0[wave] = r0; s_w1[wave] = r1; s_w2[wave] = r2; s_w3[wave] = r3; }
+    __syncthreads();
+
+    float q_scale = rsqrtf(128.0f);
+    s_q0[j] = q0 * rsqrtf(s_w0[0] + s_w0[1] + s_w0[2] + s_w0[3] + eps) * q_scale;
+    s_k0[j] = k0 * rsqrtf(s_w1[0] + s_w1[1] + s_w1[2] + s_w1[3] + eps);
+    s_q1[j] = q1 * rsqrtf(s_w2[0] + s_w2[1] + s_w2[2] + s_w2[3] + eps) * q_scale;
+    s_k1[j] = k1 * rsqrtf(s_w3[0] + s_w3[1] + s_w3[2] + s_w3[3] + eps);
+    __syncthreads();
+
+    float d0 = decay_all[vh], b0 = beta_all[vh];
+    float d1 = decay_all[num_v_heads + vh], b1 = beta_all[num_v_heads + vh];
+    float v0 = mixed_qkv[key_dim * 2u + (uint64_t)vh * 128u + j];
+    float v1 = mixed_qkv[qkv_stride + key_dim * 2u + (uint64_t)vh * 128u + j];
+
+    float* s_head = state_s + (uint64_t)vh * 128u * 128u;
+    float* b_head = state_backup + (uint64_t)vh * 128u * 128u;
+
+    float vp0 = 0.0f;
+    #pragma unroll 4
+    for (uint32_t i = 0; i < 128u; ++i) {
+        vp0 = fmaf(s_head[i * 128u + j] * d0, s_k0[i], vp0);
+    }
+    float delta0 = b0 * (v0 - vp0);
+
+    float out0 = 0.0f, vp1 = 0.0f;
+    #pragma unroll 4
+    for (uint32_t i = 0; i < 128u; ++i) {
+        uint32_t idx = i * 128u + j;
+        float s_mid = fmaf(s_k0[i], delta0, s_head[idx] * d0);
+        b_head[idx] = s_mid;
+        out0 = fmaf(s_mid, s_q0[i], out0);
+        vp1 = fmaf(s_mid * d1, s_k1[i], vp1);
+    }
+    float delta1 = b1 * (v1 - vp1);
+
+    float out1 = 0.0f;
+    #pragma unroll 4
+    for (uint32_t i = 0; i < 128u; ++i) {
+        uint32_t idx = i * 128u + j;
+        float s_fin = fmaf(s_k1[i], delta1, b_head[idx] * d1);
+        s_head[idx] = s_fin;
+        out1 = fmaf(s_fin, s_q1[i], out1);
+    }
+
+    // Fused RMSNorm + BF16 weight + sigmoid(z) for both tokens!
+    float sq0 = wave_reduce_sum(out0 * out0);
+    float sq1 = wave_reduce_sum(out1 * out1);
+    if (lane == 0u) { s_w0[wave] = sq0; s_w1[wave] = sq1; }
+    __syncthreads();
+    float irms0 = rsqrtf((s_w0[0] + s_w0[1] + s_w0[2] + s_w0[3]) * (1.0f / 128.0f) + eps);
+    float irms1 = rsqrtf((s_w1[0] + s_w1[1] + s_w1[2] + s_w1[3]) * (1.0f / 128.0f) + eps);
+    float nw = bf16_to_f32(norm_w[j]);
+    float z0 = gate_z[(uint64_t)vh * 128u + j];
+    float z1 = gate_z[val_dim + (uint64_t)vh * 128u + j];
+
+    out_normed[(uint64_t)vh * 128u + j] = out0 * irms0 * nw * sigmoid_f32(z0);
+    out_normed[val_dim + (uint64_t)vh * 128u + j] = out1 * irms1 * nw * sigmoid_f32(z1);
+}
+
 // Batch-2 causal KV append at pos and pos+1 (reads pos from pos_ptr[0]).
 extern "C" __global__ void kv_cache_append2_posptr_f32(
     const float* __restrict__ k_new, // [2, kv_dim]
