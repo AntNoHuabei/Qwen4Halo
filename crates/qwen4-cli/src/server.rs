@@ -344,6 +344,7 @@ fn write_cors_preflight(stream: &mut TcpStream) -> Result<()> {
 struct HttpRequest {
     method: String,
     path: String,
+    query: String,
     content_type: String,
     body: Vec<u8>,
 }
@@ -358,7 +359,9 @@ fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>> {
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let raw_path = parts.next().unwrap_or("/");
-    let path = raw_path.split('?').next().unwrap_or("/").to_string();
+    let (path_part, query_part) = raw_path.split_once('?').unwrap_or((raw_path, ""));
+    let path = path_part.to_string();
+    let query = query_part.to_string();
 
     let mut content_length = 0usize;
     let mut content_type = String::new();
@@ -385,9 +388,22 @@ fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>> {
     Ok(Some(HttpRequest {
         method,
         path,
+        query,
         content_type,
         body,
     }))
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+            && !v.is_empty()
+        {
+            return Some(v.to_string());
+        }
+    }
+    None
 }
 
 /// Extract audio file bytes and optional `language` field from OpenAI `multipart/form-data`
@@ -499,7 +515,10 @@ fn handle_client(
                     &json!({"error": {"message": "ASR engine not loaded (pass --asr-dir <SenseVoice dir>)", "type": "service_unavailable"}}),
                 );
             };
-            let (audio_bytes, language) = extract_audio_upload(&req.content_type, &req.body);
+            let (audio_bytes, mut language) = extract_audio_upload(&req.content_type, &req.body);
+            if language.is_none() {
+                language = query_param(&req.query, "language");
+            }
             if audio_bytes.is_empty() {
                 return write_json_response(
                     &mut stream,
@@ -510,8 +529,10 @@ fn handle_client(
             match asr_engine.transcribe_wav(&audio_bytes, language.as_deref(), true) {
                 Ok(res) => {
                     println!(
-                        "[POST /v1/audio/transcriptions] {:.2}s audio -> {:.1}ms ({}) | lang={} emo={} | {:?}",
+                        "[POST /v1/audio/transcriptions] {:.2}s audio (peak={:.3} rms={:.4}) -> {:.1}ms ({}) | lang={} emo={} | {:?}",
                         res.audio_duration_s,
+                        res.peak,
+                        res.rms,
                         res.inference_ms,
                         res.provider,
                         res.language,
@@ -527,6 +548,8 @@ fn handle_client(
                             "emotion": res.emotion,
                             "event": res.event,
                             "duration": res.audio_duration_s,
+                            "peak": res.peak,
+                            "rms": res.rms,
                             "inference_ms": res.inference_ms,
                             "provider": res.provider
                         }),

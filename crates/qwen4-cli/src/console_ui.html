@@ -28,7 +28,12 @@
   footer { background:var(--panel); border-top:1px solid var(--border); padding:10px 18px; }
   .composer { max-width:1180px; margin:0 auto; display:flex; flex-direction:column; gap:8px; }
   .controls { display:flex; gap:8px; align-items:center; font-size:12px; color:var(--muted); flex-wrap:wrap; }
-  .controls input[type=number] { width:68px; background:#0b0f17; border:1px solid var(--border); color:var(--text); border-radius:6px; padding:3px 6px; }
+  .controls input[type=number], .controls select { background:#0b0f17; border:1px solid var(--border); color:var(--text); border-radius:6px; padding:3px 6px; font-size:12px; }
+  .controls input[type=number] { width:68px; }
+  .mic-meter { width:64px; height:8px; background:#0b0f17; border:1px solid var(--border); border-radius:999px; overflow:hidden; display:inline-block; vertical-align:middle; }
+  .mic-meter > i { display:block; height:100%; width:0%; background:var(--ok); transition:width 60ms linear; }
+  #asrBar { display:flex; align-items:center; gap:10px; font-size:12px; color:var(--accent2); min-height:18px; flex-wrap:wrap; }
+  #asrAudio { height:24px; max-width:220px; display:none; }
   .row { display:flex; gap:8px; align-items:flex-end; }
   textarea { flex:1; background:#0b0f17; border:1px solid var(--border); color:var(--text); border-radius:10px; padding:10px 12px; font:inherit; resize:none; min-height:44px; max-height:150px; }
   button { background:var(--accent); color:#04101d; border:none; border-radius:10px; padding:9px 14px; font-weight:700; cursor:pointer; font-size:13px; }
@@ -67,13 +72,22 @@
 <footer>
   <div class="composer">
     <div id="imgPreview"><img id="thumb" /><span id="imgName"></span><button class="sec" onclick="clearImg()">移除</button></div>
-    <div id="asrStatus"></div>
+    <div id="asrBar"><span id="asrStatus"></span><audio id="asrAudio" controls></audio></div>
     <div class="controls">
       <label>Temp <input id="temp" type="number" step="0.1" min="0" max="2" value="0.0" /></label>
       <label>MaxTok <input id="maxTok" type="number" min="16" max="8192" value="512" /></label>
       <label><input id="thinking" type="checkbox" /> Thinking</label>
       <label class="sec" style="padding:5px 10px;border-radius:10px;cursor:pointer;">上传图片<input id="fileIn" type="file" accept="image/*" style="display:none" onchange="onFile(event)" /></label>
       <button class="sec" id="micBtn" onclick="toggleMic()">语音输入</button>
+      <span class="mic-meter" title="实时麦克风音量"><i id="micLevel"></i></span>
+      <select id="micSelect" title="选择麦克风设备" style="max-width:170px;"><option value="">默认麦克风</option></select>
+      <select id="asrLang" title="语音识别语言">
+        <option value="zh" selected>中文</option>
+        <option value="auto">自动</option>
+        <option value="en">English</option>
+        <option value="yue">粤语</option>
+      </select>
+      <label><input id="asrAutoSend" type="checkbox" checked /> 识别后发送</label>
       <button class="sec" id="screenBtn" onclick="startLiveStream('screen')">共享屏幕</button>
       <button class="sec" id="camBtn" onclick="startLiveStream('camera')">开启摄像头</button>
       <button class="sec" onclick="resetChat()">清空对话</button>
@@ -181,12 +195,44 @@ function stopLiveStream() {
   document.getElementById('camBtn').classList.remove('live-on');
 }
 
+async function refreshMicDevices() {
+  if (!navigator.mediaDevices?.enumerateDevices) return;
+  try {
+    const devs = await navigator.mediaDevices.enumerateDevices();
+    const sel = document.getElementById('micSelect');
+    const cur = sel.value;
+    const mics = devs.filter(d => d.kind === 'audioinput');
+    sel.innerHTML = '<option value="">默认麦克风</option>';
+    for (const m of mics) {
+      const opt = document.createElement('option');
+      opt.value = m.deviceId;
+      opt.textContent = m.label || ('麦克风 ' + (sel.options.length));
+      sel.appendChild(opt);
+    }
+    if (cur) sel.value = cur;
+  } catch {}
+}
+refreshMicDevices();
+
 function encodeWav16k(chunks, srcRate) {
   let total = 0; for (const c of chunks) total += c.length;
   const merged = new Float32Array(total);
   let off = 0; for (const c of chunks) { merged.set(c, off); off += c.length; }
   const ratio = srcRate / 16000;
-  const outLen = Math.max(1, Math.round(total / ratio));
+  const outLen = Math.max(1, Math.floor(total / ratio));
+  const resampled = new Float32Array(outLen);
+  let peak = 0;
+  // Anti-aliased boxcar downsampling (48kHz -> 16kHz averages every 3 samples instead of aliasing!)
+  for (let i = 0; i < outLen; i++) {
+    const s0 = Math.floor(i * ratio);
+    const s1 = Math.min(total, Math.max(s0 + 1, Math.floor((i + 1) * ratio)));
+    let acc = 0;
+    for (let k = s0; k < s1; k++) acc += merged[k];
+    const v = acc / (s1 - s0);
+    resampled[i] = v;
+    const av = Math.abs(v);
+    if (av > peak) peak = av;
+  }
   const buf = new ArrayBuffer(44 + outLen * 2);
   const v = new DataView(buf);
   const ws = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
@@ -196,47 +242,83 @@ function encodeWav16k(chunks, srcRate) {
   v.setUint16(32, 2, true); v.setUint16(34, 16, true);
   ws(36, 'data'); v.setUint32(40, outLen * 2, true);
   for (let i = 0; i < outLen; i++) {
-    const idx = Math.min(total - 1, Math.floor(i * ratio));
-    const s = Math.max(-1, Math.min(1, merged[idx]));
+    const s = Math.max(-1, Math.min(1, resampled[i]));
     v.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
   }
-  return new Blob([buf], { type: 'audio/wav' });
+  return { blob: new Blob([buf], { type: 'audio/wav' }), peak };
 }
 
 async function toggleMic() {
   const btn = document.getElementById('micBtn');
+  const lvlEl = document.getElementById('micLevel');
+  const audioEl = document.getElementById('asrAudio');
   if (!isRecording) {
     try {
-      micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const devId = document.getElementById('micSelect').value;
+      const audioConstraints = {
+        channelCount: 1,
+        echoCancellation: false,
+        noiseSuppression: true,
+        autoGainControl: true
+      };
+      if (devId) audioConstraints.deviceId = { exact: devId };
+      micStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+      refreshMicDevices();
+      const trackLabel = micStream.getAudioTracks()[0]?.label || '默认麦克风';
       audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      await audioCtx.resume();
       const src = audioCtx.createMediaStreamSource(micStream);
       micNode = audioCtx.createScriptProcessor(4096, 1, 1);
+      const silentGain = audioCtx.createGain();
+      silentGain.gain.value = 0;
       pcmChunks = [];
-      micNode.onaudioprocess = e => pcmChunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
-      src.connect(micNode); micNode.connect(audioCtx.destination);
+      micNode.onaudioprocess = e => {
+        const ch0 = e.inputBuffer.getChannelData(0);
+        const copy = new Float32Array(ch0);
+        pcmChunks.push(copy);
+        let sum = 0;
+        for (let i = 0; i < copy.length; i++) sum += copy[i] * copy[i];
+        const rms = Math.sqrt(sum / copy.length);
+        lvlEl.style.width = Math.min(100, Math.round(rms * 400)) + '%';
+      };
+      src.connect(micNode);
+      micNode.connect(silentGain);
+      silentGain.connect(audioCtx.destination);
       isRecording = true;
+      audioEl.style.display = 'none';
       btn.textContent = '停止并识别'; btn.classList.add('rec');
-      asrStatusEl.textContent = '正在录音... 再次点击结束并通过本地 SenseVoice 识别';
+      asrStatusEl.textContent = `正在录音 (${trackLabel} · ${audioCtx.sampleRate}Hz)... 说话时观察右侧绿色音量条`;
     } catch (e) { asrStatusEl.textContent = '麦克风权限失败: ' + e.message; }
   } else {
     isRecording = false;
+    lvlEl.style.width = '0%';
     btn.textContent = '语音输入'; btn.classList.remove('rec');
     const rate = audioCtx ? audioCtx.sampleRate : 16000;
     if (micNode) micNode.disconnect();
     if (micStream) micStream.getTracks().forEach(t => t.stop());
     if (audioCtx) audioCtx.close();
-    const wavBlob = encodeWav16k(pcmChunks, rate);
-    asrStatusEl.textContent = 'SenseVoice 本地识别中...';
+    const { blob: wavBlob, peak } = encodeWav16k(pcmChunks, rate);
+    audioEl.src = URL.createObjectURL(wavBlob);
+    audioEl.style.display = 'inline-block';
+    if (peak < 0.005) {
+      asrStatusEl.textContent = `未检测到有效声音 (peak=${peak.toFixed(4)})，请在右侧下拉框切换正确的麦克风设备后重试。`;
+      return;
+    }
+    const lang = document.getElementById('asrLang').value || 'auto';
+    asrStatusEl.textContent = `SenseVoice 本地识别中 (peak=${peak.toFixed(2)})...`;
     try {
-      const r = await fetch('/v1/audio/transcriptions', {
+      const r = await fetch(`/v1/audio/transcriptions?language=${encodeURIComponent(lang)}`, {
         method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: wavBlob
       });
       const d = await r.json();
       if (d.error) { asrStatusEl.textContent = 'ASR 错误: ' + d.error.message; return; }
-      asrStatusEl.textContent = `ASR ${d.inference_ms.toFixed(0)}ms (${d.provider} · ${d.language}/${d.emotion}): ${d.text}`;
-      if (d.text && d.text.trim()) {
-        inputEl.value = d.text.trim();
-        await send();
+      const txt = (d.text || '').trim();
+      asrStatusEl.textContent = `ASR ${d.inference_ms.toFixed(0)}ms (peak=${(d.peak||0).toFixed(2)} · ${d.language}/${d.emotion}): ${txt || '[无有效语音]'}`;
+      if (txt && !/^[.,。，!?！？]+$/.test(txt)) {
+        inputEl.value = txt;
+        if (document.getElementById('asrAutoSend').checked) {
+          await send();
+        }
       }
     } catch (e) { asrStatusEl.textContent = 'ASR 请求失败: ' + e.message; }
   }

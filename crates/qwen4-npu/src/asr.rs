@@ -23,6 +23,8 @@ pub struct AsrTranscription {
     pub emotion: String,
     pub event: String,
     pub audio_duration_s: f64,
+    pub peak: f32,
+    pub rms: f32,
     pub inference_ms: f64,
     pub provider: String,
 }
@@ -197,21 +199,42 @@ impl NpuAsrEngine {
         use_itn: bool,
     ) -> Result<AsrTranscription> {
         let audio_duration_s = samples.len() as f64 / 16000.0;
+        let peak = samples.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+        let rms = if samples.is_empty() {
+            0.0
+        } else {
+            (samples.iter().map(|&x| x * x).sum::<f32>() / samples.len() as f32).sqrt()
+        };
         let trimmed = trim_silence(samples, 16000);
-        if trimmed.len() < 400 {
+        if trimmed.len() < 400 || peak < 0.003 {
             return Ok(AsrTranscription {
                 text: String::new(),
                 language: language.unwrap_or("auto").to_string(),
                 emotion: "NEUTRAL".to_string(),
-                event: "Speech".to_string(),
+                event: "NOSPEECH".to_string(),
                 audio_duration_s,
+                peak,
+                rms,
                 inference_ms: 0.0,
                 provider: self.provider.clone(),
             });
         }
 
+        // Gently boost quiet laptop/headset microphones so log-mel energy aligns with SenseVoice CMVN
+        let normalized: Vec<f32>;
+        let active_samples: &[f32] = if peak < 0.35 {
+            let gain = (0.6 / peak).min(12.0);
+            normalized = trimmed
+                .iter()
+                .map(|&x| (x * gain).clamp(-1.0, 1.0))
+                .collect();
+            &normalized
+        } else {
+            trimmed
+        };
+
         let t0 = Instant::now();
-        let fbank = compute_kaldi_fbank_80(trimmed, &self.hamming_window, &self.mel_filters);
+        let fbank = compute_kaldi_fbank_80(active_samples, &self.hamming_window, &self.mel_filters);
         let (mut lfr, t_lfr) = apply_lfr_cmvn(
             &fbank,
             self.lfr_m,
@@ -224,8 +247,10 @@ impl NpuAsrEngine {
                 text: String::new(),
                 language: language.unwrap_or("auto").to_string(),
                 emotion: "NEUTRAL".to_string(),
-                event: "Speech".to_string(),
+                event: "NOSPEECH".to_string(),
                 audio_duration_s,
+                peak,
+                rms,
                 inference_ms: t0.elapsed().as_secs_f64() * 1e3,
                 provider: self.provider.clone(),
             });
@@ -309,12 +334,21 @@ impl NpuAsrEngine {
         self.rt.api.release_value(out_val);
 
         let (text, detected_lang, emotion, event) = decode_res?;
+        let text = if detected_lang.eq_ignore_ascii_case("nospeech")
+            || event.eq_ignore_ascii_case("NOSPEECH")
+        {
+            String::new()
+        } else {
+            text
+        };
         Ok(AsrTranscription {
             text,
             language: detected_lang,
             emotion,
             event,
             audio_duration_s,
+            peak,
+            rms,
             inference_ms: t0.elapsed().as_secs_f64() * 1e3,
             provider: self.provider.clone(),
         })
@@ -478,7 +512,8 @@ fn resample_linear(samples: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
     out
 }
 
-/// Lightweight energy-based VAD trim (keeps 150 ms padding around active speech).
+/// Lightweight energy-based VAD trim (requires >=2 consecutive active 20 ms frames so
+/// single mouse clicks don't bypass silence detection; keeps 150 ms padding around speech).
 fn trim_silence(samples: &[f32], sample_rate: usize) -> &[f32] {
     let win = sample_rate / 50; // 20 ms
     if samples.len() <= win * 4 {
@@ -488,14 +523,20 @@ fn trim_silence(samples: &[f32], sample_rate: usize) -> &[f32] {
     let pad = (sample_rate * 15) / 100; // 150 ms
     let mut first_active = None;
     let mut last_active = 0usize;
+    let mut streak = 0usize;
     let mut off = 0usize;
     while off + win <= samples.len() {
         let rms = (samples[off..off + win].iter().map(|&x| x * x).sum::<f32>() / win as f32).sqrt();
         if rms > thresh {
-            if first_active.is_none() {
-                first_active = Some(off);
+            streak += 1;
+            if streak >= 2 {
+                if first_active.is_none() {
+                    first_active = Some(off.saturating_sub(win));
+                }
+                last_active = off + win;
             }
-            last_active = off + win;
+        } else {
+            streak = 0;
         }
         off += win;
     }
