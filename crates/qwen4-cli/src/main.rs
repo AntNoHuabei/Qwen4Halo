@@ -143,8 +143,8 @@ enum Commands {
         /// Disable 1-layer MTP speculative decoding (enabled by default when temperature=0)
         #[arg(long)]
         no_mtp: bool,
-        /// Number of chained MTP draft tokens per verify step (1 = Batch-2, 2 = Batch-3)
-        #[arg(long, default_value_t = 1)]
+        /// Number of chained MTP draft tokens per verify step (0 = Adaptive K=1/K=2, 1 = Batch-2, 2 = Batch-3)
+        #[arg(long, default_value_t = 0)]
         mtp_steps: usize,
     },
     /// Start an OpenAI-compatible HTTP/SSE API server (`/v1/chat/completions`, `/v1/models`, `/health`)
@@ -170,8 +170,8 @@ enum Commands {
         /// Disable 1-layer MTP speculative decoding (enabled by default when temperature=0)
         #[arg(long)]
         no_mtp: bool,
-        /// Number of chained MTP draft tokens per verify step (1 = Batch-2, 2 = Batch-3)
-        #[arg(long, default_value_t = 1)]
+        /// Number of chained MTP draft tokens per verify step (0 = Adaptive K=1/K=2, 1 = Batch-2, 2 = Batch-3)
+        #[arg(long, default_value_t = 0)]
         mtp_steps: usize,
     },
 }
@@ -1185,7 +1185,11 @@ fn main() -> Result<()> {
                 t_load.elapsed().as_secs_f64(),
                 max_seq_len,
                 if use_mtp {
-                    if mtp_steps >= 2 { "ON (K=2)" } else { "ON (K=1)" }
+                    match mtp_steps {
+                        0 => "ON (Adaptive K=1/K=2)",
+                        1 => "ON (K=1)",
+                        _ => "ON (K=2)",
+                    }
                 } else {
                     "OFF"
                 }

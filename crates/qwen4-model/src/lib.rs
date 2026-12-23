@@ -10,5 +10,5 @@ pub mod forward;
 pub mod vision;
 
 pub use engine::{DecodeScratchpad, ModelInput, Qwen4RuntimeState};
-pub use forward::Qwen4Model;
+pub use forward::{ModelStateCheckpoint, Qwen4Model};
 pub use vision::{EncodedImage, Qwen4VisionEncoder, RgbImage};

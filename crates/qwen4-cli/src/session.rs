@@ -1,11 +1,15 @@
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::Result;
 use qwen4_core::{Qwen4Tokenizer, Sampler, SamplerConfig};
-use qwen4_model::{EncodedImage, Qwen4Model, RgbImage};
+use qwen4_model::{EncodedImage, ModelStateCheckpoint, Qwen4Model, RgbImage};
 
 pub const DEFAULT_MAX_IMAGE_PIXELS: usize = 512 * 512;
+const DEFAULT_MAX_CHECKPOINTS: usize = 16;
+const DEFAULT_MAX_CHECKPOINT_BYTES: usize = 2 * 1024 * 1024 * 1024; // 2 GB out of 128 GB UMA
+const MAX_ASSISTANT_TOKEN_CACHE: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct ChatMessage {
@@ -44,11 +48,15 @@ impl Default for GenerationParams {
 pub struct GenerationStats {
     pub prompt_tokens: usize,
     pub cached_prefix_tokens: usize,
+    pub checkpoint_restored: bool,
+    pub checkpoint_restore_ms: f64,
     pub completion_tokens: usize,
     pub prefill_s: f64,
     pub decode_s: f64,
     pub mtp_hits: usize,
     pub mtp_total: usize,
+    pub mtp_k1_steps: usize,
+    pub mtp_k2_steps: usize,
     pub finish_reason: String,
 }
 
@@ -128,10 +136,22 @@ impl StreamingUtf8Decoder {
 /// Tokenize OpenAI-style messages into Qwen4 ChatML token IDs segment-by-segment so that
 /// BPE never merges tokens across the `</think>\n` -> `assistant reply` boundary (e.g. `\n` + `\n`
 /// merging into `\n\n`), guaranteeing 100% multi-turn KV/SSM/MTP prefix cache hits!
+/// When `assistant_token_cache` is supplied, previously generated assistant replies reuse their
+/// exact original token IDs (preventing BPE re-merge drift like `"他"+"家" -> "他家"`).
+#[allow(dead_code)]
 pub fn encode_chatml_tokens(
     tokenizer: &Qwen4Tokenizer,
     messages: &[ChatMessage],
     enable_thinking: bool,
+) -> Vec<u32> {
+    encode_chatml_tokens_cached(tokenizer, messages, enable_thinking, None)
+}
+
+pub fn encode_chatml_tokens_cached(
+    tokenizer: &Qwen4Tokenizer,
+    messages: &[ChatMessage],
+    enable_thinking: bool,
+    assistant_token_cache: Option<&VecDeque<(String, Vec<u32>)>>,
 ) -> Vec<u32> {
     let mut ids = Vec::new();
     for msg in messages {
@@ -144,7 +164,22 @@ pub fn encode_chatml_tokens(
         }
         ids.extend_from_slice(&tokenizer.encode(&header, true));
         if !msg.content.is_empty() {
-            ids.extend_from_slice(&tokenizer.encode(&msg.content, true));
+            let cached = if msg.role == "assistant" {
+                assistant_token_cache.and_then(|cache| {
+                    cache
+                        .iter()
+                        .rev()
+                        .find(|(txt, _)| txt == &msg.content)
+                        .map(|(_, toks)| toks.as_slice())
+                })
+            } else {
+                None
+            };
+            if let Some(exact_toks) = cached {
+                ids.extend_from_slice(exact_toks);
+            } else {
+                ids.extend_from_slice(&tokenizer.encode(&msg.content, true));
+            }
         }
         ids.extend_from_slice(&tokenizer.encode("<|im_end|>\n", true));
     }
@@ -183,14 +218,122 @@ pub fn format_chatml(messages: &[ChatMessage], enable_thinking: bool) -> String 
     out
 }
 
+/// LRU host-RAM pool of hybrid SSM+KV checkpoints for multi-session switching,
+/// out-of-band title requests, regeneration, and BPE-drift rollback.
+struct CheckpointEntry {
+    tokens: Vec<u32>,
+    checkpoint: ModelStateCheckpoint,
+    bytes: usize,
+    last_used: u64,
+}
+
+pub struct CheckpointPool {
+    entries: Vec<CheckpointEntry>,
+    max_entries: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+    clock: u64,
+}
+
+impl CheckpointPool {
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            max_entries,
+            max_bytes,
+            total_bytes: 0,
+            clock: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    #[allow(dead_code)]
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+
+    fn contains_exact(&self, tokens: &[u32]) -> bool {
+        self.entries.iter().any(|e| e.tokens.as_slice() == tokens)
+    }
+
+    fn insert(&mut self, tokens: Vec<u32>, checkpoint: ModelStateCheckpoint) {
+        if tokens.is_empty() {
+            return;
+        }
+        self.clock += 1;
+        let tick = self.clock;
+        if let Some(existing) = self.entries.iter_mut().find(|e| e.tokens == tokens) {
+            existing.last_used = tick;
+            return;
+        }
+        let bytes = checkpoint.total_bytes();
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.max_entries
+                || self.total_bytes + bytes > self.max_bytes)
+        {
+            if let Some((lru_idx, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used)
+            {
+                let removed = self.entries.swap_remove(lru_idx);
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            } else {
+                break;
+            }
+        }
+        self.total_bytes += bytes;
+        self.entries.push(CheckpointEntry {
+            tokens,
+            checkpoint,
+            bytes,
+            last_used: tick,
+        });
+    }
+
+    /// Find index of the longest checkpoint whose token sequence is a strict prefix of `prompt_ids`.
+    fn find_longest_prefix(&mut self, prompt_ids: &[u32]) -> Option<usize> {
+        let best_idx = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                !e.tokens.is_empty()
+                    && e.tokens.len() < prompt_ids.len()
+                    && prompt_ids.starts_with(&e.tokens)
+            })
+            .max_by_key(|(_, e)| e.tokens.len())
+            .map(|(idx, _)| idx);
+        if let Some(idx) = best_idx {
+            self.clock += 1;
+            self.entries[idx].last_used = self.clock;
+        }
+        best_idx
+    }
+}
+
 /// Stateful inference session wrapping `Qwen4Model` + `Qwen4Tokenizer` with automatic
-/// multi-turn KV/recurrent-state prefix reuse and `--mtp` speculative streaming.
+/// multi-turn KV/recurrent-state prefix reuse, multi-session RAM checkpoint pool,
+/// exact assistant token-ID cache, and adaptive `--mtp` speculative streaming.
 pub struct ChatSession {
     pub model: Qwen4Model,
     pub tokenizer: Qwen4Tokenizer,
     pub model_dir: PathBuf,
     /// Exact sequence of token IDs currently committed inside `model` (`cached_tokens.len() == model.seq_pos`).
     cached_tokens: Vec<u32>,
+    /// Multi-session hybrid SSM+KV checkpoint pool in host RAM (~2 GB budget).
+    pub checkpoints: CheckpointPool,
+    /// Exact generated assistant text -> token IDs cache to prevent BPE re-merge drift.
+    assistant_token_cache: VecDeque<(String, Vec<u32>)>,
 }
 
 impl ChatSession {
@@ -200,6 +343,8 @@ impl ChatSession {
             tokenizer,
             model_dir,
             cached_tokens: Vec::new(),
+            checkpoints: CheckpointPool::new(DEFAULT_MAX_CHECKPOINTS, DEFAULT_MAX_CHECKPOINT_BYTES),
+            assistant_token_cache: VecDeque::with_capacity(MAX_ASSISTANT_TOKEN_CACHE),
         }
     }
 
@@ -211,6 +356,18 @@ impl ChatSession {
 
     pub fn cached_len(&self) -> usize {
         self.cached_tokens.len()
+    }
+
+    fn snapshot_live_state_if_worthwhile(&mut self) {
+        if self.cached_tokens.len() < 16
+            || self.cached_tokens.len() != self.model.seq_pos
+            || self.checkpoints.contains_exact(&self.cached_tokens)
+        {
+            return;
+        }
+        if let Ok(ckpt) = self.model.capture_checkpoint() {
+            self.checkpoints.insert(self.cached_tokens.clone(), ckpt);
+        }
     }
 
     /// Generate a completion for `messages` (text-only or multimodal with images),
@@ -235,6 +392,8 @@ impl ChatSession {
         let mut logits = Vec::new();
         let prompt_len: usize;
         let cached_prefix_tokens: usize;
+        let mut checkpoint_restored = false;
+        let mut checkpoint_restore_ms = 0.0f64;
 
         if has_images {
             // Phase 2 Multimodal Prefill: Vision Tower encoding + 3D M-RoPE
@@ -445,8 +604,12 @@ impl ChatSession {
             // Do not reuse prefix cache across multimodal sessions
             self.cached_tokens.clear();
         } else {
-            let prompt_ids =
-                encode_chatml_tokens(&self.tokenizer, messages, params.enable_thinking);
+            let prompt_ids = encode_chatml_tokens_cached(
+                &self.tokenizer,
+                messages,
+                params.enable_thinking,
+                Some(&self.assistant_token_cache),
+            );
             if prompt_ids.is_empty() {
                 return Ok((
                     String::new(),
@@ -457,36 +620,55 @@ impl ChatSession {
                 ));
             }
 
-            // Check if we can reuse the existing KV + LinearAttn + PLE + MTP prefix state
-            let common_prefix = prompt_ids
-                .iter()
-                .zip(self.cached_tokens.iter())
-                .take_while(|(a, b)| a == b)
-                .count();
-            let can_reuse = !self.cached_tokens.is_empty()
+            // 1. Check fast-path live GPU state reuse (zero copy)
+            let live_hit = !self.cached_tokens.is_empty()
                 && prompt_ids.len() > self.cached_tokens.len()
-                && common_prefix == self.cached_tokens.len();
+                && prompt_ids.starts_with(&self.cached_tokens);
 
-            let start_idx = if can_reuse {
+            let start_idx = if live_hit {
                 self.cached_tokens.len()
             } else {
-                if !self.cached_tokens.is_empty() {
-                    let cached_tok = self.cached_tokens.get(common_prefix).copied();
-                    let new_tok = prompt_ids.get(common_prefix).copied();
-                    let cached_s = cached_tok
-                        .map(|t| String::from_utf8_lossy(&self.tokenizer.decode_bytes(&[t])).into_owned())
-                        .unwrap_or_default();
-                    let new_s = new_tok
-                        .map(|t| String::from_utf8_lossy(&self.tokenizer.decode_bytes(&[t])).into_owned())
-                        .unwrap_or_default();
+                // Save current live conversation into the RAM checkpoint pool before switching/resetting!
+                self.snapshot_live_state_if_worthwhile();
+
+                // 2. Search the multi-session RAM checkpoint pool for the longest matching strict prefix
+                if let Some(best_idx) = self.checkpoints.find_longest_prefix(&prompt_ids) {
+                    let t_rest = Instant::now();
+                    let restored_tokens = self.checkpoints.entries[best_idx].tokens.clone();
+                    self.model
+                        .restore_checkpoint(&self.checkpoints.entries[best_idx].checkpoint)?;
+                    self.cached_tokens = restored_tokens;
+                    checkpoint_restored = true;
+                    checkpoint_restore_ms = t_rest.elapsed().as_secs_f64() * 1e3;
+                    let idx = self.cached_tokens.len();
+                    if use_mtp_spec && idx > 0 {
+                        self.model.mtp_fill_kv_only(prompt_ids[idx], idx - 1)?;
+                    }
                     println!(
-                        "  [prefix-cache miss] matched={common_prefix}/{} (new_len={}) | diff@{common_prefix}: cached={cached_tok:?}({cached_s:?}) vs new={new_tok:?}({new_s:?})",
-                        self.cached_tokens.len(),
-                        prompt_ids.len()
+                        "  [checkpoint-hit] restored {idx}/{} tokens in {:.2}ms (pool={} slots, {:.0} MB)",
+                        prompt_ids.len(),
+                        checkpoint_restore_ms,
+                        self.checkpoints.len(),
+                        self.checkpoints.total_bytes() as f64 / (1024.0 * 1024.0)
                     );
+                    idx
+                } else {
+                    if !self.cached_tokens.is_empty() {
+                        let common_prefix = prompt_ids
+                            .iter()
+                            .zip(self.cached_tokens.iter())
+                            .take_while(|(a, b)| a == b)
+                            .count();
+                        println!(
+                            "  [prefix-cache miss] matched={common_prefix}/{} (new_len={}) -> saved live state to pool ({} slots)",
+                            self.cached_tokens.len(),
+                            prompt_ids.len(),
+                            self.checkpoints.len()
+                        );
+                    }
+                    self.reset()?;
+                    0
                 }
-                self.reset()?;
-                0
             };
 
             if prompt_ids.len() >= max_seq {
@@ -499,6 +681,7 @@ impl ChatSession {
 
             prompt_len = prompt_ids.len();
             cached_prefix_tokens = start_idx;
+            let new_prefill_tokens = prompt_ids.len().saturating_sub(start_idx);
 
             if start_idx + 1 < prompt_ids.len() {
                 let prefill_slice = &prompt_ids[start_idx..prompt_ids.len() - 1];
@@ -509,6 +692,10 @@ impl ChatSession {
                 };
                 self.model.forward_prefill_tokens(prefill_slice, mtp_next)?;
                 self.cached_tokens.extend_from_slice(prefill_slice);
+                // Snapshot pre-decode state after a sizable prefill so Regenerate / Edit restores in <2 ms!
+                if new_prefill_tokens >= 64 {
+                    self.snapshot_live_state_if_worthwhile();
+                }
             }
             if let Some(&last_tok) = prompt_ids.last() {
                 if params.temperature <= 0.0 {
@@ -539,6 +726,8 @@ impl ChatSession {
         let mut utf8 = StreamingUtf8Decoder::new();
         let mut mtp_hits = 0usize;
         let mut mtp_total = 0usize;
+        let mut mtp_k1_steps = 0usize;
+        let mut mtp_k2_steps = 0usize;
         let mut finish_reason = "length".to_string();
 
         let t_decode = Instant::now();
@@ -574,7 +763,14 @@ impl ChatSession {
             Ok(true)
         };
 
-        if use_mtp_spec && params.mtp_steps >= 2 {
+        if use_mtp_spec {
+            // Context-Adaptive MTP (mtp_steps == 0): dynamically upshift K=1 -> K=2 on high-acceptance
+            // spans (code/JSON/structured text) and downshift K=2 -> K=1 on creative/casual chat.
+            let adaptive_mtp = params.mtp_steps == 0;
+            let mut active_k: usize = if adaptive_mtp { 1 } else { params.mtp_steps.clamp(1, 2) };
+            let mut recent_d1: VecDeque<bool> = VecDeque::with_capacity(8);
+            let mut recent_d2: VecDeque<bool> = VecDeque::with_capacity(8);
+
             while generated_ids.len() < max_gen {
                 if next_tok == self.tokenizer.eos_id || next_tok == self.tokenizer.pad_id {
                     finish_reason = "stop".to_string();
@@ -593,69 +789,148 @@ impl ChatSession {
                 if generated_ids.len() >= max_gen {
                     break;
                 }
-                if generated_ids.len() + 2 >= max_gen || self.model.seq_pos + 3 >= max_seq {
-                    let next = self.model.forward_token_greedy(next_tok)?;
-                    self.cached_tokens.push(next_tok);
-                    next_tok = next;
-                    continue;
-                }
 
-                let mtp_pos = self.model.seq_pos - 1;
-                let d1 = self.model.mtp_draft_token(next_tok, mtp_pos)?.unwrap();
-                let d2 = self.model.mtp_draft_token_chained(d1, mtp_pos + 1)?.unwrap();
-                let (v0, v1, v2) = self.model.forward_verify3_greedy(next_tok, d1, d2)?;
-                mtp_total += 1;
-                let accepted_drafts = if v0 == d1 {
-                    if v1 == d2 { 2 } else { 1 }
-                } else {
-                    0
-                };
-                mtp_hits += accepted_drafts;
-                self.model.commit_verify3_step(accepted_drafts, d1, d2)?;
-                self.cached_tokens.push(next_tok);
-
-                match accepted_drafts {
-                    2 => {
-                        self.cached_tokens.push(d1);
-                        self.cached_tokens.push(d2);
-                        if d1 == self.tokenizer.eos_id || d1 == self.tokenizer.pad_id {
-                            finish_reason = "stop".to_string();
-                            break;
-                        }
-                        if !emit_token(
-                            d1,
-                            &self.tokenizer,
-                            &mut utf8,
-                            &mut full_text,
-                            &mut generated_ids,
-                            &mut finish_reason,
-                        )? {
-                            break;
-                        }
-                        if d2 == self.tokenizer.eos_id || d2 == self.tokenizer.pad_id {
-                            finish_reason = "stop".to_string();
-                            break;
-                        }
-                        if !emit_token(
-                            d2,
-                            &self.tokenizer,
-                            &mut utf8,
-                            &mut full_text,
-                            &mut generated_ids,
-                            &mut finish_reason,
-                        )? {
-                            break;
-                        }
-                        next_tok = v2;
+                if active_k >= 2 {
+                    if generated_ids.len() + 2 >= max_gen || self.model.seq_pos + 3 >= max_seq {
+                        let next = self.model.forward_token_greedy(next_tok)?;
+                        self.cached_tokens.push(next_tok);
+                        next_tok = next;
+                        continue;
                     }
-                    1 => {
-                        self.cached_tokens.push(d1);
-                        if d1 == self.tokenizer.eos_id || d1 == self.tokenizer.pad_id {
+
+                    let mtp_pos = self.model.seq_pos - 1;
+                    let d1 = self.model.mtp_draft_token(next_tok, mtp_pos)?.unwrap();
+                    let d2 = self.model.mtp_draft_token_chained(d1, mtp_pos + 1)?.unwrap();
+                    let (v0, v1, v2) = self.model.forward_verify3_greedy(next_tok, d1, d2)?;
+                    mtp_total += 1;
+                    mtp_k2_steps += 1;
+                    let accepted_drafts = if v0 == d1 {
+                        if v1 == d2 { 2 } else { 1 }
+                    } else {
+                        0
+                    };
+                    mtp_hits += accepted_drafts;
+                    self.model.commit_verify3_step(accepted_drafts, d1, d2)?;
+                    self.cached_tokens.push(next_tok);
+
+                    if adaptive_mtp {
+                        if recent_d1.len() == 8 {
+                            recent_d1.pop_front();
+                        }
+                        recent_d1.push_back(accepted_drafts >= 1);
+                        if recent_d2.len() == 8 {
+                            recent_d2.pop_front();
+                        }
+                        recent_d2.push_back(accepted_drafts == 2);
+                        if recent_d1.len() >= 6 {
+                            let d1_rate = recent_d1.iter().filter(|&&b| b).count() as f64
+                                / recent_d1.len() as f64;
+                            let d2_rate = recent_d2.iter().filter(|&&b| b).count() as f64
+                                / recent_d2.len().max(1) as f64;
+                            if d1_rate < 0.65 || (recent_d2.len() >= 4 && d2_rate < 0.45) {
+                                active_k = 1;
+                                recent_d2.clear();
+                            }
+                        }
+                    }
+
+                    match accepted_drafts {
+                        2 => {
+                            self.cached_tokens.push(d1);
+                            self.cached_tokens.push(d2);
+                            if d1 == self.tokenizer.eos_id || d1 == self.tokenizer.pad_id {
+                                finish_reason = "stop".to_string();
+                                break;
+                            }
+                            if !emit_token(
+                                d1,
+                                &self.tokenizer,
+                                &mut utf8,
+                                &mut full_text,
+                                &mut generated_ids,
+                                &mut finish_reason,
+                            )? {
+                                break;
+                            }
+                            if d2 == self.tokenizer.eos_id || d2 == self.tokenizer.pad_id {
+                                finish_reason = "stop".to_string();
+                                break;
+                            }
+                            if !emit_token(
+                                d2,
+                                &self.tokenizer,
+                                &mut utf8,
+                                &mut full_text,
+                                &mut generated_ids,
+                                &mut finish_reason,
+                            )? {
+                                break;
+                            }
+                            next_tok = v2;
+                        }
+                        1 => {
+                            self.cached_tokens.push(d1);
+                            if d1 == self.tokenizer.eos_id || d1 == self.tokenizer.pad_id {
+                                finish_reason = "stop".to_string();
+                                break;
+                            }
+                            if !emit_token(
+                                d1,
+                                &self.tokenizer,
+                                &mut utf8,
+                                &mut full_text,
+                                &mut generated_ids,
+                                &mut finish_reason,
+                            )? {
+                                break;
+                            }
+                            next_tok = v1;
+                        }
+                        _ => {
+                            next_tok = v0;
+                        }
+                    }
+                } else {
+                    if generated_ids.len() + 1 == max_gen || self.model.seq_pos + 2 >= max_seq {
+                        let next = self.model.forward_token_greedy(next_tok)?;
+                        self.cached_tokens.push(next_tok);
+                        next_tok = next;
+                        continue;
+                    }
+
+                    let mtp_pos = self.model.seq_pos - 1;
+                    let draft = self.model.mtp_draft_token(next_tok, mtp_pos)?.unwrap();
+                    let (v0, v1) = self.model.forward_verify2_greedy(next_tok, draft)?;
+                    mtp_total += 1;
+                    mtp_k1_steps += 1;
+                    let accepted = v0 == draft;
+                    self.model.commit_verify2_step(accepted, draft)?;
+                    self.cached_tokens.push(next_tok);
+
+                    if adaptive_mtp {
+                        if recent_d1.len() == 8 {
+                            recent_d1.pop_front();
+                        }
+                        recent_d1.push_back(accepted);
+                        if recent_d1.len() >= 6 {
+                            let d1_rate = recent_d1.iter().filter(|&&b| b).count() as f64
+                                / recent_d1.len() as f64;
+                            if d1_rate >= 0.78 {
+                                active_k = 2;
+                                recent_d2.clear();
+                            }
+                        }
+                    }
+
+                    if accepted {
+                        self.cached_tokens.push(draft);
+                        mtp_hits += 1;
+                        if draft == self.tokenizer.eos_id || draft == self.tokenizer.pad_id {
                             finish_reason = "stop".to_string();
                             break;
                         }
                         if !emit_token(
-                            d1,
+                            draft,
                             &self.tokenizer,
                             &mut utf8,
                             &mut full_text,
@@ -665,66 +940,9 @@ impl ChatSession {
                             break;
                         }
                         next_tok = v1;
-                    }
-                    _ => {
+                    } else {
                         next_tok = v0;
                     }
-                }
-            }
-        } else if use_mtp_spec {
-            while generated_ids.len() < max_gen {
-                if next_tok == self.tokenizer.eos_id || next_tok == self.tokenizer.pad_id {
-                    finish_reason = "stop".to_string();
-                    break;
-                }
-                if !emit_token(
-                    next_tok,
-                    &self.tokenizer,
-                    &mut utf8,
-                    &mut full_text,
-                    &mut generated_ids,
-                    &mut finish_reason,
-                )? {
-                    break;
-                }
-                if generated_ids.len() >= max_gen {
-                    break;
-                }
-                if generated_ids.len() + 1 == max_gen || self.model.seq_pos + 2 >= max_seq {
-                    let next = self.model.forward_token_greedy(next_tok)?;
-                    self.cached_tokens.push(next_tok);
-                    next_tok = next;
-                    continue;
-                }
-
-                let mtp_pos = self.model.seq_pos - 1;
-                let draft = self.model.mtp_draft_token(next_tok, mtp_pos)?.unwrap();
-                let (v0, v1) = self.model.forward_verify2_greedy(next_tok, draft)?;
-                mtp_total += 1;
-                let accepted = v0 == draft;
-                self.model.commit_verify2_step(accepted, draft)?;
-                self.cached_tokens.push(next_tok);
-
-                if accepted {
-                    self.cached_tokens.push(draft);
-                    mtp_hits += 1;
-                    if draft == self.tokenizer.eos_id || draft == self.tokenizer.pad_id {
-                        finish_reason = "stop".to_string();
-                        break;
-                    }
-                    if !emit_token(
-                        draft,
-                        &self.tokenizer,
-                        &mut utf8,
-                        &mut full_text,
-                        &mut generated_ids,
-                        &mut finish_reason,
-                    )? {
-                        break;
-                    }
-                    next_tok = v1;
-                } else {
-                    next_tok = v0;
                 }
             }
         } else {
@@ -767,15 +985,25 @@ impl ChatSession {
         let decode_s = t_decode.elapsed().as_secs_f64();
         if has_images {
             self.cached_tokens.clear();
+        } else if !full_text.is_empty() && !generated_ids.is_empty() {
+            if self.assistant_token_cache.len() >= MAX_ASSISTANT_TOKEN_CACHE {
+                self.assistant_token_cache.pop_front();
+            }
+            self.assistant_token_cache
+                .push_back((full_text.clone(), generated_ids.clone()));
         }
         let stats = GenerationStats {
             prompt_tokens: prompt_len,
             cached_prefix_tokens,
+            checkpoint_restored,
+            checkpoint_restore_ms,
             completion_tokens: generated_ids.len(),
             prefill_s,
             decode_s,
             mtp_hits,
             mtp_total,
+            mtp_k1_steps,
+            mtp_k2_steps,
             finish_reason,
         };
         Ok((full_text, stats))
@@ -819,5 +1047,40 @@ mod tests {
             p2.starts_with(&after_turn1),
             "Turn 2 prompt must start with Turn 1 prompt + reply for 100% KV prefix reuse!\np1+r1={after_turn1:?}\np2={p2:?}"
         );
+    }
+
+    fn dummy_checkpoint(seq_pos: usize, payload_bytes: usize) -> ModelStateCheckpoint {
+        ModelStateCheckpoint {
+            seq_pos,
+            rope_pos_delta: 0,
+            kv_k: vec![vec![0u8; payload_bytes]],
+            kv_v: vec![],
+            ssm_states: vec![],
+            conv_states: vec![],
+            ple_states: vec![],
+            hc_streams: vec![],
+            mtp_state: None,
+        }
+    }
+
+    #[test]
+    fn test_checkpoint_pool_longest_prefix_and_lru() {
+        let mut pool = CheckpointPool::new(2, 1024);
+        pool.insert(vec![1, 2, 3], dummy_checkpoint(3, 100));
+        pool.insert(vec![1, 2, 3, 4, 5], dummy_checkpoint(5, 100));
+
+        // Strict longest prefix of [1, 2, 3, 4, 5, 6] is [1, 2, 3, 4, 5]
+        let idx = pool.find_longest_prefix(&[1, 2, 3, 4, 5, 6]).unwrap();
+        assert_eq!(pool.entries[idx].tokens, vec![1, 2, 3, 4, 5]);
+
+        // Exact match is NOT a strict prefix (need >= 1 new token to compute logits) -> falls back to [1, 2, 3]
+        let idx2 = pool.find_longest_prefix(&[1, 2, 3, 4, 5]).unwrap();
+        assert_eq!(pool.entries[idx2].tokens, vec![1, 2, 3]);
+
+        // Inserting a 3rd entry evicts the least-recently-used one ([1, 2, 3, 4, 5])
+        pool.insert(vec![9, 8, 7], dummy_checkpoint(3, 100));
+        assert_eq!(pool.len(), 2);
+        assert!(pool.contains_exact(&[1, 2, 3]));
+        assert!(pool.contains_exact(&[9, 8, 7]));
     }
 }

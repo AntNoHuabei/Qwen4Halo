@@ -180,28 +180,134 @@ pub fn parse_qwen_tool_calls(text: &str) -> (String, Vec<Value>) {
             break;
         };
         let raw_json = after[..end].trim();
-        if let Ok(val) = serde_json::from_str::<Value>(raw_json)
-            && let Some(name) = val.get("name").and_then(|v| v.as_str())
-        {
-            let args_str = match val.get("arguments") {
-                Some(Value::String(s)) => s.clone(),
-                Some(other) => serde_json::to_string(other).unwrap_or_else(|_| "{}".into()),
-                None => "{}".into(),
-            };
-            calls.push(json!({
-                "id": format!("call_q4h_{idx}"),
-                "type": "function",
-                "function": {
-                    "name": name,
-                    "arguments": args_str
-                }
-            }));
+        if let Some(call_val) = parse_single_tool_call(raw_json, idx) {
+            calls.push(call_val);
             idx += 1;
         }
         rest = &after[end + "</tool_call>".len()..];
     }
     remaining.push_str(rest);
     (remaining.trim().to_string(), calls)
+}
+
+fn parse_single_tool_call(raw_json: &str, idx: usize) -> Option<Value> {
+    let val = serde_json::from_str::<Value>(raw_json.trim()).ok()?;
+    let name = val.get("name").and_then(|v| v.as_str())?;
+    let args_str = match val.get("arguments") {
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => serde_json::to_string(other).unwrap_or_else(|_| "{}".into()),
+        None => "{}".into(),
+    };
+    Some(json!({
+        "id": format!("call_q4h_{idx}"),
+        "type": "function",
+        "function": {
+            "name": name,
+            "arguments": args_str
+        }
+    }))
+}
+
+#[derive(Debug, PartialEq)]
+enum StreamDelta {
+    Content(String),
+    ToolCall { index: usize, call: Value },
+}
+
+/// Incremental SSE parser that streams normal text immediately with zero latency,
+/// buffers `<tool_call>...</tool_call>` blocks cleanly across token boundaries, and
+/// emits structured OpenAI `delta.tool_calls` events.
+struct StreamingToolCallParser {
+    buf: String,
+    in_tool_call: bool,
+    tool_call_index: usize,
+    emitted_tool_calls: bool,
+}
+
+impl StreamingToolCallParser {
+    const OPEN_TAG: &'static str = "<tool_call>";
+    const CLOSE_TAG: &'static str = "</tool_call>";
+
+    fn new() -> Self {
+        Self {
+            buf: String::new(),
+            in_tool_call: false,
+            tool_call_index: 0,
+            emitted_tool_calls: false,
+        }
+    }
+
+    fn trailing_open_tag_prefix_len(s: &str) -> usize {
+        let max_len = (Self::OPEN_TAG.len() - 1).min(s.len());
+        for len in (1..=max_len).rev() {
+            if s.is_char_boundary(s.len() - len)
+                && Self::OPEN_TAG.starts_with(&s[s.len() - len..])
+            {
+                return len;
+            }
+        }
+        0
+    }
+
+    fn push(&mut self, piece: &str) -> Vec<StreamDelta> {
+        self.buf.push_str(piece);
+        let mut out = Vec::new();
+        loop {
+            if !self.in_tool_call {
+                if let Some(start) = self.buf.find(Self::OPEN_TAG) {
+                    if start > 0 {
+                        out.push(StreamDelta::Content(self.buf[..start].to_string()));
+                    }
+                    self.buf.drain(..start + Self::OPEN_TAG.len());
+                    self.in_tool_call = true;
+                } else {
+                    let keep = Self::trailing_open_tag_prefix_len(&self.buf);
+                    let emit_len = self.buf.len() - keep;
+                    if emit_len > 0 {
+                        out.push(StreamDelta::Content(self.buf[..emit_len].to_string()));
+                        self.buf.drain(..emit_len);
+                    }
+                    break;
+                }
+            } else if let Some(end) = self.buf.find(Self::CLOSE_TAG) {
+                let raw_json = self.buf[..end].to_string();
+                self.buf.drain(..end + Self::CLOSE_TAG.len());
+                self.in_tool_call = false;
+                if let Some(call) = parse_single_tool_call(&raw_json, self.tool_call_index) {
+                    out.push(StreamDelta::ToolCall {
+                        index: self.tool_call_index,
+                        call,
+                    });
+                    self.tool_call_index += 1;
+                    self.emitted_tool_calls = true;
+                } else {
+                    // Malformed tool call JSON -> pass through verbatim so nothing is lost
+                    out.push(StreamDelta::Content(format!(
+                        "{}{raw_json}{}",
+                        Self::OPEN_TAG,
+                        Self::CLOSE_TAG
+                    )));
+                }
+            } else {
+                break;
+            }
+        }
+        out
+    }
+
+    fn flush(&mut self) -> Vec<StreamDelta> {
+        let mut out = Vec::new();
+        if !self.buf.is_empty() {
+            if self.in_tool_call {
+                out.push(StreamDelta::Content(format!("{}{}", Self::OPEN_TAG, self.buf)));
+            } else {
+                out.push(StreamDelta::Content(std::mem::take(&mut self.buf)));
+            }
+            self.buf.clear();
+            self.in_tool_call = false;
+        }
+        out
+    }
 }
 
 fn write_json_response(stream: &mut TcpStream, status: &str, body: &Value) -> Result<()> {
@@ -303,7 +409,14 @@ fn handle_client(
                     "mtp_available": has_mtp,
                     "mtp_enabled": default_mtp && has_mtp,
                     "mtp_steps": default_mtp_steps,
-                    "cached_prefix_tokens": cached
+                    "mtp_mode": match default_mtp_steps {
+                        0 => "adaptive",
+                        1 => "fixed_k1",
+                        _ => "fixed_k2",
+                    },
+                    "cached_prefix_tokens": cached,
+                    "checkpoint_count": session.checkpoints.len(),
+                    "checkpoint_bytes": session.checkpoints.total_bytes()
                 }),
             )
         }
@@ -416,6 +529,12 @@ fn handle_client(
             let created = unix_timestamp();
             let req_id = format!("chatcmpl-q4h-{created}");
 
+            let tools_enabled = parsed
+                .tools
+                .as_deref()
+                .is_some_and(|ts| !ts.is_empty())
+                && !matches!(parsed.tool_choice.as_ref(), Some(Value::String(s)) if s == "none");
+
             if parsed.stream {
                 let headers = "HTTP/1.1 200 OK\r\n\
                                Content-Type: text/event-stream; charset=utf-8\r\n\
@@ -439,7 +558,8 @@ fn handle_client(
                 writeln!(stream, "data: {}\n", serde_json::to_string(&init_chunk)?)?;
                 stream.flush()?;
 
-                let (_, stats) = session.generate_messages(&messages, &params, |piece| {
+                let mut tool_parser = StreamingToolCallParser::new();
+                let mut send_delta = |delta: Value| -> Result<bool> {
                     let chunk = SseChunk {
                         id: &req_id,
                         object: "chat.completion.chunk",
@@ -447,7 +567,7 @@ fn handle_client(
                         model: &model_name,
                         choices: vec![SseChoice {
                             index: 0,
-                            delta: json!({"content": piece}),
+                            delta,
                             finish_reason: None,
                         }],
                     };
@@ -457,8 +577,45 @@ fn handle_client(
                         return Ok(false);
                     }
                     Ok(true)
+                };
+
+                let (_, stats) = session.generate_messages(&messages, &params, |piece| {
+                    if tools_enabled {
+                        for ev in tool_parser.push(piece) {
+                            let delta = match ev {
+                                StreamDelta::Content(c) => json!({"content": c}),
+                                StreamDelta::ToolCall { index, call } => json!({
+                                    "tool_calls": [{
+                                        "index": index,
+                                        "id": call["id"],
+                                        "type": call["type"],
+                                        "function": call["function"]
+                                    }]
+                                }),
+                            };
+                            if !send_delta(delta)? {
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
+                    } else {
+                        send_delta(json!({"content": piece}))
+                    }
                 })?;
 
+                if tools_enabled {
+                    for ev in tool_parser.flush() {
+                        if let StreamDelta::Content(c) = ev {
+                            let _ = send_delta(json!({"content": c}));
+                        }
+                    }
+                }
+
+                let final_reason = if tool_parser.emitted_tool_calls {
+                    "tool_calls"
+                } else {
+                    stats.finish_reason.as_str()
+                };
                 let done_chunk = SseChunk {
                     id: &req_id,
                     object: "chat.completion.chunk",
@@ -467,7 +624,7 @@ fn handle_client(
                     choices: vec![SseChoice {
                         index: 0,
                         delta: json!({}),
-                        finish_reason: Some(&stats.finish_reason),
+                        finish_reason: Some(final_reason),
                     }],
                 };
                 let _ = writeln!(stream, "data: {}\n", serde_json::to_string(&done_chunk)?);
@@ -475,19 +632,26 @@ fn handle_client(
                 let _ = stream.flush();
 
                 println!(
-                    "[POST /v1/chat/completions stream] prompt={} (cached={}) prefill={:.0}ms ({:.0} tok/s) | completion={} decode={:.2} tok/s{}",
+                    "[POST /v1/chat/completions stream] prompt={} (cached={}{}) prefill={:.0}ms ({:.0} tok/s) | completion={} decode={:.2} tok/s{}",
                     stats.prompt_tokens,
                     stats.cached_prefix_tokens,
+                    if stats.checkpoint_restored {
+                        format!(", ckpt {:.1}ms", stats.checkpoint_restore_ms)
+                    } else {
+                        String::new()
+                    },
                     stats.prefill_s * 1e3,
                     stats.prefill_tps(),
                     stats.completion_tokens,
                     stats.decode_tps(),
                     if stats.mtp_total > 0 {
                         format!(
-                            " | mtp={}/{} ({:.1}%)",
+                            " | mtp={}/{} ({:.1}%, K1={} K2={})",
                             stats.mtp_hits,
                             stats.mtp_total,
-                            stats.mtp_hits as f64 / stats.mtp_total as f64 * 100.0
+                            stats.mtp_hits as f64 / stats.mtp_total as f64 * 100.0,
+                            stats.mtp_k1_steps,
+                            stats.mtp_k2_steps
                         )
                     } else {
                         String::new()
@@ -498,17 +662,24 @@ fn handle_client(
                 let (full_text, stats) =
                     session.generate_messages(&messages, &params, |_| Ok(true))?;
                 println!(
-                    "[POST /v1/chat/completions] prompt={} (cached={}) completion={} | decode={:.2} tok/s{}",
+                    "[POST /v1/chat/completions] prompt={} (cached={}{}) completion={} | decode={:.2} tok/s{}",
                     stats.prompt_tokens,
                     stats.cached_prefix_tokens,
+                    if stats.checkpoint_restored {
+                        format!(", ckpt {:.1}ms", stats.checkpoint_restore_ms)
+                    } else {
+                        String::new()
+                    },
                     stats.completion_tokens,
                     stats.decode_tps(),
                     if stats.mtp_total > 0 {
                         format!(
-                            " | mtp={}/{} ({:.1}%)",
+                            " | mtp={}/{} ({:.1}%, K1={} K2={})",
                             stats.mtp_hits,
                             stats.mtp_total,
-                            stats.mtp_hits as f64 / stats.mtp_total as f64 * 100.0
+                            stats.mtp_hits as f64 / stats.mtp_total as f64 * 100.0,
+                            stats.mtp_k1_steps,
+                            stats.mtp_k2_steps
                         )
                     } else {
                         String::new()
@@ -593,10 +764,10 @@ pub fn run_openai_server(
     println!(
         "MTP SpecDecode: {}",
         if mtp_ready {
-            if default_mtp_steps >= 2 {
-                "ENABLED (K=2 Chained Batch-3 Verify HIP Graph)"
-            } else {
-                "ENABLED (K=1 Batch-2 Verify HIP Graph)"
+            match default_mtp_steps {
+                0 => "ENABLED (Context-Adaptive K=1 <-> K=2 HIP Graphs)",
+                1 => "ENABLED (K=1 Batch-2 Verify HIP Graph)",
+                _ => "ENABLED (K=2 Chained Batch-3 Verify HIP Graph)",
             }
         } else {
             "disabled"
@@ -640,5 +811,42 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0]["function"]["name"], "get_weather");
         assert_eq!(calls[0]["function"]["arguments"], "{\"city\":\"Shanghai\"}");
+    }
+
+    #[test]
+    fn test_streaming_tool_call_parser_split_tokens() {
+        let mut p = StreamingToolCallParser::new();
+        let mut deltas = Vec::new();
+        for tok in [
+            "Checking ",
+            "<tool",
+            "_call>\n{\"name\":\"calc\",",
+            "\"arguments\":{\"x\":42}}\n</tool_",
+            "call>",
+            " done.",
+        ] {
+            deltas.extend(p.push(tok));
+        }
+        deltas.extend(p.flush());
+        assert!(p.emitted_tool_calls);
+        let text: String = deltas
+            .iter()
+            .filter_map(|d| match d {
+                StreamDelta::Content(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "Checking  done.");
+        let tools: Vec<_> = deltas
+            .iter()
+            .filter_map(|d| match d {
+                StreamDelta::ToolCall { index, call } => Some((*index, call)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].0, 0);
+        assert_eq!(tools[0].1["function"]["name"], "calc");
+        assert_eq!(tools[0].1["function"]["arguments"], "{\"x\":42}");
     }
 }
