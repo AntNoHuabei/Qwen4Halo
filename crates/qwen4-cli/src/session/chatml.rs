@@ -102,13 +102,129 @@ fn split_assistant_reasoning(msg: &ChatMessage) -> (&str, &str) {
 
 /// 构造历史 `assistant` 消息的规范文本键，用于匹配 `assistant_token_cache` 中的精确生成 token IDs。
 fn canonical_assistant_post_think_text(content: &str, tool_calls: &[ChatToolCall]) -> String {
-    let mut s = content.to_string();
+    let mut s = content.trim().to_string();
     for tc in tool_calls {
         s.push_str("<tool_call>\n");
         s.push_str(&format_tool_call_body(tc));
         s.push_str("</tool_call>");
     }
     s
+}
+
+/// 归约 `<tool_call>` 之前的空白差异，使模型实际输出的 `\n<tool_call>` 与重构键能稳定匹配。
+fn normalize_post_think_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(pos) = trimmed.find("<tool_call>") {
+        let before = trimmed[..pos].trim_end();
+        let after = trimmed[pos..].trim();
+        format!("{before}{after}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// 在 `assistant_token_cache` 中按 `(reasoning, post_think)` 归一化匹配模型实际生成时的原始 token ID 序列，
+/// 兼容模型在 `</think>` / `<tool_call>` 前后自动生成的换行符，确保 `think=on` 多轮工具调用 100% 命中前缀缓存。
+fn find_cached_assistant_tokens<'a>(
+    cache: Option<&'a VecDeque<(String, Vec<u32>)>>,
+    reasoning: &str,
+    post_think: &str,
+) -> Option<&'a [u32]> {
+    let cache = cache?;
+    let r_target = reasoning.trim();
+    let p_target = normalize_post_think_key(post_think);
+    cache.iter().rev().find_map(|(raw, toks)| {
+        let (r_raw, p_raw) = if let Some(end) = raw.find("</think>") {
+            let r_part = raw[..end].strip_prefix("<think>").unwrap_or(&raw[..end]);
+            (r_part.trim(), &raw[end + "</think>".len()..])
+        } else {
+            ("", raw.as_str())
+        };
+        if r_raw == r_target && normalize_post_think_key(p_raw) == p_target {
+            Some(toks.as_slice())
+        } else {
+            None
+        }
+    })
+}
+
+/// 编码单条纯文本 `ChatMessage` 为 Qwen4 官方段式 ChatML token ID 序列（供纯文本与多模态共享，
+/// 确保多模态会话同样完整保留 `system.tool_declarations`、`assistant.tool_calls` 与 `reasoning_content`）。
+pub fn encode_chatml_message_tokens(
+    tokenizer: &Qwen4Tokenizer,
+    msg: &ChatMessage,
+    assistant_token_cache: Option<&VecDeque<(String, Vec<u32>)>>,
+    ids: &mut Vec<u32>,
+) {
+    match msg.role.as_str() {
+        "system" => {
+            ids.extend_from_slice(&tokenizer.encode("<|im_start|>system\n", true));
+            if !msg.content.is_empty() {
+                ids.extend_from_slice(&tokenizer.encode(&msg.content, false));
+            }
+            if !msg.tool_declarations.is_empty() {
+                if !msg.content.is_empty() {
+                    ids.extend_from_slice(&tokenizer.encode("\n\n", false));
+                }
+                encode_tools_block(tokenizer, ids, &msg.tool_declarations);
+            }
+            ids.extend_from_slice(&tokenizer.encode("<|im_end|>\n", true));
+        }
+        "tool" => {
+            ids.extend_from_slice(&tokenizer.encode("<|im_start|>tool\n", true));
+            if !msg.content.is_empty() {
+                ids.extend_from_slice(&tokenizer.encode(&msg.content, false));
+            }
+            ids.extend_from_slice(&tokenizer.encode("\n<|im_end|>\n", true));
+        }
+        "assistant" => {
+            let (reasoning, content) = split_assistant_reasoning(msg);
+            let post_think = canonical_assistant_post_think_text(content, &msg.tool_calls);
+
+            if !reasoning.is_empty()
+                && let Some(exact) =
+                    find_cached_assistant_tokens(assistant_token_cache, reasoning, &post_think)
+            {
+                ids.extend_from_slice(&tokenizer.encode("<|im_start|>assistant\n<think>", true));
+                ids.extend_from_slice(exact);
+                ids.extend_from_slice(&tokenizer.encode("<|im_end|>\n", true));
+                return;
+            }
+
+            ids.extend_from_slice(&tokenizer.encode("<|im_start|>assistant\n<think>", true));
+            if !reasoning.is_empty() {
+                ids.extend_from_slice(&tokenizer.encode(reasoning, false));
+            }
+            ids.extend_from_slice(&tokenizer.encode("</think>", true));
+
+            let cached_post = if reasoning.is_empty() && !post_think.is_empty() {
+                find_cached_assistant_tokens(assistant_token_cache, "", &post_think)
+            } else {
+                None
+            };
+
+            if let Some(exact_toks) = cached_post {
+                ids.extend_from_slice(exact_toks);
+            } else {
+                if !content.is_empty() {
+                    ids.extend_from_slice(&tokenizer.encode(content, false));
+                }
+                for tc in &msg.tool_calls {
+                    ids.extend_from_slice(&tokenizer.encode("<tool_call>\n", true));
+                    ids.extend_from_slice(&tokenizer.encode(&format_tool_call_body(tc), false));
+                    ids.extend_from_slice(&tokenizer.encode("</tool_call>", true));
+                }
+            }
+            ids.extend_from_slice(&tokenizer.encode("<|im_end|>\n", true));
+        }
+        role => {
+            ids.extend_from_slice(&tokenizer.encode(&format!("<|im_start|>{role}\n"), true));
+            if !msg.content.is_empty() {
+                ids.extend_from_slice(&tokenizer.encode(&msg.content, false));
+            }
+            ids.extend_from_slice(&tokenizer.encode("<|im_end|>\n", true));
+        }
+    }
 }
 
 fn encode_tools_block(tokenizer: &Qwen4Tokenizer, ids: &mut Vec<u32>, schemas: &[String]) {
@@ -155,90 +271,7 @@ pub fn encode_chatml_tokens_cached(
 ) -> Vec<u32> {
     let mut ids = Vec::new();
     for msg in messages {
-        match msg.role.as_str() {
-            "system" => {
-                ids.extend_from_slice(&tokenizer.encode("<|im_start|>system\n", true));
-                if !msg.content.is_empty() {
-                    ids.extend_from_slice(&tokenizer.encode(&msg.content, false));
-                }
-                if !msg.tool_declarations.is_empty() {
-                    if !msg.content.is_empty() {
-                        ids.extend_from_slice(&tokenizer.encode("\n\n", false));
-                    }
-                    encode_tools_block(tokenizer, &mut ids, &msg.tool_declarations);
-                }
-                ids.extend_from_slice(&tokenizer.encode("<|im_end|>\n", true));
-            }
-            "tool" => {
-                ids.extend_from_slice(&tokenizer.encode("<|im_start|>tool\n", true));
-                if !msg.content.is_empty() {
-                    ids.extend_from_slice(&tokenizer.encode(&msg.content, false));
-                }
-                ids.extend_from_slice(&tokenizer.encode("\n<|im_end|>\n", true));
-            }
-            "assistant" => {
-                let (reasoning, content) = split_assistant_reasoning(msg);
-                let post_think = canonical_assistant_post_think_text(content, &msg.tool_calls);
-
-                // 优先尝试完整（含思考或无思考）精确 token 缓存命中，防止多轮重分词漂移
-                let full_key_after_open = if reasoning.is_empty() {
-                    None
-                } else {
-                    Some(format!("{reasoning}</think>{post_think}"))
-                };
-                if let Some(ref key) = full_key_after_open
-                    && let Some(exact) = assistant_token_cache.and_then(|c| {
-                        c.iter()
-                            .rev()
-                            .find(|(txt, _)| txt.trim() == key.as_str())
-                            .map(|(_, toks)| toks.as_slice())
-                    })
-                {
-                    ids.extend_from_slice(&tokenizer.encode("<|im_start|>assistant\n<think>", true));
-                    ids.extend_from_slice(exact);
-                    ids.extend_from_slice(&tokenizer.encode("<|im_end|>\n", true));
-                    continue;
-                }
-
-                ids.extend_from_slice(&tokenizer.encode("<|im_start|>assistant\n<think>", true));
-                if !reasoning.is_empty() {
-                    ids.extend_from_slice(&tokenizer.encode(reasoning, false));
-                }
-                ids.extend_from_slice(&tokenizer.encode("</think>", true));
-
-                let cached_post = if !post_think.is_empty() {
-                    assistant_token_cache.and_then(|c| {
-                        c.iter()
-                            .rev()
-                            .find(|(txt, _)| txt.trim() == post_think.as_str())
-                            .map(|(_, toks)| toks.as_slice())
-                    })
-                } else {
-                    None
-                };
-
-                if let Some(exact_toks) = cached_post {
-                    ids.extend_from_slice(exact_toks);
-                } else {
-                    if !content.is_empty() {
-                        ids.extend_from_slice(&tokenizer.encode(content, false));
-                    }
-                    for tc in &msg.tool_calls {
-                        ids.extend_from_slice(&tokenizer.encode("<tool_call>\n", true));
-                        ids.extend_from_slice(&tokenizer.encode(&format_tool_call_body(tc), false));
-                        ids.extend_from_slice(&tokenizer.encode("</tool_call>", true));
-                    }
-                }
-                ids.extend_from_slice(&tokenizer.encode("<|im_end|>\n", true));
-            }
-            role => {
-                ids.extend_from_slice(&tokenizer.encode(&format!("<|im_start|>{role}\n"), true));
-                if !msg.content.is_empty() {
-                    ids.extend_from_slice(&tokenizer.encode(&msg.content, false));
-                }
-                ids.extend_from_slice(&tokenizer.encode("<|im_end|>\n", true));
-            }
-        }
+        encode_chatml_message_tokens(tokenizer, msg, assistant_token_cache, &mut ids);
     }
 
     let tail = if enable_thinking {
@@ -353,5 +386,22 @@ mod tests {
             "Tool-call Turn 2 must preserve 100% KV prefix!\np1+r1={after_turn1:?}\np2={p2:?}"
         );
         assert!(p2.contains("<|im_start|>tool\n[\"README.md\"]\n<|im_end|>\n"));
+    }
+
+    #[test]
+    fn test_find_cached_assistant_tokens_handles_think_and_tool_newlines() {
+        let mut cache = VecDeque::new();
+        let raw_emitted = "Checking screenshot...\n</think>\n\nI see the issue.\n<tool_call>\n<function=write>\n<parameter=file_path>\nfoo.html\n</parameter>\n</function>\n</tool_call>";
+        cache.push_back((raw_emitted.to_string(), vec![101, 102, 103, 104]));
+
+        let post = canonical_assistant_post_think_text(
+            "I see the issue.",
+            &[ChatToolCall {
+                name: "write".into(),
+                arguments: json!({"file_path": "foo.html"}),
+            }],
+        );
+        let hit = find_cached_assistant_tokens(Some(&cache), "Checking screenshot...", &post);
+        assert_eq!(hit, Some(&[101u32, 102, 103, 104][..]));
     }
 }

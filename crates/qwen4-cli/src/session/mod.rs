@@ -10,6 +10,7 @@ mod checkpoint;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -17,13 +18,23 @@ use anyhow::Result;
 use qwen4_core::{Qwen4Tokenizer, Sampler, SamplerConfig};
 use qwen4_model::{EncodedImage, Qwen4Model, RgbImage};
 
-use chatml::{StreamingUtf8Decoder, encode_chatml_tokens_cached};
+use chatml::{StreamingUtf8Decoder, encode_chatml_message_tokens, encode_chatml_tokens_cached};
 pub use checkpoint::CheckpointPool;
 
 pub const DEFAULT_MAX_IMAGE_PIXELS: usize = 512 * 512;
 const DEFAULT_MAX_CHECKPOINTS: usize = 16;
 const DEFAULT_MAX_CHECKPOINT_BYTES: usize = 2 * 1024 * 1024 * 1024; // 2 GB（128 GB UMA 中占比 <2%）
 const MAX_ASSISTANT_TOKEN_CACHE: usize = 64;
+const MAX_VISION_ENCODE_CACHE: usize = 8;
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
 
 #[derive(Debug, Clone)]
 pub struct ChatToolCall {
@@ -251,8 +262,12 @@ pub struct ChatSession {
     pub model: Qwen4Model,
     pub tokenizer: Qwen4Tokenizer,
     pub model_dir: PathBuf,
-    /// 当前驻留在 GPU 状态中的精确 token 序列（`cached_tokens.len() == model.seq_pos`）。
+    /// 当前驻留在 GPU 状态中的纯文本精确 token 序列（纯文本模式下 `cached_tokens.len() == model.seq_pos`）。
     cached_tokens: Vec<u32>,
+    /// 当前驻留在 GPU 状态中的多模态步进键序列（含图片前缀的精确复用，`cached_mm_keys.len() == model.seq_pos`）。
+    cached_mm_keys: Vec<u64>,
+    /// ViT 编码结果 LRU 缓存（按图片内容哈希键控，多轮带图对话免重复 27 层 ViT 编码）。
+    vision_encode_cache: VecDeque<(u64, Arc<EncodedImage>)>,
     /// 多会话混合状态内存快照池（约 2 GB 上限）。
     pub checkpoints: CheckpointPool,
     /// 历史助手回复原文 → 精确 token IDs 缓存，防止多轮重分词 BPE 漂移。
@@ -266,6 +281,8 @@ impl ChatSession {
             tokenizer,
             model_dir,
             cached_tokens: Vec::new(),
+            cached_mm_keys: Vec::new(),
+            vision_encode_cache: VecDeque::with_capacity(MAX_VISION_ENCODE_CACHE),
             checkpoints: CheckpointPool::new(DEFAULT_MAX_CHECKPOINTS, DEFAULT_MAX_CHECKPOINT_BYTES),
             assistant_token_cache: VecDeque::with_capacity(MAX_ASSISTANT_TOKEN_CACHE),
         }
@@ -274,11 +291,12 @@ impl ChatSession {
     pub fn reset(&mut self) -> Result<()> {
         self.model.reset()?;
         self.cached_tokens.clear();
+        self.cached_mm_keys.clear();
         Ok(())
     }
 
     pub fn cached_len(&self) -> usize {
-        self.cached_tokens.len()
+        self.cached_tokens.len().max(self.cached_mm_keys.len())
     }
 
     fn snapshot_live_state_if_worthwhile(&mut self) {
@@ -401,10 +419,12 @@ impl ChatSession {
         self.model.stream.synchronize()?;
         let decode_s = t_decode.elapsed().as_secs_f64();
 
-        // 3. 记录精确助手 token ID 供下一轮零漂移缓存复用
+        // 3. 同步多模态前缀键 & 记录精确助手 token ID 供下一轮零漂移缓存复用
         if has_images {
-            self.cached_tokens.clear();
-        } else if !emitter.full_text.is_empty() && !emitter.generated_ids.is_empty() {
+            self.cached_mm_keys
+                .extend(self.cached_tokens.drain(..).map(|t| t as u64));
+        }
+        if !emitter.full_text.is_empty() && !emitter.generated_ids.is_empty() {
             if self.assistant_token_cache.len() >= MAX_ASSISTANT_TOKEN_CACHE {
                 self.assistant_token_cache.pop_front();
             }
@@ -479,6 +499,7 @@ impl ChatSession {
                 let restored_tokens = self.checkpoints.entry(best_idx).tokens.clone();
                 self.model
                     .restore_checkpoint(&self.checkpoints.entry(best_idx).checkpoint)?;
+                self.cached_mm_keys.clear();
                 self.cached_tokens = restored_tokens;
                 checkpoint_restored = true;
                 checkpoint_restore_ms = t_rest.elapsed().as_secs_f64() * 1e3;
@@ -552,6 +573,8 @@ impl ChatSession {
     }
 
     /// 多模态 Prefill：27 层 BF16 WMMA ViT 编码（相邻同尺寸帧自动双帧打包进 `temporal_patch_size=2`）+ 3D M-RoPE。
+    /// 与纯文本路径完全对齐 ChatML（完整保留 `system.tool_declarations`、`assistant.tool_calls`、`<think>`），
+    /// 并支持带图多轮对话的 ViT 结果缓存与 GPU 前缀零重算复用！
     fn prefill_multimodal(
         &mut self,
         messages: &[ChatMessage],
@@ -559,7 +582,6 @@ impl ChatSession {
         use_mtp_spec: bool,
         max_seq: usize,
     ) -> Result<PrefillOutcome> {
-        self.reset()?;
         self.model.ensure_vision_loaded(&self.model_dir)?;
 
         let image_token_id = self.model.config.image_token_id.unwrap_or(248_056);
@@ -571,47 +593,110 @@ impl ChatSession {
             Vision { img_idx: usize, tok_idx: usize, pos_t: i32, pos_h: i32, pos_w: i32 },
         }
 
-        let mut encoded_images: Vec<EncodedImage> = Vec::new();
+        let mut encoded_images: Vec<Arc<EncodedImage>> = Vec::new();
         let mut steps: Vec<PrefillStep> = Vec::new();
+        let mut step_keys: Vec<u64> = Vec::new();
         let mut cur_rope_pos: i32 = 0;
 
         for msg in messages {
-            for tok in self.tokenizer.encode(&format!("<|im_start|>{}\n", msg.role), true) {
-                steps.push(PrefillStep::Text { tok, rope_pos: cur_rope_pos });
-                cur_rope_pos += 1;
+            if msg.images.is_empty() {
+                let mut msg_toks = Vec::new();
+                encode_chatml_message_tokens(
+                    &self.tokenizer,
+                    msg,
+                    Some(&self.assistant_token_cache),
+                    &mut msg_toks,
+                );
+                for tok in msg_toks {
+                    steps.push(PrefillStep::Text { tok, rope_pos: cur_rope_pos });
+                    step_keys.push(tok as u64);
+                    cur_rope_pos += 1;
+                }
+                continue;
             }
 
-            let mut loaded_frames: Vec<RgbImage> = Vec::with_capacity(msg.images.len());
-            for img_url in &msg.images {
-                loaded_frames
-                    .push(RgbImage::load_from_url_or_path(img_url, DEFAULT_MAX_IMAGE_PIXELS)?);
+            for tok in self.tokenizer.encode(&format!("<|im_start|>{}\n", msg.role), true) {
+                steps.push(PrefillStep::Text { tok, rope_pos: cur_rope_pos });
+                step_keys.push(tok as u64);
+                cur_rope_pos += 1;
             }
 
             let mut fi = 0usize;
             let mut temporal_idx = 0i32;
-            while fi < loaded_frames.len() {
-                let enc = if fi + 1 < loaded_frames.len()
-                    && loaded_frames[fi].width == loaded_frames[fi + 1].width
-                    && loaded_frames[fi].height == loaded_frames[fi + 1].height
-                {
-                    let e = self.model.vision.as_mut().unwrap().encode_frame_pair(
-                        &self.model.rt,
-                        &self.model.stream,
-                        &self.model.ops,
-                        &loaded_frames[fi],
-                        &loaded_frames[fi + 1],
-                    )?;
-                    fi += 2;
-                    e
+            while fi < msg.images.len() {
+                let url0 = &msg.images[fi];
+                let (img_hash, enc) = if fi + 1 < msg.images.len() {
+                    let url1 = &msg.images[fi + 1];
+                    let pair_hash = fnv1a_64(url0.as_bytes())
+                        ^ fnv1a_64(url1.as_bytes()).rotate_left(17)
+                        ^ 0x9E37_79B9_7F4A_7C15;
+                    if let Some((_, cached)) =
+                        self.vision_encode_cache.iter().rev().find(|(h, _)| *h == pair_hash)
+                    {
+                        fi += 2;
+                        (pair_hash, Arc::clone(cached))
+                    } else {
+                        let f0 = RgbImage::load_from_url_or_path(url0, DEFAULT_MAX_IMAGE_PIXELS)?;
+                        let f1 = RgbImage::load_from_url_or_path(url1, DEFAULT_MAX_IMAGE_PIXELS)?;
+                        if f0.width == f1.width && f0.height == f1.height {
+                            let e = Arc::new(self.model.vision.as_mut().unwrap().encode_frame_pair(
+                                &self.model.rt,
+                                &self.model.stream,
+                                &self.model.ops,
+                                &f0,
+                                &f1,
+                            )?);
+                            if self.vision_encode_cache.len() >= MAX_VISION_ENCODE_CACHE {
+                                self.vision_encode_cache.pop_front();
+                            }
+                            self.vision_encode_cache.push_back((pair_hash, Arc::clone(&e)));
+                            fi += 2;
+                            (pair_hash, e)
+                        } else {
+                            let h0 = fnv1a_64(url0.as_bytes());
+                            let e = if let Some((_, cached)) =
+                                self.vision_encode_cache.iter().rev().find(|(h, _)| *h == h0)
+                            {
+                                Arc::clone(cached)
+                            } else {
+                                let e = Arc::new(self.model.vision.as_mut().unwrap().encode_image(
+                                    &self.model.rt,
+                                    &self.model.stream,
+                                    &self.model.ops,
+                                    &f0,
+                                )?);
+                                if self.vision_encode_cache.len() >= MAX_VISION_ENCODE_CACHE {
+                                    self.vision_encode_cache.pop_front();
+                                }
+                                self.vision_encode_cache.push_back((h0, Arc::clone(&e)));
+                                e
+                            };
+                            fi += 1;
+                            (h0, e)
+                        }
+                    }
                 } else {
-                    let e = self.model.vision.as_mut().unwrap().encode_image(
-                        &self.model.rt,
-                        &self.model.stream,
-                        &self.model.ops,
-                        &loaded_frames[fi],
-                    )?;
+                    let h0 = fnv1a_64(url0.as_bytes());
+                    let e = if let Some((_, cached)) =
+                        self.vision_encode_cache.iter().rev().find(|(h, _)| *h == h0)
+                    {
+                        Arc::clone(cached)
+                    } else {
+                        let f0 = RgbImage::load_from_url_or_path(url0, DEFAULT_MAX_IMAGE_PIXELS)?;
+                        let e = Arc::new(self.model.vision.as_mut().unwrap().encode_image(
+                            &self.model.rt,
+                            &self.model.stream,
+                            &self.model.ops,
+                            &f0,
+                        )?);
+                        if self.vision_encode_cache.len() >= MAX_VISION_ENCODE_CACHE {
+                            self.vision_encode_cache.pop_front();
+                        }
+                        self.vision_encode_cache.push_back((h0, Arc::clone(&e)));
+                        e
+                    };
                     fi += 1;
-                    e
+                    (h0, e)
                 };
 
                 let img_idx = encoded_images.len();
@@ -620,33 +705,43 @@ impl ChatSession {
                 encoded_images.push(enc);
 
                 steps.push(PrefillStep::Text { tok: vision_start_id, rope_pos: cur_rope_pos });
+                step_keys.push(vision_start_id as u64);
                 cur_rope_pos += 1;
 
                 let start_pos = cur_rope_pos;
+                let img_tag = (1u64 << 63) | ((img_hash & 0x7FFF_FFFF) << 32);
                 for r in 0..llm_h {
                     for c in 0..llm_w {
+                        let tok_idx = r * llm_w + c;
                         steps.push(PrefillStep::Vision {
                             img_idx,
-                            tok_idx: r * llm_w + c,
+                            tok_idx,
                             pos_t: start_pos + temporal_idx,
                             pos_h: start_pos + r as i32,
                             pos_w: start_pos + c as i32,
                         });
+                        step_keys.push(img_tag | (tok_idx as u64));
                     }
                 }
                 cur_rope_pos = start_pos + (llm_h.max(llm_w) as i32).max(temporal_idx + 1);
                 temporal_idx += 1;
 
                 steps.push(PrefillStep::Text { tok: vision_end_id, rope_pos: cur_rope_pos });
+                step_keys.push(vision_end_id as u64);
                 cur_rope_pos += 1;
             }
 
-            for tok in self.tokenizer.encode(&msg.content, false) {
-                steps.push(PrefillStep::Text { tok, rope_pos: cur_rope_pos });
-                cur_rope_pos += 1;
+            if !msg.content.is_empty() {
+                for tok in self.tokenizer.encode(&msg.content, false) {
+                    steps.push(PrefillStep::Text { tok, rope_pos: cur_rope_pos });
+                    step_keys.push(tok as u64);
+                    cur_rope_pos += 1;
+                }
             }
-            for tok in self.tokenizer.encode("<|im_end|>\n", true) {
+            let close_tag = if msg.role == "tool" { "\n<|im_end|>\n" } else { "<|im_end|>\n" };
+            for tok in self.tokenizer.encode(close_tag, true) {
                 steps.push(PrefillStep::Text { tok, rope_pos: cur_rope_pos });
+                step_keys.push(tok as u64);
                 cur_rope_pos += 1;
             }
         }
@@ -658,6 +753,7 @@ impl ChatSession {
         };
         for tok in self.tokenizer.encode(tail_prompt, true) {
             steps.push(PrefillStep::Text { tok, rope_pos: cur_rope_pos });
+            step_keys.push(tok as u64);
             cur_rope_pos += 1;
         }
 
@@ -674,8 +770,49 @@ impl ChatSession {
             })
             .collect();
 
+        // 多模态增量前缀缓存复用：支持「带图多轮连续命中」与「纯文本会话首贴图无缝续接」
+        let mm_live_hit = !self.cached_mm_keys.is_empty()
+            && self.cached_mm_keys.len() == self.model.seq_pos
+            && step_keys.len() > self.cached_mm_keys.len()
+            && step_keys.starts_with(&self.cached_mm_keys);
+
+        let text_to_mm_hit = !mm_live_hit
+            && !self.cached_tokens.is_empty()
+            && self.cached_tokens.len() == self.model.seq_pos
+            && step_keys.len() > self.cached_tokens.len()
+            && self
+                .cached_tokens
+                .iter()
+                .enumerate()
+                .all(|(i, &t)| step_keys[i] == t as u64);
+
+        let start_idx = if mm_live_hit {
+            let idx = self.cached_mm_keys.len();
+            if use_mtp_spec
+                && idx > 0
+                && self.model.mtp.as_ref().is_some_and(|m| m.seq_pos < idx)
+            {
+                self.model.mtp_fill_kv_only(all_ple_toks[idx], idx - 1)?;
+            }
+            idx
+        } else if text_to_mm_hit {
+            let idx = self.cached_tokens.len();
+            if use_mtp_spec
+                && idx > 0
+                && self.model.mtp.as_ref().is_some_and(|m| m.seq_pos < idx)
+            {
+                self.model.mtp_fill_kv_only(all_ple_toks[idx], idx - 1)?;
+            }
+            self.cached_tokens.clear();
+            idx
+        } else {
+            self.snapshot_live_state_if_worthwhile();
+            self.reset()?;
+            0
+        };
+
         // 将连续文本段和连续视觉段分批送入 Batch Prefill
-        let mut idx = 0usize;
+        let mut idx = start_idx;
         while idx + 1 < total {
             match steps[idx] {
                 PrefillStep::Text { rope_pos, .. } => {
@@ -737,6 +874,7 @@ impl ChatSession {
         }
 
         let mut first_greedy_tok = None;
+        let mut first_topk_cands = None;
         let mut logits = Vec::new();
         if let Some(last_step) = steps.last() {
             match *last_step {
@@ -744,8 +882,8 @@ impl ChatSession {
                     self.model.rope_pos_delta = rope_pos - (self.model.seq_pos as i32);
                     if params.temperature <= 0.0 {
                         first_greedy_tok = Some(self.model.forward_token_greedy(tok)?);
-                    } else if let Some(l) = self.model.forward_token(tok, true)? {
-                        logits = l;
+                    } else {
+                        first_topk_cands = Some(self.model.forward_token_topk(tok)?);
                     }
                 }
                 PrefillStep::Vision { img_idx, tok_idx, pos_t, pos_h, pos_w } => {
@@ -764,14 +902,15 @@ impl ChatSession {
 
         self.model.rope_pos_delta = cur_rope_pos - (self.model.seq_pos as i32);
         self.cached_tokens.clear();
+        self.cached_mm_keys = step_keys;
 
         Ok(PrefillOutcome {
             prompt_tokens: total,
-            cached_prefix_tokens: 0,
+            cached_prefix_tokens: start_idx,
             checkpoint_restored: false,
             checkpoint_restore_ms: 0.0,
             first_greedy_tok,
-            first_topk_cands: None,
+            first_topk_cands,
             logits,
         })
     }
