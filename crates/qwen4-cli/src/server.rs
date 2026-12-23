@@ -43,6 +43,8 @@ struct ChatCompletionRequest {
     #[serde(default)]
     reasoning_effort: Option<String>,
     #[serde(default)]
+    thinking_budget: Option<usize>,
+    #[serde(default)]
     chat_template_kwargs: Option<Value>,
     #[serde(default)]
     tools: Option<Vec<Value>>,
@@ -873,6 +875,15 @@ fn handle_client(
                 })
                 .unwrap_or(default_thinking);
 
+            let effort_budget = parsed.reasoning_effort.as_deref().and_then(|e| {
+                match e.trim().to_ascii_lowercase().as_str() {
+                    "low" | "minimal" => Some(256usize),
+                    "medium" => Some(1024usize),
+                    _ => None,
+                }
+            });
+            let thinking_budget = parsed.thinking_budget.or(effort_budget);
+
             let params = GenerationParams {
                 max_tokens: parsed
                     .max_completion_tokens
@@ -881,6 +892,7 @@ fn handle_client(
                 temperature: parsed.temperature.unwrap_or(0.0),
                 top_p: parsed.top_p.unwrap_or(0.9),
                 enable_thinking,
+                thinking_budget,
                 use_mtp: default_mtp,
                 mtp_steps: default_mtp_steps,
                 stop,

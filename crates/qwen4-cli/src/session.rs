@@ -25,6 +25,9 @@ pub struct GenerationParams {
     pub temperature: f32,
     pub top_p: f32,
     pub enable_thinking: bool,
+    /// Optional thinking token budget (e.g. `Some(256)` for `low`, `Some(1024)` for `medium`).
+    /// When exceeded inside `<think>`, smoothly injects `</think>` so the model concludes its answer.
+    pub thinking_budget: Option<usize>,
     pub use_mtp: bool,
     pub mtp_steps: usize,
     pub stop: Vec<String>,
@@ -37,6 +40,7 @@ impl Default for GenerationParams {
             temperature: 0.0,
             top_p: 0.9,
             enable_thinking: false,
+            thinking_budget: None,
             use_mtp: true,
             mtp_steps: 1,
             stop: Vec::new(),
@@ -756,6 +760,11 @@ impl ChatSession {
         let mut mtp_k2_steps = 0usize;
         let mut finish_reason = "length".to_string();
 
+        let think_start_id = self.tokenizer.encode("<think>", true).first().copied();
+        let think_end_id = self.tokenizer.encode("</think>", true).first().copied();
+        let mut in_thinking = false;
+        let mut think_tokens = 0usize;
+
         let t_decode = Instant::now();
         let mut next_tok = match first_greedy_tok {
             Some(t) => t,
@@ -767,8 +776,17 @@ impl ChatSession {
                               utf8: &mut StreamingUtf8Decoder,
                               full_text: &mut String,
                               generated_ids: &mut Vec<u32>,
-                              finish_reason: &mut String|
+                              finish_reason: &mut String,
+                              in_thinking: &mut bool,
+                              think_tokens: &mut usize|
          -> Result<bool> {
+            if Some(tok) == think_start_id {
+                *in_thinking = true;
+            } else if Some(tok) == think_end_id {
+                *in_thinking = false;
+            } else if *in_thinking {
+                *think_tokens += 1;
+            }
             generated_ids.push(tok);
             let bytes = tokenizer.decode_bytes(&[tok]);
             let piece = utf8.push_bytes(&bytes);
@@ -798,6 +816,13 @@ impl ChatSession {
             let mut recent_d2: VecDeque<bool> = VecDeque::with_capacity(8);
 
             while generated_ids.len() < max_gen {
+                if let (Some(budget), Some(end_id)) = (params.thinking_budget, think_end_id)
+                    && in_thinking
+                    && think_tokens >= budget
+                    && next_tok != end_id
+                {
+                    next_tok = end_id;
+                }
                 if next_tok == self.tokenizer.eos_id || next_tok == self.tokenizer.pad_id {
                     finish_reason = "stop".to_string();
                     break;
@@ -809,6 +834,8 @@ impl ChatSession {
                     &mut full_text,
                     &mut generated_ids,
                     &mut finish_reason,
+                    &mut in_thinking,
+                    &mut think_tokens,
                 )? {
                     break;
                 }
@@ -875,6 +902,8 @@ impl ChatSession {
                                 &mut full_text,
                                 &mut generated_ids,
                                 &mut finish_reason,
+                                &mut in_thinking,
+                                &mut think_tokens,
                             )? {
                                 break;
                             }
@@ -889,6 +918,8 @@ impl ChatSession {
                                 &mut full_text,
                                 &mut generated_ids,
                                 &mut finish_reason,
+                                &mut in_thinking,
+                                &mut think_tokens,
                             )? {
                                 break;
                             }
@@ -907,6 +938,8 @@ impl ChatSession {
                                 &mut full_text,
                                 &mut generated_ids,
                                 &mut finish_reason,
+                                &mut in_thinking,
+                                &mut think_tokens,
                             )? {
                                 break;
                             }
@@ -962,6 +995,8 @@ impl ChatSession {
                             &mut full_text,
                             &mut generated_ids,
                             &mut finish_reason,
+                            &mut in_thinking,
+                            &mut think_tokens,
                         )? {
                             break;
                         }
@@ -973,6 +1008,13 @@ impl ChatSession {
             }
         } else {
             while generated_ids.len() < max_gen {
+                if let (Some(budget), Some(end_id)) = (params.thinking_budget, think_end_id)
+                    && in_thinking
+                    && think_tokens >= budget
+                    && next_tok != end_id
+                {
+                    next_tok = end_id;
+                }
                 if next_tok == self.tokenizer.eos_id || next_tok == self.tokenizer.pad_id {
                     finish_reason = "stop".to_string();
                     break;
@@ -984,6 +1026,8 @@ impl ChatSession {
                     &mut full_text,
                     &mut generated_ids,
                     &mut finish_reason,
+                    &mut in_thinking,
+                    &mut think_tokens,
                 )? {
                     break;
                 }

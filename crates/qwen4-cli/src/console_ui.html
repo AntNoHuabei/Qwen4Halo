@@ -78,8 +78,15 @@
     <div id="asrBar"><span id="asrStatus"></span><audio id="asrAudio" controls></audio></div>
     <div class="controls">
       <label>Temp <input id="temp" type="number" step="0.1" min="0" max="2" value="0.0" /></label>
-      <label>MaxTok <input id="maxTok" type="number" min="16" max="8192" value="512" /></label>
-      <label><input id="thinking" type="checkbox" /> Thinking</label>
+      <label>MaxTok <input id="maxTok" type="number" min="16" max="8192" value="1024" /></label>
+      <label>思考
+        <select id="thinkingEffort" title="切换思考深度（对应 OpenAI reasoning_effort 与 Thinking Budget）" onchange="onEffortChange()">
+          <option value="none" selected>关闭 (极速)</option>
+          <option value="low">低 (≤256 tok)</option>
+          <option value="medium">中 (≤1024 tok)</option>
+          <option value="high">高 (深度)</option>
+        </select>
+      </label>
       <label class="sec" style="padding:5px 10px;border-radius:10px;cursor:pointer;">上传图片<input id="fileIn" type="file" accept="image/*" style="display:none" onchange="onFile(event)" /></label>
       <button class="sec" id="micBtn" onclick="toggleMic()">语音输入</button>
       <span class="mic-meter" title="实时麦克风音量"><i id="micLevel"></i></span>
@@ -360,6 +367,14 @@ function appendMsg(role, text, imgUrl) {
   return { span, meta, thinkBox, thinkBody };
 }
 
+function onEffortChange() {
+  const eff = document.getElementById('thinkingEffort').value;
+  const maxEl = document.getElementById('maxTok');
+  const cur = parseInt(maxEl.value) || 512;
+  if (eff === 'medium' && cur < 2048) maxEl.value = 2048;
+  else if (eff === 'high' && cur < 4096) maxEl.value = 4096;
+}
+
 async function send() {
   const text = inputEl.value.trim();
   const hasLive = liveStream && frameRing.length > 0;
@@ -384,6 +399,7 @@ async function send() {
 
   const bot = appendMsg('assistant', '');
   const t0 = performance.now(); let tFirst = 0, chunks = 0, full = '', reasoning = '', usage = null, timings = null;
+  const effort = document.getElementById('thinkingEffort').value || 'none';
   try {
     const resp = await fetch('/v1/chat/completions', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -391,8 +407,8 @@ async function send() {
         model: 'qwen4-35b-a3b', messages: history, stream: true,
         stream_options: { include_usage: true },
         temperature: parseFloat(document.getElementById('temp').value) || 0,
-        max_tokens: parseInt(document.getElementById('maxTok').value) || 512,
-        enable_thinking: document.getElementById('thinking').checked
+        max_tokens: parseInt(document.getElementById('maxTok').value) || 1024,
+        reasoning_effort: effort
       })
     });
     const reader = resp.body.getReader(); const dec = new TextDecoder(); let buf = '';
