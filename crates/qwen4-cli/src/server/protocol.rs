@@ -120,7 +120,10 @@ pub fn build_timings_json(stats: &GenerationStats) -> Value {
     })
 }
 
-/// 将 OpenAI 消息数组转换为引擎内部 `ChatMessage`（处理多模态 `image_url`、`role="tool"` 及历史 `tool_calls`）。
+/// 将 OpenAI 消息数组转换为引擎内部 `ChatMessage`（严格对齐官方 `encoding_qwen4.py`）：
+/// - `role="tool"` 原生保留 `tool` 角色（`<|im_start|>tool\n...\n<|im_end|>\n`）
+/// - 历史 `assistant.tool_calls` 渲染为 Qwen4 原生 XML `<tool_call>\n<function=...>` 格式
+/// - `tools` 注入官方 Qwen4 XML 工具调用提示词
 pub fn convert_api_messages(req: &ChatCompletionRequest) -> Vec<ChatMessage> {
     let sys_aug = build_system_augmentation(
         req.tools.as_deref(),
@@ -132,36 +135,34 @@ pub fn convert_api_messages(req: &ChatCompletionRequest) -> Vec<ChatMessage> {
         .messages
         .iter()
         .map(|m| {
+            let role = if m.role == "developer" {
+                "system".to_string()
+            } else {
+                m.role.clone()
+            };
             let (mut content, images) = extract_message_parts(&m.content);
-            if m.role == "tool" {
+            if role == "tool" {
                 return ChatMessage {
-                    role: "user".to_string(),
-                    content: format!("<tool_response>\n{content}\n</tool_response>"),
+                    role,
+                    content: if content.ends_with('\n') {
+                        content
+                    } else {
+                        format!("{content}\n")
+                    },
                     images,
                 };
             }
-            if m.role == "assistant"
+            if role == "assistant"
                 && let Some(ref tcs) = m.tool_calls
             {
                 for tc in tcs {
-                    if let Some(func) = tc.get("function")
-                        && let Some(name) = func.get("name").and_then(|v| v.as_str())
-                    {
-                        let args = func
-                            .get("arguments")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("{}");
-                        if !content.is_empty() {
-                            content.push('\n');
-                        }
-                        content.push_str(&format!(
-                            "<tool_call>\n{{\"name\": \"{name}\", \"arguments\": {args}}}\n</tool_call>"
-                        ));
+                    if let Some(xml) = format_tool_call_xml(tc) {
+                        content.push_str(&xml);
                     }
                 }
             }
             ChatMessage {
-                role: m.role.clone(),
+                role,
                 content,
                 images,
             }
@@ -178,13 +179,36 @@ pub fn convert_api_messages(req: &ChatCompletionRequest) -> Vec<ChatMessage> {
                 0,
                 ChatMessage {
                     role: "system".to_string(),
-                    content: format!("You are Qwen, a helpful assistant.{sys_aug}"),
+                    content: sys_aug.trim_start().to_string(),
                     images: Vec::new(),
                 },
             );
         }
     }
     messages
+}
+
+/// 将历史 `assistant.tool_calls` 序列化为 Qwen4 官方 XML 格式（对齐 `encoding_qwen4.py::_tool_call_segments`）。
+fn format_tool_call_xml(tc: &Value) -> Option<String> {
+    let func = tc.get("function").unwrap_or(tc);
+    let name = func.get("name").and_then(|v| v.as_str())?;
+    let args_val: Value = match func.get("arguments") {
+        Some(Value::String(s)) => serde_json::from_str(s.trim()).unwrap_or_else(|_| json!({})),
+        Some(other) => other.clone(),
+        None => json!({}),
+    };
+    let mut out = format!("<tool_call>\n<function={name}>\n");
+    if let Some(map) = args_val.as_object() {
+        for (k, v) in map {
+            let v_str = match v {
+                Value::String(s) => s.clone(),
+                other => serde_json::to_string(other).unwrap_or_default(),
+            };
+            out.push_str(&format!("<parameter={k}>\n{v_str}\n</parameter>\n"));
+        }
+    }
+    out.push_str("</function>\n</tool_call>");
+    Some(out)
 }
 
 /// 解析思考模式开关与思考预算（兼容 `enable_thinking`、`chat_template_kwargs`、`reasoning_effort` 与 `thinking_budget`）。
@@ -255,7 +279,7 @@ fn extract_message_parts(val: &Value) -> (String, Vec<String>) {
     }
 }
 
-/// 为 Qwen4 注入 Hermes 风格工具声明与 JSON Schema 约束后缀。
+/// 为 Qwen4 注入官方 XML 工具声明（严格对齐 `encoding_qwen4.py::_render_tools_block`）与 JSON Schema 约束后缀。
 fn build_system_augmentation(
     tools: Option<&[Value]>,
     tool_choice: Option<&Value>,
@@ -267,14 +291,29 @@ fn build_system_augmentation(
         && !ts.is_empty()
         && !tools_disabled
     {
-        aug.push_str("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+        aug.push_str(
+            "\n\n# Tools\n\n\
+             You may call one or more functions to assist with the user query.\n\n\
+             You are provided with function signatures within <tools></tools> XML tags:\n\
+             <tools>\n",
+        );
         for t in ts {
             if let Ok(s) = serde_json::to_string(t) {
                 aug.push_str(&s);
                 aug.push('\n');
             }
         }
-        aug.push_str("</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>");
+        aug.push_str(
+            "</tools>\n\n\
+             If you choose to call a function, use exactly this format:\n\
+             <tool_call>\n\
+             <function={function-name}>\n\
+             <parameter={parameter-name}>\n\
+             {parameter-value}\n\
+             </parameter>\n\
+             </function>\n\
+             </tool_call>",
+        );
     }
     if let Some(rf) = response_format {
         match rf.get("type").and_then(|v| v.as_str()) {
@@ -332,8 +371,10 @@ pub fn extract_reasoning_content(text: &str) -> (Option<String>, String) {
     (r, content.trim_start_matches(['\r', '\n']).to_string())
 }
 
-/// 从输出文本中提取所有 `<tool_call>{...}</tool_call>` 块为标准 OpenAI `tool_calls` 数组。
-pub fn parse_qwen_tool_calls(text: &str) -> (String, Vec<Value>) {
+/// 从输出文本中提取所有 `<tool_call>...</tool_call>` 块为标准 OpenAI `tool_calls` 数组。
+/// 同时支持 Qwen4 官方 XML 格式（`<function=name><parameter=k>v</parameter></function>`）
+/// 与兼容 JSON 格式（`{"name": ..., "arguments": ...}`）。
+pub fn parse_qwen_tool_calls(text: &str, tools: Option<&[Value]>) -> (String, Vec<Value>) {
     let mut calls = Vec::new();
     let mut remaining = String::new();
     let mut rest = text;
@@ -346,7 +387,7 @@ pub fn parse_qwen_tool_calls(text: &str) -> (String, Vec<Value>) {
             rest = "";
             break;
         };
-        if let Some(call_val) = parse_single_tool_call(&after[..end], idx) {
+        if let Some(call_val) = parse_single_tool_call(&after[..end], idx, tools) {
             calls.push(call_val);
             idx += 1;
         }
@@ -356,8 +397,188 @@ pub fn parse_qwen_tool_calls(text: &str) -> (String, Vec<Value>) {
     (remaining.trim().to_string(), calls)
 }
 
-fn parse_single_tool_call(raw_json: &str, idx: usize) -> Option<Value> {
-    let val = serde_json::from_str::<Value>(raw_json.trim()).ok()?;
+/// 依据工具的 JSON Schema 推断参数期望类型（对齐官方 `qwen4_detector.py::_schema_type`）。
+fn schema_type(schema: Option<&Value>) -> Option<&'static str> {
+    let map = schema?.as_object()?;
+    if let Some(Value::String(s)) = map.get("type") {
+        return match s.to_ascii_lowercase().as_str() {
+            "string" => Some("string"),
+            "integer" => Some("integer"),
+            "number" => Some("number"),
+            "boolean" => Some("boolean"),
+            "object" => Some("object"),
+            "array" => Some("array"),
+            "null" => Some("null"),
+            _ => None,
+        };
+    }
+    if let Some(Value::Array(arr)) = map.get("type") {
+        for item in arr {
+            if let Some(s) = item.as_str()
+                && !s.eq_ignore_ascii_case("null")
+            {
+                return match s.to_ascii_lowercase().as_str() {
+                    "string" => Some("string"),
+                    "integer" => Some("integer"),
+                    "number" => Some("number"),
+                    "boolean" => Some("boolean"),
+                    "object" => Some("object"),
+                    "array" => Some("array"),
+                    _ => None,
+                };
+            }
+        }
+        return Some("null");
+    }
+    for union_key in ["anyOf", "oneOf"] {
+        if let Some(Value::Array(choices)) = map.get(union_key) {
+            for c in choices {
+                if let Some(t) = schema_type(Some(c))
+                    && t != "null"
+                {
+                    return Some(t);
+                }
+            }
+        }
+    }
+    if map.contains_key("properties") {
+        return Some("object");
+    }
+    if map.contains_key("items") {
+        return Some("array");
+    }
+    None
+}
+
+/// 按参数 Schema 解码 XML `<parameter>` 字符串值（对齐官方 `qwen4_detector.py::_decode_value`）。
+fn decode_xml_param_value(raw: &str, schema: Option<&Value>) -> Value {
+    let kind = schema_type(schema);
+    if kind == Some("string") {
+        return Value::String(raw.to_string());
+    }
+    let Ok(parsed) = serde_json::from_str::<Value>(raw) else {
+        return Value::String(raw.to_string());
+    };
+    match kind {
+        Some("integer") => match &parsed {
+            Value::Number(n) if n.is_i64() || n.is_u64() => parsed,
+            Value::Number(n) if n.as_f64().is_some_and(|f| f.fract() == 0.0) => {
+                json!(n.as_f64().unwrap() as i64)
+            }
+            _ => Value::String(raw.to_string()),
+        },
+        Some("number") => {
+            if parsed.is_number() {
+                parsed
+            } else {
+                Value::String(raw.to_string())
+            }
+        }
+        Some("boolean") => {
+            if parsed.is_boolean() {
+                parsed
+            } else {
+                Value::String(raw.to_string())
+            }
+        }
+        Some("object") => {
+            if parsed.is_object() {
+                parsed
+            } else {
+                Value::String(raw.to_string())
+            }
+        }
+        Some("array") => {
+            if parsed.is_array() {
+                parsed
+            } else {
+                Value::String(raw.to_string())
+            }
+        }
+        Some("null") => {
+            if parsed.is_null() {
+                Value::Null
+            } else {
+                Value::String(raw.to_string())
+            }
+        }
+        _ => parsed,
+    }
+}
+
+fn lookup_tool_properties<'a>(
+    func_name: &str,
+    tools: Option<&'a [Value]>,
+) -> Option<&'a serde_json::Map<String, Value>> {
+    let ts = tools?;
+    for t in ts {
+        let f = t.get("function").unwrap_or(t);
+        if f.get("name").and_then(|v| v.as_str()) == Some(func_name) {
+            return f
+                .get("parameters")
+                .and_then(|p| p.get("properties"))
+                .and_then(|p| p.as_object());
+        }
+    }
+    None
+}
+
+/// 解析单个 `<tool_call>` 内部内容：优先解析 Qwen4 原生 XML (`<function=...>`)，回退兼容 JSON。
+fn parse_single_tool_call(raw: &str, idx: usize, tools: Option<&[Value]>) -> Option<Value> {
+    let normalized = raw.replace("\r\n", "\n");
+    let trimmed = normalized.trim();
+
+    // 1. Qwen4 官方 XML 格式：<function=NAME>\n<parameter=KEY>\nVAL\n</parameter>\n</function>
+    if let Some(fn_start) = trimmed.find("<function=") {
+        let after_eq = &trimmed[fn_start + "<function=".len()..];
+        let gt = after_eq.find('>')?;
+        let name = after_eq[..gt].trim();
+        if name.is_empty() {
+            return None;
+        }
+        let after_open = &after_eq[gt + 1..];
+        let body = match after_open.rfind("</function>") {
+            Some(end) => &after_open[..end],
+            None => after_open,
+        };
+        let props = lookup_tool_properties(name, tools);
+        let mut args_map = serde_json::Map::new();
+        let mut rest = body;
+        while let Some(p_start) = rest.find("<parameter=") {
+            let after_peq = &rest[p_start + "<parameter=".len()..];
+            let Some(pgt) = after_peq.find('>') else {
+                break;
+            };
+            let key = after_peq[..pgt].trim();
+            let val_part = &after_peq[pgt + 1..];
+            let Some(p_end) = val_part.find("</parameter>") else {
+                break;
+            };
+            // 剥离 `<parameter=k>\n` 后紧跟的单个换行与 `\n</parameter>` 前的单个换行（保留值内原有空白）
+            let mut val_raw = &val_part[..p_end];
+            if let Some(stripped) = val_raw.strip_prefix('\n') {
+                val_raw = stripped;
+            }
+            if let Some(stripped) = val_raw.strip_suffix('\n') {
+                val_raw = stripped;
+            }
+            let prop_schema = props.and_then(|m| m.get(key));
+            args_map.insert(key.to_string(), decode_xml_param_value(val_raw, prop_schema));
+            rest = &val_part[p_end + "</parameter>".len()..];
+        }
+        let args_str = serde_json::to_string(&Value::Object(args_map)).unwrap_or_else(|_| "{}".into());
+        return Some(json!({
+            "id": format!("call_q4h_{idx}"),
+            "type": "function",
+            "function": {
+                "name": name,
+                "arguments": args_str
+            }
+        }));
+    }
+
+    // 2. 兼容 Hermes JSON 格式：{"name": "...", "arguments": {...}}
+    let val = serde_json::from_str::<Value>(trimmed).ok()?;
     let name = val.get("name").and_then(|v| v.as_str())?;
     let args_str = match val.get("arguments") {
         Some(Value::String(s)) => s.clone(),
@@ -390,26 +611,28 @@ enum ParseMode {
 
 /// 流式增量解析状态机：跨任意 BPE token 边界将 `<think>...</think>` 路由到 `reasoning_content`、
 /// `<tool_call>...</tool_call>` 路由到 `tool_calls`，正文零延迟直出到 `content`。
-pub struct StreamingOutputParser {
+pub struct StreamingOutputParser<'a> {
     buf: String,
     mode: ParseMode,
     tools_enabled: bool,
+    tools: Option<&'a [Value]>,
     trim_leading_nl: bool,
     tool_call_index: usize,
     pub emitted_tool_calls: bool,
 }
 
-impl StreamingOutputParser {
+impl<'a> StreamingOutputParser<'a> {
     const THINK_OPEN: &'static str = "<think>";
     const THINK_CLOSE: &'static str = "</think>";
     const TOOL_OPEN: &'static str = "<tool_call>";
     const TOOL_CLOSE: &'static str = "</tool_call>";
 
-    pub fn new(tools_enabled: bool) -> Self {
+    pub fn new(tools_enabled: bool, tools: Option<&'a [Value]>) -> Self {
         Self {
             buf: String::new(),
             mode: ParseMode::Normal,
             tools_enabled,
+            tools,
             trim_leading_nl: false,
             tool_call_index: 0,
             emitted_tool_calls: false,
@@ -531,7 +754,9 @@ impl StreamingOutputParser {
                         let raw_json = self.buf[..end].to_string();
                         self.buf.drain(..end + Self::TOOL_CLOSE.len());
                         self.mode = ParseMode::Normal;
-                        if let Some(call) = parse_single_tool_call(&raw_json, self.tool_call_index) {
+                        if let Some(call) =
+                            parse_single_tool_call(&raw_json, self.tool_call_index, self.tools)
+                        {
                             out.push(StreamDelta::ToolCall {
                                 index: self.tool_call_index,
                                 call,
@@ -583,13 +808,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_qwen_tool_calls() {
-        let raw = "Let me check.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Shanghai\"}}\n</tool_call>";
-        let (content, calls) = parse_qwen_tool_calls(raw);
-        assert_eq!(content, "Let me check.");
+    fn test_parse_qwen_tool_calls_xml_and_json() {
+        // 1. Qwen4 native XML format (with JSON-Schema string preservation + int/bool decoding)
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "list_files",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "depth": {"type": "integer"},
+                        "recursive": {"type": "boolean"}
+                    }
+                }
+            }
+        })];
+        let raw_xml = "我先看一下项目的结构。<tool_call>\n<function=list_files>\n<parameter=path>\nD:/code/Qwen4Halo\n</parameter>\n<parameter=depth>\n2\n</parameter>\n<parameter=recursive>\ntrue\n</parameter>\n</function>\n</tool_call>";
+        let (content, calls) = parse_qwen_tool_calls(raw_xml, Some(&tools));
+        assert_eq!(content, "我先看一下项目的结构。");
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0]["function"]["name"], "get_weather");
-        assert_eq!(calls[0]["function"]["arguments"], "{\"city\":\"Shanghai\"}");
+        assert_eq!(calls[0]["function"]["name"], "list_files");
+        let parsed_args: Value =
+            serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed_args["path"], "D:/code/Qwen4Halo");
+        assert_eq!(parsed_args["depth"], 2);
+        assert_eq!(parsed_args["recursive"], true);
+
+        // 2. Fallback Hermes JSON format
+        let raw_json = "Let me check.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Shanghai\"}}\n</tool_call>";
+        let (c2, calls2) = parse_qwen_tool_calls(raw_json, None);
+        assert_eq!(c2, "Let me check.");
+        assert_eq!(calls2.len(), 1);
+        assert_eq!(calls2[0]["function"]["name"], "get_weather");
+        assert_eq!(calls2[0]["function"]["arguments"], "{\"city\":\"Shanghai\"}");
     }
 
     #[test]
@@ -606,7 +858,7 @@ mod tests {
 
     #[test]
     fn test_streaming_output_parser_reasoning_and_tool_calls() {
-        let mut p = StreamingOutputParser::new(true);
+        let mut p = StreamingOutputParser::new(true, None);
         let mut deltas = Vec::new();
         for tok in [
             "<thi",
@@ -614,8 +866,7 @@ mod tests {
             "need temp.\n</th",
             "ink>\n\nChecking ",
             "<tool",
-            "_call>\n{\"name\":\"calc\",",
-            "\"arguments\":{\"x\":42}}\n</tool_",
+            "_call>\n<function=list_files>\n<parameter=path>\nD:/code/Qwen4Halo\n</parameter>\n</function>\n</tool_",
             "call>",
             " done.",
         ] {
@@ -648,7 +899,10 @@ mod tests {
             .collect();
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].0, 0);
-        assert_eq!(tools[0].1["function"]["name"], "calc");
-        assert_eq!(tools[0].1["function"]["arguments"], "{\"x\":42}");
+        assert_eq!(tools[0].1["function"]["name"], "list_files");
+        assert_eq!(
+            tools[0].1["function"]["arguments"],
+            "{\"path\":\"D:/code/Qwen4Halo\"}"
+        );
     }
 }

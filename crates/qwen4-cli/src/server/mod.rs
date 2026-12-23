@@ -71,21 +71,35 @@ fn format_request_log(tag: &str, stats: &GenerationStats) -> String {
     )
 }
 
-fn delta_to_json(ev: StreamDelta, reasoning_accum: &mut String) -> Value {
+fn delta_to_json_list(ev: StreamDelta, reasoning_accum: &mut String) -> Vec<Value> {
     match ev {
         StreamDelta::Reasoning(r) => {
             reasoning_accum.push_str(&r);
-            json!({"reasoning_content": r})
+            vec![json!({"reasoning_content": r})]
         }
-        StreamDelta::Content(c) => json!({"content": c}),
-        StreamDelta::ToolCall { index, call } => json!({
-            "tool_calls": [{
-                "index": index,
-                "id": call["id"],
-                "type": call["type"],
-                "function": call["function"]
-            }]
-        }),
+        StreamDelta::Content(c) => vec![json!({"content": c})],
+        // 按标准 OpenAI 流式工具调用线协议：先发 header（含 id/type/name/arguments=""），再发 arguments 增量
+        StreamDelta::ToolCall { index, call } => vec![
+            json!({
+                "tool_calls": [{
+                    "index": index,
+                    "id": call["id"],
+                    "type": call["type"],
+                    "function": {
+                        "name": call["function"]["name"],
+                        "arguments": ""
+                    }
+                }]
+            }),
+            json!({
+                "tool_calls": [{
+                    "index": index,
+                    "function": {
+                        "arguments": call["function"]["arguments"]
+                    }
+                }]
+            }),
+        ],
     }
 }
 
@@ -255,11 +269,35 @@ fn handle_chat_completions(
         };
         send_chunk(stream, &init_chunk);
 
-        let mut parser = StreamingOutputParser::new(tools_enabled);
+        let mut parser = StreamingOutputParser::new(tools_enabled, parsed.tools.as_deref());
         let mut reasoning_accum = String::new();
         let (_, stats) = session.generate_messages(&messages, &params, |piece| {
             for ev in parser.push(piece) {
-                let delta = delta_to_json(ev, &mut reasoning_accum);
+                for delta in delta_to_json_list(ev, &mut reasoning_accum) {
+                    let chunk = SseChunk {
+                        id: &req_id,
+                        object: "chat.completion.chunk",
+                        created,
+                        model: &model_name,
+                        system_fingerprint: SYSTEM_FINGERPRINT,
+                        choices: vec![SseChoice {
+                            index: 0,
+                            delta,
+                            finish_reason: None,
+                        }],
+                        usage: None,
+                        timings: None,
+                    };
+                    if !send_chunk(stream, &chunk) {
+                        return Ok(false);
+                    }
+                }
+            }
+            Ok(true)
+        })?;
+
+        for ev in parser.flush() {
+            for delta in delta_to_json_list(ev, &mut reasoning_accum) {
                 let chunk = SseChunk {
                     id: &req_id,
                     object: "chat.completion.chunk",
@@ -274,30 +312,8 @@ fn handle_chat_completions(
                     usage: None,
                     timings: None,
                 };
-                if !send_chunk(stream, &chunk) {
-                    return Ok(false);
-                }
+                let _ = send_chunk(stream, &chunk);
             }
-            Ok(true)
-        })?;
-
-        for ev in parser.flush() {
-            let delta = delta_to_json(ev, &mut reasoning_accum);
-            let chunk = SseChunk {
-                id: &req_id,
-                object: "chat.completion.chunk",
-                created,
-                model: &model_name,
-                system_fingerprint: SYSTEM_FINGERPRINT,
-                choices: vec![SseChoice {
-                    index: 0,
-                    delta,
-                    finish_reason: None,
-                }],
-                usage: None,
-                timings: None,
-            };
-            let _ = send_chunk(stream, &chunk);
         }
 
         let final_reason = if parser.emitted_tool_calls {
@@ -355,7 +371,8 @@ fn handle_chat_completions(
         .as_deref()
         .map(|r| session.tokenizer.encode(r, false).len())
         .unwrap_or(0);
-    let (clean_content, tool_calls) = parse_qwen_tool_calls(&without_think);
+    let (clean_content, tool_calls) =
+        parse_qwen_tool_calls(&without_think, parsed.tools.as_deref());
     let has_tools = !tool_calls.is_empty();
     let finish_reason = if has_tools {
         "tool_calls"
