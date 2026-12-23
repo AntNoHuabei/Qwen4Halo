@@ -200,6 +200,35 @@ pub struct Qwen4Kernels {
     fn_moe_grouped_down_accum_i8_q8: HipFunction,
     fn_hc_norm_quant_inject_batch: HipFunction,
     fn_wmma_i8_hc_up_gated_mean_q4: HipFunction,
+    fn_wmma_i8_hc_up_gated_mean_q8: HipFunction,
+    fn_hc_down_inject_q8: HipFunction,
+    fn_hc_up_gated_mean_q8: HipFunction,
+    fn_lin_in_proj_qkvzab_q8: HipFunction,
+    fn_full_qkv_proj_q8: HipFunction,
+    fn_shared_gate_up_swiglu_q8: HipFunction,
+    fn_shared_down_add_gated_q8: HipFunction,
+    fn_hc_down_inject2_q8: HipFunction,
+    fn_hc_up_gated_mean2_q8: HipFunction,
+    fn_lin_in_proj_qkvzab2_q8: HipFunction,
+    fn_full_qkv_proj2_q8: HipFunction,
+    fn_shared_gate_up_swiglu2_q8: HipFunction,
+    fn_shared_down_add_gated2_q8: HipFunction,
+    fn_hc_down_inject_batch_q8: HipFunction,
+    fn_hc_up_gated_mean_batch_q8: HipFunction,
+    fn_lin_in_proj_qkvzab_batch_q8: HipFunction,
+    fn_full_qkv_proj_batch_q8: HipFunction,
+    fn_shared_gate_up_swiglu_batch_q8: HipFunction,
+    fn_shared_down_add_gated_batch_q8: HipFunction,
+    fn_moe_dedup_small_batch: HipFunction,
+    fn_moe_dedup_gate_up_swiglu_q8: HipFunction,
+    fn_moe_dedup_down_accum_q8: HipFunction,
+    fn_gemv3_q8g32: HipFunction,
+    fn_hc_down_inject3_q8: HipFunction,
+    fn_hc_up_gated_mean3_q8: HipFunction,
+    fn_lin_in_proj_qkvzab3_q8: HipFunction,
+    fn_full_qkv_proj3_q8: HipFunction,
+    fn_shared_gate_up_swiglu3_q8: HipFunction,
+    fn_shared_down_add_gated3_q8: HipFunction,
 }
 
 impl Qwen4Kernels {
@@ -457,6 +486,54 @@ impl Qwen4Kernels {
             mod_prefill_wmma.get_function("moe_grouped_gate_up_swiglu_i8_q8g32")?;
         let fn_moe_grouped_down_accum_i8_q8 =
             mod_prefill_wmma.get_function("moe_grouped_down_accum_i8_q8g32")?;
+        let fn_wmma_i8_hc_up_gated_mean_q8 =
+            mod_prefill_wmma.get_function("wmma_i8_hc_up_gated_mean_q8g32")?;
+        let fn_hc_down_inject_q8 = mod_gemv_quant.get_function("hc_down_inject_q8g32_f32")?;
+        let fn_hc_up_gated_mean_q8 = mod_gemv_quant.get_function("hc_up_gated_mean_q8g32_f32")?;
+        let fn_lin_in_proj_qkvzab_q8 =
+            mod_gemv_quant.get_function("lin_in_proj_qkvzab_q8g32_f32")?;
+        let fn_full_qkv_proj_q8 = mod_gemv_quant.get_function("full_qkv_proj_q8g32_f32")?;
+        let fn_shared_gate_up_swiglu_q8 =
+            mod_gemv_quant.get_function("shared_gate_up_swiglu_q8g32_f32")?;
+        let fn_shared_down_add_gated_q8 =
+            mod_gemv_quant.get_function("shared_down_add_gated_q8g32_f32")?;
+        let fn_hc_down_inject2_q8 = mod_gemv_batch2.get_function("hc_down_inject2_q8g32_f32")?;
+        let fn_hc_up_gated_mean2_q8 =
+            mod_gemv_batch2.get_function("hc_up_gated_mean2_q8g32_f32")?;
+        let fn_lin_in_proj_qkvzab2_q8 =
+            mod_gemv_batch2.get_function("lin_in_proj_qkvzab2_q8g32_f32")?;
+        let fn_full_qkv_proj2_q8 = mod_gemv_batch2.get_function("full_qkv_proj2_q8g32_f32")?;
+        let fn_shared_gate_up_swiglu2_q8 =
+            mod_gemv_batch2.get_function("shared_gate_up_swiglu2_q8g32_f32")?;
+        let fn_shared_down_add_gated2_q8 =
+            mod_gemv_batch2.get_function("shared_down_add_gated2_q8g32_f32")?;
+        let fn_hc_down_inject_batch_q8 =
+            mod_prefill_q4.get_function("hc_down_inject_batch_q8g32_f32")?;
+        let fn_hc_up_gated_mean_batch_q8 =
+            mod_prefill_q4.get_function("hc_up_gated_mean_batch_q8g32_f32")?;
+        let fn_lin_in_proj_qkvzab_batch_q8 =
+            mod_prefill_q4.get_function("lin_in_proj_qkvzab_batch_q8g32_f32")?;
+        let fn_full_qkv_proj_batch_q8 =
+            mod_prefill_q4.get_function("full_qkv_proj_batch_q8g32_f32")?;
+        let fn_shared_gate_up_swiglu_batch_q8 =
+            mod_prefill_q4.get_function("shared_gate_up_swiglu_batch_q8g32_f32")?;
+        let fn_shared_down_add_gated_batch_q8 =
+            mod_prefill_q4.get_function("shared_down_add_gated_batch_q8g32_f32")?;
+        let fn_moe_dedup_small_batch = mod_prefill_q4.get_function("moe_dedup_small_batch")?;
+        let fn_moe_dedup_gate_up_swiglu_q8 =
+            mod_prefill_q4.get_function("moe_dedup_gate_up_swiglu_q8g32")?;
+        let fn_moe_dedup_down_accum_q8 =
+            mod_prefill_q4.get_function("moe_dedup_down_accum_q8g32")?;
+        let fn_gemv3_q8g32 = mod_prefill_q4.get_function("gemv3_q8g32_f32")?;
+        let fn_hc_down_inject3_q8 = mod_prefill_q4.get_function("hc_down_inject3_q8g32_f32")?;
+        let fn_hc_up_gated_mean3_q8 = mod_prefill_q4.get_function("hc_up_gated_mean3_q8g32_f32")?;
+        let fn_lin_in_proj_qkvzab3_q8 =
+            mod_prefill_q4.get_function("lin_in_proj_qkvzab3_q8g32_f32")?;
+        let fn_full_qkv_proj3_q8 = mod_prefill_q4.get_function("full_qkv_proj3_q8g32_f32")?;
+        let fn_shared_gate_up_swiglu3_q8 =
+            mod_prefill_q4.get_function("shared_gate_up_swiglu3_q8g32_f32")?;
+        let fn_shared_down_add_gated3_q8 =
+            mod_prefill_q4.get_function("shared_down_add_gated3_q8g32_f32")?;
 
         Ok(Self {
             _mod_elem: mod_elem,
@@ -624,6 +701,35 @@ impl Qwen4Kernels {
             fn_moe_grouped_down_accum_i8_q8,
             fn_hc_norm_quant_inject_batch,
             fn_wmma_i8_hc_up_gated_mean_q4,
+            fn_wmma_i8_hc_up_gated_mean_q8,
+            fn_hc_down_inject_q8,
+            fn_hc_up_gated_mean_q8,
+            fn_lin_in_proj_qkvzab_q8,
+            fn_full_qkv_proj_q8,
+            fn_shared_gate_up_swiglu_q8,
+            fn_shared_down_add_gated_q8,
+            fn_hc_down_inject2_q8,
+            fn_hc_up_gated_mean2_q8,
+            fn_lin_in_proj_qkvzab2_q8,
+            fn_full_qkv_proj2_q8,
+            fn_shared_gate_up_swiglu2_q8,
+            fn_shared_down_add_gated2_q8,
+            fn_hc_down_inject_batch_q8,
+            fn_hc_up_gated_mean_batch_q8,
+            fn_lin_in_proj_qkvzab_batch_q8,
+            fn_full_qkv_proj_batch_q8,
+            fn_shared_gate_up_swiglu_batch_q8,
+            fn_shared_down_add_gated_batch_q8,
+            fn_moe_dedup_small_batch,
+            fn_moe_dedup_gate_up_swiglu_q8,
+            fn_moe_dedup_down_accum_q8,
+            fn_gemv3_q8g32,
+            fn_hc_down_inject3_q8,
+            fn_hc_up_gated_mean3_q8,
+            fn_lin_in_proj_qkvzab3_q8,
+            fn_full_qkv_proj3_q8,
+            fn_shared_gate_up_swiglu3_q8,
+            fn_shared_down_add_gated3_q8,
         })
     }
 }

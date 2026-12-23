@@ -278,8 +278,8 @@ impl Qwen4Model {
         )?;
 
         self.run_hc_pre_on(&mtp.final_hc_mixer, &mtp.mtp_streams)?;
-        self.lm_head
-            .matvec(&self.ops, &self.stream, &self.block_in, &self.logits_dev)?;
+        let mtp_head = mtp.draft_lm_head.as_ref().unwrap_or(&self.lm_head);
+        mtp_head.matvec(&self.ops, &self.stream, &self.block_in, &self.logits_dev)?;
         self.ops.argmax_f32(
             &self.stream,
             &self.logits_dev,
@@ -537,6 +537,30 @@ impl Qwen4Model {
                 )?;
                 ran_inject = true;
             }
+            (
+                GpuLinear::Q8G32 {
+                    qs: dq,
+                    scales: ds,
+                    m: md,
+                    k,
+                },
+                Some(GpuLinear::Bf16 { w: wi, m: mi, .. }),
+            ) => {
+                self.ops.hc_down_inject2_q8g32_f32(
+                    &self.stream,
+                    dq,
+                    ds,
+                    wi,
+                    &self.hc_normed2,
+                    &self.hc_lowrank2,
+                    &self.hc_inj_logits2,
+                    *md,
+                    *mi,
+                    *k,
+                    1.0 / (tc.hc_count as f32),
+                )?;
+                ran_inject = true;
+            }
             (GpuLinear::Q4G64 { qs, scales, m, k }, _) => {
                 self.ops.gemv2_q4g64_silu_scale_f32(
                     &self.stream,
@@ -563,6 +587,19 @@ impl Qwen4Model {
         match &hc.up {
             GpuLinear::Q4G64 { qs, scales, .. } => {
                 self.ops.hc_up_gated_mean2_q4g64_f32(
+                    &self.stream,
+                    qs,
+                    scales,
+                    &self.hc_lowrank2,
+                    &self.hc_normed2,
+                    &self.block_in2,
+                    tc.hc_count as u32,
+                    tc.hidden_size as u32,
+                    tc.hc_lowrank as u32,
+                )?;
+            }
+            GpuLinear::Q8G32 { qs, scales, .. } => {
+                self.ops.hc_up_gated_mean2_q8g32_f32(
                     &self.stream,
                     qs,
                     scales,
@@ -639,6 +676,46 @@ impl Qwen4Model {
                 &self.shared_scalar2,
             )?;
             self.ops.shared_down_add_gated2_q4g64_f32(
+                &self.stream,
+                dq,
+                ds,
+                &self.shared_act_buf2,
+                &self.shared_scalar2,
+                &self.block_out2,
+                hidden,
+                inter,
+            )?;
+            Ok(())
+        } else if let (
+            GpuLinear::Q8G32 {
+                qs: gq, scales: gs, ..
+            },
+            GpuLinear::Q8G32 {
+                qs: uq, scales: us, ..
+            },
+            GpuLinear::Q8G32 {
+                qs: dq, scales: ds, ..
+            },
+        ) = (&mlp.shared_gate, &mlp.shared_up, &mlp.shared_down)
+        {
+            self.ops.shared_gate_up_swiglu2_q8g32_f32(
+                &self.stream,
+                gq,
+                gs,
+                uq,
+                us,
+                &self.block_in2,
+                &self.shared_act_buf2,
+                inter,
+                hidden,
+            )?;
+            mlp.shared_expert_gate.matvec2(
+                &self.ops,
+                &self.stream,
+                &self.block_in2,
+                &self.shared_scalar2,
+            )?;
+            self.ops.shared_down_add_gated2_q8g32_f32(
                 &self.stream,
                 dq,
                 ds,
@@ -806,6 +883,20 @@ impl Qwen4Model {
                             &self.lin_qkv2, &self.lin_z2, &self.lin_a2, &self.lin_b2,
                             *mq, *mz, *ma, *mb, *k,
                         )?;
+                    } else if let (
+                        GpuLinear::Q8G32 { qs: qq, scales: qs, m: mq, k },
+                        GpuLinear::Q8G32 { qs: zq, scales: zs, m: mz, .. },
+                        GpuLinear::Q8G32 { qs: aq, scales: as_, m: ma, .. },
+                        GpuLinear::Q8G32 { qs: bq, scales: bs, m: mb, .. },
+                    ) = (&w.in_proj_qkv, &w.in_proj_z, &w.in_proj_a, &w.in_proj_b)
+                    {
+                        self.ops.lin_in_proj_qkvzab2_q8g32_f32(
+                            &self.stream,
+                            qq, qs, zq, zs, aq, as_, bq, bs,
+                            &self.block_in2,
+                            &self.lin_qkv2, &self.lin_z2, &self.lin_a2, &self.lin_b2,
+                            *mq, *mz, *ma, *mb, *k,
+                        )?;
                     } else {
                         w.in_proj_qkv
                             .matvec2(&self.ops, &self.stream, &self.block_in2, &self.lin_qkv2)?;
@@ -892,24 +983,47 @@ impl Qwen4Model {
                     let rot_dim = ((tc.head_dim as f64) * tc.partial_rotary_factor).round() as u32;
                     let theta = tc.rope_parameters.rope_theta as f32;
 
-                    w.q_proj.matvec2(
-                        &self.ops,
-                        &self.stream,
-                        &self.block_in2,
-                        &self.full_q_and_gate2,
-                    )?;
-                    self.ops.split_q_gate_f32(
-                        &self.stream,
-                        &self.full_q_and_gate2,
-                        &self.full_q2,
-                        &self.full_gate2,
-                        2 * nqh,
-                        hd,
-                    )?;
-                    w.k_proj
-                        .matvec2(&self.ops, &self.stream, &self.block_in2, &self.full_k2)?;
-                    w.v_proj
-                        .matvec2(&self.ops, &self.stream, &self.block_in2, &self.full_v2)?;
+                    if let (
+                        GpuLinear::Q8G32 { qs: qq, scales: qs, m: mq, k },
+                        GpuLinear::Q8G32 { qs: kq, scales: ks, m: mk, .. },
+                        GpuLinear::Q8G32 { qs: vq, scales: vs, m: mv, .. },
+                    ) = (&w.q_proj, &w.k_proj, &w.v_proj)
+                    {
+                        self.ops.full_qkv_proj2_q8g32_f32(
+                            &self.stream,
+                            qq, qs, kq, ks, vq, vs,
+                            &self.block_in2,
+                            &self.full_q_and_gate2, &self.full_k2, &self.full_v2,
+                            *mq, *mk, *mv, *k,
+                        )?;
+                        self.ops.split_q_gate_f32(
+                            &self.stream,
+                            &self.full_q_and_gate2,
+                            &self.full_q2,
+                            &self.full_gate2,
+                            2 * nqh,
+                            hd,
+                        )?;
+                    } else {
+                        w.q_proj.matvec2(
+                            &self.ops,
+                            &self.stream,
+                            &self.block_in2,
+                            &self.full_q_and_gate2,
+                        )?;
+                        self.ops.split_q_gate_f32(
+                            &self.stream,
+                            &self.full_q_and_gate2,
+                            &self.full_q2,
+                            &self.full_gate2,
+                            2 * nqh,
+                            hd,
+                        )?;
+                        w.k_proj
+                            .matvec2(&self.ops, &self.stream, &self.block_in2, &self.full_k2)?;
+                        w.v_proj
+                            .matvec2(&self.ops, &self.stream, &self.block_in2, &self.full_v2)?;
+                    }
 
                     self.ops.rmsnorm_grouped_f32_bf16w(
                         &self.stream,
@@ -1055,25 +1169,46 @@ impl Qwen4Model {
                     dn_qs,
                     dn_scales,
                 } => {
-                    self.ops.moe_topk_gate_up_swiglu2_q8g32(
+                    let ps = &self.prefill_scratch;
+                    self.ops.moe_dedup_small_batch(
+                        &self.stream,
+                        &self.topk_indices2,
+                        &self.topk_weights2,
+                        &ps.moe_exp_tokens,
+                        &ps.dedup_mask,
+                        &ps.moe_exp_slots,
+                        &ps.moe_exp_weights,
+                        &ps.moe_exp_counts,
+                        2,
+                        tc.num_experts_per_tok as u32,
+                    )?;
+                    self.ops.moe_dedup_gate_up_swiglu_q8g32(
                         &self.stream,
                         gu_qs,
                         gu_scales,
                         &self.block_in2,
-                        &self.topk_indices2,
+                        &ps.moe_exp_tokens,
+                        &ps.dedup_mask,
+                        &ps.moe_exp_slots,
+                        &ps.moe_exp_counts,
                         &self.moe_inter2,
+                        2,
                         tc.num_experts_per_tok as u32,
                         tc.moe_intermediate_size as u32,
                         hidden,
                     )?;
-                    self.ops.moe_topk_down_accum2_q8g32(
+                    self.ops.moe_dedup_down_accum_q8g32(
                         &self.stream,
                         dn_qs,
                         dn_scales,
                         &self.moe_inter2,
-                        &self.topk_indices2,
-                        &self.topk_weights2,
+                        &ps.moe_exp_tokens,
+                        &ps.dedup_mask,
+                        &ps.moe_exp_slots,
+                        &ps.moe_exp_weights,
+                        &ps.moe_exp_counts,
                         &self.block_out2,
+                        2,
                         tc.num_experts_per_tok as u32,
                         hidden,
                         tc.moe_intermediate_size as u32,
@@ -1353,6 +1488,20 @@ impl Qwen4Model {
                             &ps.lin_qkv, &ps.lin_z, &ps.lin_a, &ps.lin_b,
                             batch, *mq, *mz, *ma, *mb, *k,
                         )?;
+                    } else if let (
+                        GpuLinear::Q8G32 { qs: qq, scales: qs, m: mq, k },
+                        GpuLinear::Q8G32 { qs: zq, scales: zs, m: mz, .. },
+                        GpuLinear::Q8G32 { qs: aq, scales: as_, m: ma, .. },
+                        GpuLinear::Q8G32 { qs: bq, scales: bs, m: mb, .. },
+                    ) = (&w.in_proj_qkv, &w.in_proj_z, &w.in_proj_a, &w.in_proj_b)
+                    {
+                        self.ops.lin_in_proj_qkvzab_batch_q8g32_f32(
+                            &self.stream,
+                            qq, qs, zq, zs, aq, as_, bq, bs,
+                            &ps.block_in,
+                            &ps.lin_qkv, &ps.lin_z, &ps.lin_a, &ps.lin_b,
+                            batch, *mq, *mz, *ma, *mb, *k,
+                        )?;
                     } else {
                         w.in_proj_qkv.matvec_batch(&self.ops, &self.stream, &ps.block_in, &ps.lin_qkv, batch)?;
                         w.in_proj_z.matvec_batch(&self.ops, &self.stream, &ps.block_in, &ps.lin_z, batch)?;
@@ -1397,12 +1546,30 @@ impl Qwen4Model {
                     let rot_dim = ((tc.head_dim as f64) * tc.partial_rotary_factor).round() as u32;
                     let theta = tc.rope_parameters.rope_theta as f32;
 
-                    w.q_proj.matvec_batch(&self.ops, &self.stream, &ps.block_in, &ps.full_q_and_gate, batch)?;
-                    self.ops.split_q_gate_f32(
-                        &self.stream, &ps.full_q_and_gate, &ps.full_q, &ps.full_gate, batch * nqh, hd,
-                    )?;
-                    w.k_proj.matvec_batch(&self.ops, &self.stream, &ps.block_in, &ps.full_k, batch)?;
-                    w.v_proj.matvec_batch(&self.ops, &self.stream, &ps.block_in, &ps.full_v, batch)?;
+                    if let (
+                        GpuLinear::Q8G32 { qs: qq, scales: qs, m: mq, k },
+                        GpuLinear::Q8G32 { qs: kq, scales: ks, m: mk, .. },
+                        GpuLinear::Q8G32 { qs: vq, scales: vs, m: mv, .. },
+                    ) = (&w.q_proj, &w.k_proj, &w.v_proj)
+                    {
+                        self.ops.full_qkv_proj_batch_q8g32_f32(
+                            &self.stream,
+                            qq, qs, kq, ks, vq, vs,
+                            &ps.block_in,
+                            &ps.full_q_and_gate, &ps.full_k, &ps.full_v,
+                            batch, *mq, *mk, *mv, *k,
+                        )?;
+                        self.ops.split_q_gate_f32(
+                            &self.stream, &ps.full_q_and_gate, &ps.full_q, &ps.full_gate, batch * nqh, hd,
+                        )?;
+                    } else {
+                        w.q_proj.matvec_batch(&self.ops, &self.stream, &ps.block_in, &ps.full_q_and_gate, batch)?;
+                        self.ops.split_q_gate_f32(
+                            &self.stream, &ps.full_q_and_gate, &ps.full_q, &ps.full_gate, batch * nqh, hd,
+                        )?;
+                        w.k_proj.matvec_batch(&self.ops, &self.stream, &ps.block_in, &ps.full_k, batch)?;
+                        w.v_proj.matvec_batch(&self.ops, &self.stream, &ps.block_in, &ps.full_v, batch)?;
+                    }
 
                     self.ops.rmsnorm_grouped_f32_bf16w(
                         &self.stream, &ps.full_q, &w.q_norm, &ps.full_q, batch * nqh, hd, false, eps, 1.0,
@@ -1475,13 +1642,40 @@ impl Qwen4Model {
                     )?;
                 }
                 GpuMoeExperts::Q8G32 { gu_qs, gu_scales, dn_qs, dn_scales } => {
-                    self.ops.moe_topk_gate_up_swiglu_batch_q8g32(
-                        &self.stream, gu_qs, gu_scales, &ps.block_in, &ps.topk_indices, &ps.moe_inter,
+                    self.ops.moe_dedup_small_batch(
+                        &self.stream,
+                        &ps.topk_indices,
+                        &ps.topk_weights,
+                        &ps.moe_exp_tokens,
+                        &ps.dedup_mask,
+                        &ps.moe_exp_slots,
+                        &ps.moe_exp_weights,
+                        &ps.moe_exp_counts,
+                        batch,
+                        tc.num_experts_per_tok as u32,
+                    )?;
+                    self.ops.moe_dedup_gate_up_swiglu_q8g32(
+                        &self.stream,
+                        gu_qs, gu_scales,
+                        &ps.block_in,
+                        &ps.moe_exp_tokens,
+                        &ps.dedup_mask,
+                        &ps.moe_exp_slots,
+                        &ps.moe_exp_counts,
+                        &ps.moe_inter,
                         batch, tc.num_experts_per_tok as u32, tc.moe_intermediate_size as u32, hidden,
                     )?;
-                    self.ops.moe_topk_down_accum_batch_q8g32(
-                        &self.stream, dn_qs, dn_scales, &ps.moe_inter, &ps.topk_indices, &ps.topk_weights,
-                        &ps.block_out, batch, tc.num_experts_per_tok as u32, hidden, tc.moe_intermediate_size as u32,
+                    self.ops.moe_dedup_down_accum_q8g32(
+                        &self.stream,
+                        dn_qs, dn_scales,
+                        &ps.moe_inter,
+                        &ps.moe_exp_tokens,
+                        &ps.dedup_mask,
+                        &ps.moe_exp_slots,
+                        &ps.moe_exp_weights,
+                        &ps.moe_exp_counts,
+                        &ps.block_out,
+                        batch, tc.num_experts_per_tok as u32, hidden, tc.moe_intermediate_size as u32,
                     )?;
                 }
                 GpuMoeExperts::Bf16 { .. } => bail!("Batch-3 verify requires Q8_G32 or Q4_G64 MoE experts"),
@@ -1501,6 +1695,23 @@ impl Qwen4Model {
                     &self.ops, &self.stream, &ps.block_in, &ps.shared_scalar, batch,
                 )?;
                 self.ops.shared_down_add_gated_batch_q4g64_f32(
+                    &self.stream, dq, ds, &ps.shared_act_buf, &ps.shared_scalar, &ps.block_out,
+                    batch, hidden, tc.shared_expert_intermediate_size as u32,
+                )?;
+            } else if let (
+                GpuLinear::Q8G32 { qs: gq, scales: gs, .. },
+                GpuLinear::Q8G32 { qs: uq, scales: us, .. },
+                GpuLinear::Q8G32 { qs: dq, scales: ds, .. },
+            ) = (&mlp.shared_gate, &mlp.shared_up, &mlp.shared_down)
+            {
+                self.ops.shared_gate_up_swiglu_batch_q8g32_f32(
+                    &self.stream, gq, gs, uq, us, &ps.block_in, &ps.shared_act_buf,
+                    batch, tc.shared_expert_intermediate_size as u32, hidden,
+                )?;
+                mlp.shared_expert_gate.matvec_batch(
+                    &self.ops, &self.stream, &ps.block_in, &ps.shared_scalar, batch,
+                )?;
+                self.ops.shared_down_add_gated_batch_q8g32_f32(
                     &self.stream, dq, ds, &ps.shared_act_buf, &ps.shared_scalar, &ps.block_out,
                     batch, hidden, tc.shared_expert_intermediate_size as u32,
                 )?;

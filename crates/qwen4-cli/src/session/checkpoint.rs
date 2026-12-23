@@ -8,7 +8,7 @@
 use qwen4_model::ModelStateCheckpoint;
 
 pub struct CheckpointEntry {
-    pub tokens: Vec<u32>,
+    pub tokens: Vec<u64>,
     pub checkpoint: ModelStateCheckpoint,
     bytes: usize,
     last_used: u64,
@@ -45,11 +45,11 @@ impl CheckpointPool {
         &self.entries[idx]
     }
 
-    pub fn contains_exact(&self, tokens: &[u32]) -> bool {
+    pub fn contains_exact(&self, tokens: &[u64]) -> bool {
         self.entries.iter().any(|e| e.tokens.as_slice() == tokens)
     }
 
-    pub fn insert(&mut self, tokens: Vec<u32>, checkpoint: ModelStateCheckpoint) {
+    pub fn insert(&mut self, tokens: Vec<u64>, checkpoint: ModelStateCheckpoint) {
         if tokens.is_empty() {
             return;
         }
@@ -87,7 +87,7 @@ impl CheckpointPool {
     }
 
     /// 查找与 `prompt_ids` 严格匹配的最长前缀快照（严格小于 `prompt_ids.len()`，保留至少 1 token 用于计算 logits）。
-    pub fn find_longest_prefix(&mut self, prompt_ids: &[u32]) -> Option<usize> {
+    pub fn find_longest_prefix(&mut self, prompt_ids: &[u64]) -> Option<usize> {
         let best_idx = self
             .entries
             .iter()

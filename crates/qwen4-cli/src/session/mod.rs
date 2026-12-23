@@ -300,14 +300,22 @@ impl ChatSession {
     }
 
     fn snapshot_live_state_if_worthwhile(&mut self) {
-        if self.cached_tokens.len() < 16
-            || self.cached_tokens.len() != self.model.seq_pos
-            || self.checkpoints.contains_exact(&self.cached_tokens)
+        let keys: Vec<u64> = if !self.cached_mm_keys.is_empty()
+            && self.cached_mm_keys.len() == self.model.seq_pos
         {
+            self.cached_mm_keys.clone()
+        } else if !self.cached_tokens.is_empty()
+            && self.cached_tokens.len() == self.model.seq_pos
+        {
+            self.cached_tokens.iter().map(|&t| t as u64).collect()
+        } else {
+            return;
+        };
+        if keys.len() < 16 || self.checkpoints.contains_exact(&keys) {
             return;
         }
         match self.model.capture_checkpoint() {
-            Ok(ckpt) => self.checkpoints.insert(self.cached_tokens.clone(), ckpt),
+            Ok(ckpt) => self.checkpoints.insert(keys, ckpt),
             Err(e) => eprintln!("  [checkpoint-warn] capture_checkpoint failed: {e}"),
         }
     }
@@ -494,9 +502,16 @@ impl ChatSession {
         } else {
             // 切换会话前先将当前活态存入 RAM 快照池
             self.snapshot_live_state_if_worthwhile();
-            if let Some(best_idx) = self.checkpoints.find_longest_prefix(&prompt_ids) {
+            let prompt_keys: Vec<u64> = prompt_ids.iter().map(|&t| t as u64).collect();
+            if let Some(best_idx) = self.checkpoints.find_longest_prefix(&prompt_keys) {
                 let t_rest = Instant::now();
-                let restored_tokens = self.checkpoints.entry(best_idx).tokens.clone();
+                let restored_tokens: Vec<u32> = self
+                    .checkpoints
+                    .entry(best_idx)
+                    .tokens
+                    .iter()
+                    .map(|&k| k as u32)
+                    .collect();
                 self.model
                     .restore_checkpoint(&self.checkpoints.entry(best_idx).checkpoint)?;
                 self.cached_mm_keys.clear();
@@ -786,6 +801,9 @@ impl ChatSession {
                 .enumerate()
                 .all(|(i, &t)| step_keys[i] == t as u64);
 
+        let mut checkpoint_restored = false;
+        let mut checkpoint_restore_ms = 0.0f64;
+
         let start_idx = if mm_live_hit {
             let idx = self.cached_mm_keys.len();
             if use_mtp_spec
@@ -807,9 +825,50 @@ impl ChatSession {
             idx
         } else {
             self.snapshot_live_state_if_worthwhile();
-            self.reset()?;
-            0
+            if let Some(best_idx) = self.checkpoints.find_longest_prefix(&step_keys) {
+                let t_rest = Instant::now();
+                let restored_keys = self.checkpoints.entry(best_idx).tokens.clone();
+                self.model
+                    .restore_checkpoint(&self.checkpoints.entry(best_idx).checkpoint)?;
+                self.cached_tokens.clear();
+                self.cached_mm_keys = restored_keys;
+                checkpoint_restored = true;
+                checkpoint_restore_ms = t_rest.elapsed().as_secs_f64() * 1e3;
+                let idx = self.cached_mm_keys.len();
+                if use_mtp_spec
+                    && idx > 0
+                    && self.model.mtp.as_ref().is_some_and(|m| m.seq_pos < idx)
+                {
+                    self.model.mtp_fill_kv_only(all_ple_toks[idx], idx - 1)?;
+                }
+                println!(
+                    "  [mm-checkpoint-hit] restored {idx}/{} tokens in {:.2}ms (pool={} slots, {:.0} MB)",
+                    step_keys.len(),
+                    checkpoint_restore_ms,
+                    self.checkpoints.len(),
+                    self.checkpoints.total_bytes() as f64 / (1024.0 * 1024.0)
+                );
+                idx
+            } else {
+                if !self.cached_mm_keys.is_empty() {
+                    let common = step_keys
+                        .iter()
+                        .zip(self.cached_mm_keys.iter())
+                        .take_while(|(a, b)| a == b)
+                        .count();
+                    println!(
+                        "  [mm-cache miss] matched={common}/{} (new_len={}) -> saved live state to pool ({} slots)",
+                        self.cached_mm_keys.len(),
+                        step_keys.len(),
+                        self.checkpoints.len()
+                    );
+                }
+                self.reset()?;
+                0
+            }
         };
+
+        let new_prefill = total.saturating_sub(start_idx);
 
         // 将连续文本段和连续视觉段分批送入 Batch Prefill
         let mut idx = start_idx;
@@ -873,6 +932,13 @@ impl ChatSession {
             }
         }
 
+        // 较大多模态 Prefill 后顺手留一份解码前快照，避免工具调用重试/切换时重复全量计算
+        if new_prefill >= 256 && total > 1 {
+            self.cached_tokens.clear();
+            self.cached_mm_keys = step_keys[..total - 1].to_vec();
+            self.snapshot_live_state_if_worthwhile();
+        }
+
         let mut first_greedy_tok = None;
         let mut first_topk_cands = None;
         let mut logits = Vec::new();
@@ -907,8 +973,8 @@ impl ChatSession {
         Ok(PrefillOutcome {
             prompt_tokens: total,
             cached_prefix_tokens: start_idx,
-            checkpoint_restored: false,
-            checkpoint_restore_ms: 0.0,
+            checkpoint_restored,
+            checkpoint_restore_ms,
             first_greedy_tok,
             first_topk_cands,
             logits,

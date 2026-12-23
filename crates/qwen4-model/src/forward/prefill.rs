@@ -15,16 +15,14 @@ use super::weights::{
 /// 彻底杜绝 40K~1M 长上下文增量 Prefill 触发 `HIP code 719`。
 #[inline]
 fn adaptive_prefill_chunk_b(base_pos: usize) -> usize {
-    if base_pos < 8_192 {
+    if base_pos < 16_384 {
         PREFILL_MAX_B
-    } else if base_pos < 32_768 {
-        512
     } else if base_pos < 65_536 {
-        256
+        1024
     } else if base_pos < 262_144 {
-        128
+        512
     } else {
-        64
+        256
     }
 }
 
@@ -170,7 +168,7 @@ impl Qwen4Model {
             && tc.hc_count == 4
             && tc.hidden_size == 2048
             && tc.hc_lowrank == 256
-            && let GpuLinear::Q4G64 { qs: up_qs, scales: up_sc, .. } = &hc.up
+            && matches!(&hc.up, GpuLinear::Q4G64 { .. } | GpuLinear::Q8G32 { .. })
         {
             let inj_bf16 = match &hc.block_inject {
                 Some(GpuLinear::Bf16 { w, .. }) => Some(w),
@@ -215,18 +213,37 @@ impl Qwen4Model {
                 batch,
                 tc.hc_lowrank as u32,
             )?;
-            self.ops.wmma_i8_hc_up_gated_mean_q4g64(
-                &self.stream,
-                up_qs,
-                up_sc,
-                &ps.x_i8_scratch,
-                &ps.x_i8_scales,
-                &ps.hc_normed,
-                &ps.block_in,
-                batch,
-                tc.hc_count as u32,
-                tc.hidden_size as u32,
-            )?;
+            match &hc.up {
+                GpuLinear::Q4G64 { qs: up_qs, scales: up_sc, .. } => {
+                    self.ops.wmma_i8_hc_up_gated_mean_q4g64(
+                        &self.stream,
+                        up_qs,
+                        up_sc,
+                        &ps.x_i8_scratch,
+                        &ps.x_i8_scales,
+                        &ps.hc_normed,
+                        &ps.block_in,
+                        batch,
+                        tc.hc_count as u32,
+                        tc.hidden_size as u32,
+                    )?;
+                }
+                GpuLinear::Q8G32 { qs: up_qs, scales: up_sc, .. } => {
+                    self.ops.wmma_i8_hc_up_gated_mean_q8g32(
+                        &self.stream,
+                        up_qs,
+                        up_sc,
+                        &ps.x_i8_scratch,
+                        &ps.x_i8_scales,
+                        &ps.hc_normed,
+                        &ps.block_in,
+                        batch,
+                        tc.hc_count as u32,
+                        tc.hidden_size as u32,
+                    )?;
+                }
+                _ => unreachable!(),
+            }
             return Ok(());
         }
         if fuse_prev_broadcast {
@@ -287,6 +304,18 @@ impl Qwen4Model {
                     1.0 / (tc.hc_count as f32),
                 )?;
             }
+            (
+                GpuLinear::Q8G32 { qs: dq, scales: ds, m: md, k },
+                Some(GpuLinear::Bf16 { w: ib, m: mi, .. }),
+            ) => {
+                self.ops.hc_down_inject_batch_q8g32_f32(
+                    &self.stream,
+                    dq, ds, ib,
+                    &ps.hc_normed, &ps.hc_lowrank, &ps.hc_inj_logits,
+                    batch, *md, *mi, *k,
+                    1.0 / (tc.hc_count as f32),
+                )?;
+            }
             _ => {
                 hc.down.matvec_batch(
                     &self.ops, &self.stream, &ps.hc_normed, &ps.hc_lowrank, batch,
@@ -307,6 +336,14 @@ impl Qwen4Model {
         match &hc.up {
             GpuLinear::Q4G64 { qs, scales, .. } => {
                 self.ops.hc_up_gated_mean_batch_q4g64_f32(
+                    &self.stream,
+                    qs, scales,
+                    &ps.hc_lowrank, &ps.hc_normed, &ps.block_in,
+                    batch, tc.hc_count as u32, tc.hidden_size as u32, tc.hc_lowrank as u32,
+                )?;
+            }
+            GpuLinear::Q8G32 { qs, scales, .. } => {
+                self.ops.hc_up_gated_mean_batch_q8g32_f32(
                     &self.stream,
                     qs, scales,
                     &ps.hc_lowrank, &ps.hc_normed, &ps.block_in,
@@ -460,6 +497,20 @@ impl Qwen4Model {
                         ) = (&w.in_proj_qkv, &w.in_proj_z, &w.in_proj_a, &w.in_proj_b)
                         {
                             self.ops.lin_in_proj_qkvzab_batch_q4g64_f32(
+                                &self.stream,
+                                qq, qs, zq, zs, aq, as_, bq, bs,
+                                &ps.block_in,
+                                &ps.lin_qkv, &ps.lin_z, &ps.lin_a, &ps.lin_b,
+                                batch, *mq, *mz, *ma, *mb, *k,
+                            )?;
+                        } else if let (
+                            GpuLinear::Q8G32 { qs: qq, scales: qs, m: mq, k },
+                            GpuLinear::Q8G32 { qs: zq, scales: zs, m: mz, .. },
+                            GpuLinear::Q8G32 { qs: aq, scales: as_, m: ma, .. },
+                            GpuLinear::Q8G32 { qs: bq, scales: bs, m: mb, .. },
+                        ) = (&w.in_proj_qkv, &w.in_proj_z, &w.in_proj_a, &w.in_proj_b)
+                        {
+                            self.ops.lin_in_proj_qkvzab_batch_q8g32_f32(
                                 &self.stream,
                                 qq, qs, zq, zs, aq, as_, bq, bs,
                                 &ps.block_in,
@@ -815,6 +866,23 @@ impl Qwen4Model {
                     &self.ops, &self.stream, &ps.block_in, &ps.shared_scalar, batch,
                 )?;
                 self.ops.shared_down_add_gated_batch_q4g64_f32(
+                    &self.stream, dq, ds, &ps.shared_act_buf, &ps.shared_scalar, &ps.block_out,
+                    batch, hidden, tc.shared_expert_intermediate_size as u32,
+                )?;
+            } else if let (
+                GpuLinear::Q8G32 { qs: gq, scales: gs, .. },
+                GpuLinear::Q8G32 { qs: uq, scales: us, .. },
+                GpuLinear::Q8G32 { qs: dq, scales: ds, .. },
+            ) = (&mlp.shared_gate, &mlp.shared_up, &mlp.shared_down)
+            {
+                self.ops.shared_gate_up_swiglu_batch_q8g32_f32(
+                    &self.stream, gq, gs, uq, us, &ps.block_in, &ps.shared_act_buf,
+                    batch, tc.shared_expert_intermediate_size as u32, hidden,
+                )?;
+                mlp.shared_expert_gate.matvec_batch(
+                    &self.ops, &self.stream, &ps.block_in, &ps.shared_scalar, batch,
+                )?;
+                self.ops.shared_down_add_gated_batch_q8g32_f32(
                     &self.stream, dq, ds, &ps.shared_act_buf, &ps.shared_scalar, &ps.block_out,
                     batch, hidden, tc.shared_expert_intermediate_size as u32,
                 )?;

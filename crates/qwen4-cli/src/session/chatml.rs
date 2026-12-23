@@ -111,16 +111,79 @@ fn canonical_assistant_post_think_text(content: &str, tool_calls: &[ChatToolCall
     s
 }
 
-/// 归约 `<tool_call>` 之前的空白差异，使模型实际输出的 `\n<tool_call>` 与重构键能稳定匹配。
+/// 将 `<tool_call>` 内部参数按参数名字典序规范化（键序无关），消除模型原生生成参数顺序与
+/// `serde_json::Map` 字母序不一致导致的 64K+ 长对话前缀缓存失配。
+fn canonicalize_single_tool_call(block: &str) -> String {
+    let trimmed = block.trim();
+    let Some(fn_start) = trimmed.find("<function=") else {
+        return trimmed.to_string();
+    };
+    let after_fn = &trimmed[fn_start + "<function=".len()..];
+    let Some(fn_end) = after_fn.find('>') else {
+        return trimmed.to_string();
+    };
+    let fn_name = after_fn[..fn_end].trim();
+    let mut rest = &after_fn[fn_end + 1..];
+    if let Some(close_fn) = rest.rfind("</function>") {
+        rest = &rest[..close_fn];
+    }
+
+    let mut params: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let mut cursor = rest;
+    while let Some(p_start) = cursor.find("<parameter=") {
+        let after_p = &cursor[p_start + "<parameter=".len()..];
+        let Some(p_name_end) = after_p.find('>') else {
+            break;
+        };
+        let p_name = after_p[..p_name_end].trim().to_string();
+        let val_start = &after_p[p_name_end + 1..];
+        let Some(p_close) = val_start.find("</parameter>") else {
+            break;
+        };
+        let p_val = val_start[..p_close]
+            .strip_prefix('\n')
+            .unwrap_or(&val_start[..p_close]);
+        let p_val = p_val.strip_suffix('\n').unwrap_or(p_val).to_string();
+        params.insert(p_name, p_val);
+        cursor = &val_start[p_close + "</parameter>".len()..];
+    }
+
+    let mut out = format!("<tool_call><function={fn_name}>");
+    for (k, v) in params {
+        out.push_str(&format!("<parameter={k}>{v}</parameter>"));
+    }
+    out.push_str("</function></tool_call>");
+    out
+}
+
+/// 归约 `<tool_call>` 前后空白差异并对参数按名称排序，使模型原生输出与重构键 100% 稳定匹配。
 fn normalize_post_think_key(raw: &str) -> String {
     let trimmed = raw.trim();
-    if let Some(pos) = trimmed.find("<tool_call>") {
-        let before = trimmed[..pos].trim_end();
-        let after = trimmed[pos..].trim();
-        format!("{before}{after}")
-    } else {
-        trimmed.to_string()
+    if !trimmed.contains("<tool_call>") {
+        return trimmed.to_string();
     }
+    let mut out = String::with_capacity(trimmed.len());
+    let mut cursor = trimmed;
+    while let Some(start) = cursor.find("<tool_call>") {
+        let before = cursor[..start].trim();
+        if !before.is_empty() {
+            out.push_str(before);
+        }
+        let after_open = &cursor[start + "<tool_call>".len()..];
+        if let Some(end) = after_open.find("</tool_call>") {
+            out.push_str(&canonicalize_single_tool_call(&after_open[..end]));
+            cursor = &after_open[end + "</tool_call>".len()..];
+        } else {
+            out.push_str(cursor[start..].trim());
+            cursor = "";
+            break;
+        }
+    }
+    let tail = cursor.trim();
+    if !tail.is_empty() {
+        out.push_str(tail);
+    }
+    out
 }
 
 /// 在 `assistant_token_cache` 中按 `(reasoning, post_think)` 归一化匹配模型实际生成时的原始 token ID 序列，
@@ -403,5 +466,21 @@ mod tests {
         );
         let hit = find_cached_assistant_tokens(Some(&cache), "Checking screenshot...", &post);
         assert_eq!(hit, Some(&[101u32, 102, 103, 104][..]));
+
+        // Verify key-order-insensitive matching (model emitted file_path before content, serde_json sorts content before file_path!)
+        let mut cache2 = VecDeque::new();
+        let raw_reversed = "Fixing...\n</think>\n\n<tool_call>\n<function=write>\n<parameter=file_path>\na.html\n</parameter>\n<parameter=content>\n<h1>hi</h1>\n</parameter>\n</function>\n</tool_call>";
+        cache2.push_back((raw_reversed.to_string(), vec![201, 202, 203]));
+        let post2 = canonical_assistant_post_think_text(
+            "",
+            &[ChatToolCall {
+                name: "write".into(),
+                arguments: json!({"content": "<h1>hi</h1>", "file_path": "a.html"}),
+            }],
+        );
+        assert_eq!(
+            find_cached_assistant_tokens(Some(&cache2), "Fixing...", &post2),
+            Some(&[201u32, 202, 203][..])
+        );
     }
 }

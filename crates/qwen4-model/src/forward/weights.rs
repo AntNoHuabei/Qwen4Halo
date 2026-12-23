@@ -561,6 +561,7 @@ pub struct GpuMtpHead {
     pub mlp_hc: GpuHyperConnection,
     pub mlp: GpuMoeWeights,
     pub final_hc_mixer: GpuHyperConnection,
+    pub draft_lm_head: Option<GpuLinear>,
     pub k_cache: DeviceBuffer,
     pub v_cache: DeviceBuffer,
     pub k_scales: Option<DeviceBuffer>,
@@ -653,6 +654,11 @@ impl GpuMtpHead {
                 )?,
             },
             final_hc_mixer: GpuHyperConnection::load(rt, file, "mtp.hyper_connection_mixer", false)?,
+            draft_lm_head: if file.entry("mtp.lm_head.weight").is_some() {
+                Some(GpuLinear::load_from_q4halo(rt, file, "mtp.lm_head.weight")?)
+            } else {
+                None
+            },
             k_cache: rt.alloc_device(kv_bytes)?,
             v_cache: rt.alloc_device(kv_bytes)?,
             k_scales: if scale_bytes > 0 { Some(rt.alloc_device(scale_bytes)?) } else { None },
@@ -716,6 +722,7 @@ pub(super) struct PrefillBatchScratch {
     pub(super) moe_exp_tokens: DeviceBuffer,
     pub(super) moe_exp_slots: DeviceBuffer,
     pub(super) moe_exp_weights: DeviceBuffer,
+    pub(super) dedup_mask: DeviceBuffer,
     pub(super) shared_act_buf: DeviceBuffer,
     pub(super) shared_up_buf: DeviceBuffer,
     pub(super) shared_down_buf: DeviceBuffer,
@@ -779,6 +786,7 @@ impl PrefillBatchScratch {
             moe_exp_tokens: rt.alloc_device(tc.num_experts * b * 4)?,
             moe_exp_slots: rt.alloc_device(tc.num_experts * b * 4)?,
             moe_exp_weights: rt.alloc_device(tc.num_experts * b * 4)?,
+            dedup_mask: rt.alloc_device(128)?,
             shared_act_buf: rt.alloc_device(b * tc.shared_expert_intermediate_size * 4)?,
             shared_up_buf: rt.alloc_device(b * tc.shared_expert_intermediate_size * 4)?,
             shared_down_buf: rt.alloc_device(b * tc.hidden_size * 4)?,

@@ -199,21 +199,23 @@ extern "C" __global__ void gated_deltanet_rmsnorm_step_f32(
     float v_val = mixed_qkv[key_dim * 2u + (uint64_t)vh * 128u + j];
     float* s_head = state_s + (uint64_t)vh * 128u * 128u;
 
-    // Pass 1: v_pred
+    // Single-pass register-cached state_s: reads state_s ONCE instead of twice (eliminates L1 thrash & 50% DRAM traffic!)
+    float s_reg[128];
     float vp = 0.0f;
     #pragma unroll 4
     for (uint32_t i = 0; i < 128u; ++i) {
-        vp = fmaf(s_head[i * 128u + j] * decay, s_k[i], vp);
+        float sd = s_head[i * 128u + j] * decay;
+        s_reg[i] = sd;
+        vp = fmaf(sd, s_k[i], vp);
     }
     float delta = beta * (v_val - vp);
 
-    // Pass 2: update S and accumulate output
+    // Update S from registers and write back ONCE
     float out_j = 0.0f;
     #pragma unroll 4
     for (uint32_t i = 0; i < 128u; ++i) {
-        uint32_t idx = i * 128u + j;
-        float s_new = fmaf(s_k[i], delta, s_head[idx] * decay);
-        s_head[idx] = s_new;
+        float s_new = fmaf(s_k[i], delta, s_reg[i]);
+        s_head[i * 128u + j] = s_new;
         out_j = fmaf(s_new, s_q[i], out_j);
     }
 

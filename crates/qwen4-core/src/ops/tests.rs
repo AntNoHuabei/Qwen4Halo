@@ -1785,5 +1785,136 @@ fn det_val(i: usize) -> f32 {
                 "[8060S MoE Q8_G32 Bench] 1 layer (top-8, 2048x512): {avg_us:.1} us | {eff_gbs:.1} GB/s | 40 layers = {:.2} ms",
                 avg_us * 40.0 / 1000.0
             );
+
+            // 4. Cross-Token Deduplicated MoE Q8_G32 (B=2 and B=3) exact parity vs B=3 non-dedup
+            {
+                let d_exp = rt.alloc_device(24 * 4).unwrap();
+                let d_mask = rt.alloc_device(24 * 4).unwrap();
+                let d_slots = rt.alloc_device(24 * 4 * 4).unwrap();
+                let d_w = rt.alloc_device(24 * 4 * 4).unwrap();
+                let d_cnt = rt.alloc_device(4).unwrap();
+
+                ops.moe_dedup_small_batch(
+                    &stream, &idx_dev, &tw_dev, &d_exp, &d_mask, &d_slots, &d_w, &d_cnt, 3, top_k as u32,
+                ).unwrap();
+                ops.moe_dedup_gate_up_swiglu_q8g32(
+                    &stream, &gu_q_dev, &gu_s_dev, &x_dev, &d_exp, &d_mask, &d_slots, &d_cnt, &h_dev,
+                    3, top_k as u32, inter as u32, hidden as u32,
+                ).unwrap();
+                ops.moe_dedup_down_accum_q8g32(
+                    &stream, &dn_q_dev, &dn_s_dev, &h_dev, &d_exp, &d_mask, &d_slots, &d_w, &d_cnt, &y_dev,
+                    3, top_k as u32, hidden as u32, inter as u32,
+                ).unwrap();
+                stream.synchronize().unwrap();
+
+                let mut y_dedup = vec![0.0f32; 3 * hidden];
+                y_dev.copy_to_slice(&mut y_dedup).unwrap();
+                for (tok_i, ref_v) in [(0usize, &ref0), (1usize, &ref1), (2usize, &ref2)] {
+                    let rel = y_dedup[tok_i * hidden..(tok_i + 1) * hidden]
+                        .iter()
+                        .zip(ref_v.iter())
+                        .map(|(a, b)| (a - b).abs() / b.abs().max(1.0))
+                        .fold(0.0f32, f32::max);
+                    assert!(rel < 1e-4, "Dedup MoE Q8_G32 B=3 tok={tok_i} rel_err={rel}");
+                }
+            }
+
+            // 5. Fused Q8_G32 HC Up Gated Mean (B=1, B=2, B=3, and W8A8 WMMA B=65!)
+            {
+                let (hc, hd, lr, batch_hc) = (4usize, 2048usize, 256usize, 65usize);
+                let w_up_f32: Vec<f32> = (0..hc * hd * lr).map(|i| det_val(i + 101) * 0.2).collect();
+                let q8_up = quantize_f32_to_q8g32(&w_up_f32, hc * hd, lr);
+                let deq_up = dequantize_q8g32(&q8_up);
+                let lr_x: Vec<f32> = (0..batch_hc * lr).map(|i| det_val(i + 211) * 0.8).collect();
+                let h_norm: Vec<f32> = (0..batch_hc * hc * hd).map(|i| det_val(i + 307) * 0.6).collect();
+                let h_norm_bf16: Vec<u16> = h_norm.iter().map(|&v| f32_to_bf16(v)).collect();
+
+                let wq_dev = rt.alloc_device(q8_up.qs.len()).unwrap();
+                let ws_dev = rt.alloc_device(q8_up.scales.len() * 4).unwrap();
+                let lrx_dev = rt.alloc_device(batch_hc * lr * 4).unwrap();
+                let hn_dev = rt.alloc_device(batch_hc * hc * hd * 4).unwrap();
+                let hn16_dev = rt.alloc_device(batch_hc * hc * hd * 2).unwrap();
+                let out_dev = rt.alloc_device(batch_hc * hd * 4).unwrap();
+                wq_dev.copy_from_slice(&to_u8(&q8_up.qs)).unwrap();
+                ws_dev.copy_from_slice(&q8_up.scales).unwrap();
+                lrx_dev.copy_from_slice(&lr_x).unwrap();
+                hn_dev.copy_from_slice(&h_norm).unwrap();
+                hn16_dev.copy_from_slice(&h_norm_bf16).unwrap();
+
+                let cpu_hc_up = |b: usize, use_bf16_hn: bool| -> Vec<f32> {
+                    let mut out = vec![0.0f32; hd];
+                    for d in 0..hd {
+                        let mut acc = 0.0f64;
+                        for s in 0..hc {
+                            let row = s * hd + d;
+                            let mut dot = 0.0f64;
+                            for kk in 0..lr {
+                                dot += deq_up[row * lr + kk] as f64 * lr_x[b * lr + kk] as f64;
+                            }
+                            let gate = 1.0 / (1.0 + (-dot).exp());
+                            let hn_v = if use_bf16_hn {
+                                bf16_to_f32(h_norm_bf16[(b * hc + s) * hd + d]) as f64
+                            } else {
+                                h_norm[(b * hc + s) * hd + d] as f64
+                            };
+                            acc += gate * hn_v;
+                        }
+                        out[d] = (acc / hc as f64) as f32;
+                    }
+                    out
+                };
+
+                ops.hc_up_gated_mean_q8g32_f32(
+                    &stream, &wq_dev, &ws_dev, &lrx_dev, &hn_dev, &out_dev, hc as u32, hd as u32, lr as u32,
+                ).unwrap();
+                stream.synchronize().unwrap();
+                let mut o1 = vec![0.0f32; hd];
+                out_dev.copy_to_slice(&mut o1).unwrap();
+                let r0 = cpu_hc_up(0, false);
+                let e1 = o1.iter().zip(&r0).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(e1 < 1e-4, "hc_up_gated_mean_q8g32 B=1 max_err={e1}");
+
+                ops.hc_up_gated_mean2_q8g32_f32(
+                    &stream, &wq_dev, &ws_dev, &lrx_dev, &hn_dev, &out_dev, hc as u32, hd as u32, lr as u32,
+                ).unwrap();
+                stream.synchronize().unwrap();
+                let mut o2 = vec![0.0f32; 2 * hd];
+                out_dev.copy_to_slice(&mut o2).unwrap();
+                let r1 = cpu_hc_up(1, false);
+                let e2 = o2[hd..2 * hd].iter().zip(&r1).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(e2 < 1e-4, "hc_up_gated_mean2_q8g32 B=2 max_err={e2}");
+
+                ops.hc_up_gated_mean_batch_q8g32_f32(
+                    &stream, &wq_dev, &ws_dev, &lrx_dev, &hn_dev, &out_dev, 3, hc as u32, hd as u32, lr as u32,
+                ).unwrap();
+                stream.synchronize().unwrap();
+                let mut o3 = vec![0.0f32; 3 * hd];
+                out_dev.copy_to_slice(&mut o3).unwrap();
+                let r2 = cpu_hc_up(2, false);
+                let e3 = o3[2 * hd..3 * hd].iter().zip(&r2).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(e3 < 1e-4, "hc_up_gated_mean_batch_q8g32 B=3 max_err={e3}");
+
+                // W8A8 WMMA HC Up Gated Mean (B=65)
+                let xi8_hc = rt.alloc_device(batch_hc * lr).unwrap();
+                let xsc_hc = rt.alloc_device(batch_hc * 4).unwrap();
+                ops.quantize_f32_to_i8_per_row(&stream, &lrx_dev, &xi8_hc, &xsc_hc, batch_hc as u32, lr as u32).unwrap();
+                ops.wmma_i8_hc_up_gated_mean_q8g32(
+                    &stream, &wq_dev, &ws_dev, &xi8_hc, &xsc_hc, &hn16_dev, &out_dev,
+                    batch_hc as u32, hc as u32, hd as u32,
+                ).unwrap();
+                stream.synchronize().unwrap();
+                let mut o65 = vec![0.0f32; batch_hc * hd];
+                out_dev.copy_to_slice(&mut o65).unwrap();
+                let r64 = cpu_hc_up(64, true);
+                let mut dot = 0.0f64; let mut ng = 0.0f64; let mut nc = 0.0f64;
+                for d in 0..hd {
+                    let g = o65[64 * hd + d] as f64;
+                    let c = r64[d] as f64;
+                    dot += g * c; ng += g * g; nc += c * c;
+                }
+                let cos_hc = dot / (ng.sqrt() * nc.sqrt());
+                println!("[8060S W8A8 WMMA HC Up Q8_G32] B=65 tok=64 cos={cos_hc:.6}");
+                assert!(cos_hc > 0.9995, "wmma_i8_hc_up_gated_mean_q8g32 cos={cos_hc}");
+            }
         }
     }

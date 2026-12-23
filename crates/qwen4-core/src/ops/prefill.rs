@@ -167,6 +167,25 @@ impl Qwen4Kernels {
         m: u32,
         k: u32,
     ) -> Result<()> {
+        if batch == 3 {
+            let mut qp = w_qs.as_ptr();
+            let mut sp = w_scales.as_ptr();
+            let mut xp = x.as_ptr();
+            let mut yp = y.as_ptr();
+            let mut mm = m;
+            let mut kk = k;
+            let mut params = [
+                &mut qp as *mut _ as *mut c_void,
+                &mut sp as *mut _ as *mut c_void,
+                &mut xp as *mut _ as *mut c_void,
+                &mut yp as *mut _ as *mut c_void,
+                &mut mm as *mut _ as *mut c_void,
+                &mut kk as *mut _ as *mut c_void,
+            ];
+            return unsafe {
+                self.fn_gemv3_q8g32.launch([m.div_ceil(8), 1, 1], [256, 1, 1], 0, stream, &mut params)
+            };
+        }
         // `gemm_q8g32_batch_f32` allocates `float acc[PREFILL_MAX_B=8]` on device stack;
         // chunk larger batches into <= 8-token tiles to prevent stack buffer overflow.
         let mut qp = w_qs.as_ptr();
@@ -1639,4 +1658,652 @@ impl Qwen4Kernels {
         }
     }
 
+    pub fn wmma_i8_hc_up_gated_mean_q8g32(
+        &self,
+        stream: &HipStream,
+        w_qs: &DeviceBuffer,
+        w_scales: &DeviceBuffer,
+        x_i8: &DeviceBuffer,
+        x_scales: &DeviceBuffer,
+        h_norm_bf16: &DeviceBuffer,
+        mixed_out: &DeviceBuffer,
+        batch: u32,
+        hc_count: u32,
+        hidden: u32,
+    ) -> Result<()> {
+        let mut qp = w_qs.as_ptr();
+        let mut wsp = w_scales.as_ptr();
+        let mut xp = x_i8.as_ptr();
+        let mut xsp = x_scales.as_ptr();
+        let mut hnp = h_norm_bf16.as_ptr();
+        let mut op = mixed_out.as_ptr();
+        let mut bb = batch;
+        let mut hc = hc_count;
+        let mut hd = hidden;
+        let mut params = [
+            &mut qp as *mut _ as *mut c_void,
+            &mut wsp as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut xsp as *mut _ as *mut c_void,
+            &mut hnp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut bb as *mut _ as *mut c_void,
+            &mut hc as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_wmma_i8_hc_up_gated_mean_q8.launch(
+                [hidden.div_ceil(64), batch.div_ceil(64), 1],
+                [256, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    pub fn hc_down_inject_batch_q8g32_f32(
+        &self,
+        stream: &HipStream,
+        wd_qs: &DeviceBuffer,
+        wd_scales: &DeviceBuffer,
+        wi_bf16: &DeviceBuffer,
+        x: &DeviceBuffer,
+        y_down: &DeviceBuffer,
+        y_inj: &DeviceBuffer,
+        batch: u32,
+        m_down: u32,
+        m_inj: u32,
+        k: u32,
+        inv_scale: f32,
+    ) -> Result<()> {
+        let mut wdq = wd_qs.as_ptr();
+        let mut wds = wd_scales.as_ptr();
+        let mut wib = wi_bf16.as_ptr();
+        let mut xp = x.as_ptr();
+        let mut ydp = y_down.as_ptr();
+        let mut yip = y_inj.as_ptr();
+        let mut bb = batch;
+        let mut md = m_down;
+        let mut mi = m_inj;
+        let mut kk = k;
+        let mut sc = inv_scale;
+        if batch == 3 {
+            let mut params3 = [
+                &mut wdq as *mut _ as *mut c_void,
+                &mut wds as *mut _ as *mut c_void,
+                &mut wib as *mut _ as *mut c_void,
+                &mut xp as *mut _ as *mut c_void,
+                &mut ydp as *mut _ as *mut c_void,
+                &mut yip as *mut _ as *mut c_void,
+                &mut md as *mut _ as *mut c_void,
+                &mut mi as *mut _ as *mut c_void,
+                &mut kk as *mut _ as *mut c_void,
+                &mut sc as *mut _ as *mut c_void,
+            ];
+            return unsafe {
+                self.fn_hc_down_inject3_q8.launch(
+                    [(m_down + m_inj).div_ceil(4), 1, 1],
+                    [128, 1, 1],
+                    0,
+                    stream,
+                    &mut params3,
+                )
+            };
+        }
+        let mut params = [
+            &mut wdq as *mut _ as *mut c_void,
+            &mut wds as *mut _ as *mut c_void,
+            &mut wib as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut ydp as *mut _ as *mut c_void,
+            &mut yip as *mut _ as *mut c_void,
+            &mut bb as *mut _ as *mut c_void,
+            &mut md as *mut _ as *mut c_void,
+            &mut mi as *mut _ as *mut c_void,
+            &mut kk as *mut _ as *mut c_void,
+            &mut sc as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_hc_down_inject_batch_q8.launch(
+                [(m_down + m_inj).div_ceil(4), 1, 1],
+                [128, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    pub fn hc_up_gated_mean_batch_q8g32_f32(
+        &self,
+        stream: &HipStream,
+        w_qs: &DeviceBuffer,
+        w_scales: &DeviceBuffer,
+        lowrank_x: &DeviceBuffer,
+        h_norm: &DeviceBuffer,
+        mixed_out: &DeviceBuffer,
+        batch: u32,
+        hc_count: u32,
+        hidden: u32,
+        lowrank: u32,
+    ) -> Result<()> {
+        let mut qp = w_qs.as_ptr();
+        let mut sp = w_scales.as_ptr();
+        let mut xp = lowrank_x.as_ptr();
+        let mut hp = h_norm.as_ptr();
+        let mut op = mixed_out.as_ptr();
+        let mut bb = batch;
+        let mut hc = hc_count;
+        let mut hd = hidden;
+        let mut lr = lowrank;
+        if batch == 3 {
+            let mut params3 = [
+                &mut qp as *mut _ as *mut c_void,
+                &mut sp as *mut _ as *mut c_void,
+                &mut xp as *mut _ as *mut c_void,
+                &mut hp as *mut _ as *mut c_void,
+                &mut op as *mut _ as *mut c_void,
+                &mut hc as *mut _ as *mut c_void,
+                &mut hd as *mut _ as *mut c_void,
+                &mut lr as *mut _ as *mut c_void,
+            ];
+            return unsafe {
+                self.fn_hc_up_gated_mean3_q8.launch(
+                    [hidden.div_ceil(16), 1, 1],
+                    [256, 1, 1],
+                    0,
+                    stream,
+                    &mut params3,
+                )
+            };
+        }
+        let mut params = [
+            &mut qp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut hp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut bb as *mut _ as *mut c_void,
+            &mut hc as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+            &mut lr as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_hc_up_gated_mean_batch_q8.launch(
+                [hidden.div_ceil(16), 1, 1],
+                [256, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    pub fn lin_in_proj_qkvzab_batch_q8g32_f32(
+        &self,
+        stream: &HipStream,
+        w_qkv_qs: &DeviceBuffer,
+        w_qkv_s: &DeviceBuffer,
+        w_z_qs: &DeviceBuffer,
+        w_z_s: &DeviceBuffer,
+        w_a_qs: &DeviceBuffer,
+        w_a_s: &DeviceBuffer,
+        w_b_qs: &DeviceBuffer,
+        w_b_s: &DeviceBuffer,
+        x: &DeviceBuffer,
+        y_qkv: &DeviceBuffer,
+        y_z: &DeviceBuffer,
+        y_a: &DeviceBuffer,
+        y_b: &DeviceBuffer,
+        batch: u32,
+        m_qkv: u32,
+        m_z: u32,
+        m_a: u32,
+        m_b: u32,
+        k: u32,
+    ) -> Result<()> {
+        let mut qq = w_qkv_qs.as_ptr();
+        let mut qs = w_qkv_s.as_ptr();
+        let mut zq = w_z_qs.as_ptr();
+        let mut zs = w_z_s.as_ptr();
+        let mut aq = w_a_qs.as_ptr();
+        let mut as_ = w_a_s.as_ptr();
+        let mut bq = w_b_qs.as_ptr();
+        let mut bs = w_b_s.as_ptr();
+        let mut xp = x.as_ptr();
+        let mut yq = y_qkv.as_ptr();
+        let mut yz = y_z.as_ptr();
+        let mut ya = y_a.as_ptr();
+        let mut yb = y_b.as_ptr();
+        let mut bb = batch;
+        let mut mq = m_qkv;
+        let mut mz = m_z;
+        let mut ma = m_a;
+        let mut mb = m_b;
+        let mut kk = k;
+        let total = m_qkv + m_z + m_a + m_b;
+        if batch == 3 {
+            let mut params3 = [
+                &mut qq as *mut _ as *mut c_void,
+                &mut qs as *mut _ as *mut c_void,
+                &mut zq as *mut _ as *mut c_void,
+                &mut zs as *mut _ as *mut c_void,
+                &mut aq as *mut _ as *mut c_void,
+                &mut as_ as *mut _ as *mut c_void,
+                &mut bq as *mut _ as *mut c_void,
+                &mut bs as *mut _ as *mut c_void,
+                &mut xp as *mut _ as *mut c_void,
+                &mut yq as *mut _ as *mut c_void,
+                &mut yz as *mut _ as *mut c_void,
+                &mut ya as *mut _ as *mut c_void,
+                &mut yb as *mut _ as *mut c_void,
+                &mut mq as *mut _ as *mut c_void,
+                &mut mz as *mut _ as *mut c_void,
+                &mut ma as *mut _ as *mut c_void,
+                &mut mb as *mut _ as *mut c_void,
+                &mut kk as *mut _ as *mut c_void,
+            ];
+            return unsafe {
+                self.fn_lin_in_proj_qkvzab3_q8.launch(
+                    [total.div_ceil(8), 1, 1],
+                    [256, 1, 1],
+                    0,
+                    stream,
+                    &mut params3,
+                )
+            };
+        }
+        let mut params = [
+            &mut qq as *mut _ as *mut c_void,
+            &mut qs as *mut _ as *mut c_void,
+            &mut zq as *mut _ as *mut c_void,
+            &mut zs as *mut _ as *mut c_void,
+            &mut aq as *mut _ as *mut c_void,
+            &mut as_ as *mut _ as *mut c_void,
+            &mut bq as *mut _ as *mut c_void,
+            &mut bs as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut yq as *mut _ as *mut c_void,
+            &mut yz as *mut _ as *mut c_void,
+            &mut ya as *mut _ as *mut c_void,
+            &mut yb as *mut _ as *mut c_void,
+            &mut bb as *mut _ as *mut c_void,
+            &mut mq as *mut _ as *mut c_void,
+            &mut mz as *mut _ as *mut c_void,
+            &mut ma as *mut _ as *mut c_void,
+            &mut mb as *mut _ as *mut c_void,
+            &mut kk as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_lin_in_proj_qkvzab_batch_q8.launch(
+                [total.div_ceil(8), 1, 1],
+                [256, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    pub fn full_qkv_proj_batch_q8g32_f32(
+        &self,
+        stream: &HipStream,
+        w_q_qs: &DeviceBuffer,
+        w_q_s: &DeviceBuffer,
+        w_k_qs: &DeviceBuffer,
+        w_k_s: &DeviceBuffer,
+        w_v_qs: &DeviceBuffer,
+        w_v_s: &DeviceBuffer,
+        x: &DeviceBuffer,
+        y_q: &DeviceBuffer,
+        y_k: &DeviceBuffer,
+        y_v: &DeviceBuffer,
+        batch: u32,
+        m_q: u32,
+        m_k: u32,
+        m_v: u32,
+        k: u32,
+    ) -> Result<()> {
+        let mut qq = w_q_qs.as_ptr();
+        let mut qs = w_q_s.as_ptr();
+        let mut kq = w_k_qs.as_ptr();
+        let mut ks = w_k_s.as_ptr();
+        let mut vq = w_v_qs.as_ptr();
+        let mut vs = w_v_s.as_ptr();
+        let mut xp = x.as_ptr();
+        let mut yq = y_q.as_ptr();
+        let mut yk = y_k.as_ptr();
+        let mut yv = y_v.as_ptr();
+        let mut bb = batch;
+        let mut mq = m_q;
+        let mut mk = m_k;
+        let mut mv = m_v;
+        let mut kk = k;
+        let total = m_q + m_k + m_v;
+        if batch == 3 {
+            let mut params3 = [
+                &mut qq as *mut _ as *mut c_void,
+                &mut qs as *mut _ as *mut c_void,
+                &mut kq as *mut _ as *mut c_void,
+                &mut ks as *mut _ as *mut c_void,
+                &mut vq as *mut _ as *mut c_void,
+                &mut vs as *mut _ as *mut c_void,
+                &mut xp as *mut _ as *mut c_void,
+                &mut yq as *mut _ as *mut c_void,
+                &mut yk as *mut _ as *mut c_void,
+                &mut yv as *mut _ as *mut c_void,
+                &mut mq as *mut _ as *mut c_void,
+                &mut mk as *mut _ as *mut c_void,
+                &mut mv as *mut _ as *mut c_void,
+                &mut kk as *mut _ as *mut c_void,
+            ];
+            return unsafe {
+                self.fn_full_qkv_proj3_q8.launch(
+                    [total.div_ceil(8), 1, 1],
+                    [256, 1, 1],
+                    0,
+                    stream,
+                    &mut params3,
+                )
+            };
+        }
+        let mut params = [
+            &mut qq as *mut _ as *mut c_void,
+            &mut qs as *mut _ as *mut c_void,
+            &mut kq as *mut _ as *mut c_void,
+            &mut ks as *mut _ as *mut c_void,
+            &mut vq as *mut _ as *mut c_void,
+            &mut vs as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut yq as *mut _ as *mut c_void,
+            &mut yk as *mut _ as *mut c_void,
+            &mut yv as *mut _ as *mut c_void,
+            &mut bb as *mut _ as *mut c_void,
+            &mut mq as *mut _ as *mut c_void,
+            &mut mk as *mut _ as *mut c_void,
+            &mut mv as *mut _ as *mut c_void,
+            &mut kk as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_full_qkv_proj_batch_q8.launch(
+                [total.div_ceil(8), 1, 1],
+                [256, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    pub fn shared_gate_up_swiglu_batch_q8g32_f32(
+        &self,
+        stream: &HipStream,
+        wg_qs: &DeviceBuffer,
+        wg_scales: &DeviceBuffer,
+        wu_qs: &DeviceBuffer,
+        wu_scales: &DeviceBuffer,
+        x: &DeviceBuffer,
+        out: &DeviceBuffer,
+        batch: u32,
+        inter_dim: u32,
+        hidden: u32,
+    ) -> Result<()> {
+        let mut gq = wg_qs.as_ptr();
+        let mut gs = wg_scales.as_ptr();
+        let mut uq = wu_qs.as_ptr();
+        let mut us = wu_scales.as_ptr();
+        let mut xp = x.as_ptr();
+        let mut op = out.as_ptr();
+        let mut bb = batch;
+        let mut id = inter_dim;
+        let mut hd = hidden;
+        if batch == 3 {
+            let mut params3 = [
+                &mut gq as *mut _ as *mut c_void,
+                &mut gs as *mut _ as *mut c_void,
+                &mut uq as *mut _ as *mut c_void,
+                &mut us as *mut _ as *mut c_void,
+                &mut xp as *mut _ as *mut c_void,
+                &mut op as *mut _ as *mut c_void,
+                &mut id as *mut _ as *mut c_void,
+                &mut hd as *mut _ as *mut c_void,
+            ];
+            return unsafe {
+                self.fn_shared_gate_up_swiglu3_q8.launch(
+                    [inter_dim.div_ceil(8), 1, 1],
+                    [256, 1, 1],
+                    0,
+                    stream,
+                    &mut params3,
+                )
+            };
+        }
+        let mut params = [
+            &mut gq as *mut _ as *mut c_void,
+            &mut gs as *mut _ as *mut c_void,
+            &mut uq as *mut _ as *mut c_void,
+            &mut us as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut bb as *mut _ as *mut c_void,
+            &mut id as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_shared_gate_up_swiglu_batch_q8.launch(
+                [inter_dim.div_ceil(8), 1, 1],
+                [256, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    pub fn shared_down_add_gated_batch_q8g32_f32(
+        &self,
+        stream: &HipStream,
+        w_qs: &DeviceBuffer,
+        w_scales: &DeviceBuffer,
+        act: &DeviceBuffer,
+        gate_scalar: &DeviceBuffer,
+        y_accum: &DeviceBuffer,
+        batch: u32,
+        hidden: u32,
+        inter_dim: u32,
+    ) -> Result<()> {
+        let mut qp = w_qs.as_ptr();
+        let mut sp = w_scales.as_ptr();
+        let mut ap = act.as_ptr();
+        let mut gp = gate_scalar.as_ptr();
+        let mut yp = y_accum.as_ptr();
+        let mut bb = batch;
+        let mut hd = hidden;
+        let mut id = inter_dim;
+        if batch == 3 {
+            let mut params3 = [
+                &mut qp as *mut _ as *mut c_void,
+                &mut sp as *mut _ as *mut c_void,
+                &mut ap as *mut _ as *mut c_void,
+                &mut gp as *mut _ as *mut c_void,
+                &mut yp as *mut _ as *mut c_void,
+                &mut hd as *mut _ as *mut c_void,
+                &mut id as *mut _ as *mut c_void,
+            ];
+            return unsafe {
+                self.fn_shared_down_add_gated3_q8.launch(
+                    [hidden.div_ceil(8), 1, 1],
+                    [256, 1, 1],
+                    0,
+                    stream,
+                    &mut params3,
+                )
+            };
+        }
+        let mut params = [
+            &mut qp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut ap as *mut _ as *mut c_void,
+            &mut gp as *mut _ as *mut c_void,
+            &mut yp as *mut _ as *mut c_void,
+            &mut bb as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+            &mut id as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_shared_down_add_gated_batch_q8.launch(
+                [hidden.div_ceil(8), 1, 1],
+                [256, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    pub fn moe_dedup_small_batch(
+        &self,
+        stream: &HipStream,
+        topk_idx: &DeviceBuffer,
+        topk_w: &DeviceBuffer,
+        dedup_exp: &DeviceBuffer,
+        dedup_mask: &DeviceBuffer,
+        dedup_slots: &DeviceBuffer,
+        dedup_w: &DeviceBuffer,
+        dedup_count: &DeviceBuffer,
+        batch: u32,
+        top_k: u32,
+    ) -> Result<()> {
+        let mut ip = topk_idx.as_ptr();
+        let mut wp = topk_w.as_ptr();
+        let mut ep = dedup_exp.as_ptr();
+        let mut mp = dedup_mask.as_ptr();
+        let mut slp = dedup_slots.as_ptr();
+        let mut dwp = dedup_w.as_ptr();
+        let mut cp = dedup_count.as_ptr();
+        let mut bb = batch;
+        let mut tk = top_k;
+        let mut params = [
+            &mut ip as *mut _ as *mut c_void,
+            &mut wp as *mut _ as *mut c_void,
+            &mut ep as *mut _ as *mut c_void,
+            &mut mp as *mut _ as *mut c_void,
+            &mut slp as *mut _ as *mut c_void,
+            &mut dwp as *mut _ as *mut c_void,
+            &mut cp as *mut _ as *mut c_void,
+            &mut bb as *mut _ as *mut c_void,
+            &mut tk as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_moe_dedup_small_batch.launch([1, 1, 1], [32, 1, 1], 0, stream, &mut params)
+        }
+    }
+
+    pub fn moe_dedup_gate_up_swiglu_q8g32(
+        &self,
+        stream: &HipStream,
+        w_qs: &DeviceBuffer,
+        w_scales: &DeviceBuffer,
+        x: &DeviceBuffer,
+        dedup_exp: &DeviceBuffer,
+        dedup_mask: &DeviceBuffer,
+        dedup_slots: &DeviceBuffer,
+        dedup_count: &DeviceBuffer,
+        out_h: &DeviceBuffer,
+        batch: u32,
+        top_k: u32,
+        inter_dim: u32,
+        hidden: u32,
+    ) -> Result<()> {
+        let mut qp = w_qs.as_ptr();
+        let mut sp = w_scales.as_ptr();
+        let mut xp = x.as_ptr();
+        let mut ep = dedup_exp.as_ptr();
+        let mut mp = dedup_mask.as_ptr();
+        let mut slp = dedup_slots.as_ptr();
+        let mut cp = dedup_count.as_ptr();
+        let mut op = out_h.as_ptr();
+        let mut tk = top_k;
+        let mut id = inter_dim;
+        let mut hd = hidden;
+        let mut params = [
+            &mut qp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut ep as *mut _ as *mut c_void,
+            &mut mp as *mut _ as *mut c_void,
+            &mut slp as *mut _ as *mut c_void,
+            &mut cp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut tk as *mut _ as *mut c_void,
+            &mut id as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_moe_dedup_gate_up_swiglu_q8.launch(
+                [inter_dim.div_ceil(4), batch * top_k, 1],
+                [128, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    pub fn moe_dedup_down_accum_q8g32(
+        &self,
+        stream: &HipStream,
+        w_qs: &DeviceBuffer,
+        w_scales: &DeviceBuffer,
+        h: &DeviceBuffer,
+        dedup_exp: &DeviceBuffer,
+        dedup_mask: &DeviceBuffer,
+        dedup_slots: &DeviceBuffer,
+        dedup_w: &DeviceBuffer,
+        dedup_count: &DeviceBuffer,
+        out_y: &DeviceBuffer,
+        batch: u32,
+        top_k: u32,
+        hidden: u32,
+        inter_dim: u32,
+    ) -> Result<()> {
+        let mut qp = w_qs.as_ptr();
+        let mut sp = w_scales.as_ptr();
+        let mut hp = h.as_ptr();
+        let mut ep = dedup_exp.as_ptr();
+        let mut mp = dedup_mask.as_ptr();
+        let mut slp = dedup_slots.as_ptr();
+        let mut dwp = dedup_w.as_ptr();
+        let mut cp = dedup_count.as_ptr();
+        let mut op = out_y.as_ptr();
+        let mut bb = batch;
+        let mut tk = top_k;
+        let mut hd = hidden;
+        let mut id = inter_dim;
+        let mut params = [
+            &mut qp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut hp as *mut _ as *mut c_void,
+            &mut ep as *mut _ as *mut c_void,
+            &mut mp as *mut _ as *mut c_void,
+            &mut slp as *mut _ as *mut c_void,
+            &mut dwp as *mut _ as *mut c_void,
+            &mut cp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut bb as *mut _ as *mut c_void,
+            &mut tk as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+            &mut id as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_moe_dedup_down_accum_q8.launch(
+                [hidden.div_ceil(8), 1, 1],
+                [256, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
 }
