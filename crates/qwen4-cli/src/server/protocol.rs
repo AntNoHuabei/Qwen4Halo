@@ -931,9 +931,21 @@ impl<'a> StreamingOutputParser<'a> {
                     }
                 }
                 ParseMode::ToolCall => {
-                    // 若流在未闭合 `<tool_call>` 中途截断，仅在尚未发出任何工具调用时作为文本回退，
-                    // 避免污染客户端已解析的合法 tool_calls 列表（对齐 `qwen4_detector.py::finish`）。
-                    if !self.emitted_tool_calls {
+                    // 容错恢复：若模型已输出完整 `</function>` 但漏掉末尾 `</tool_call>`（或后续跑偏），
+                    // 优先提取已闭合的工具调用，避免把原始 `<tool_call>` XML 泄漏到客户端正文。
+                    let recovered = self.buf.find("</function>").and_then(|end| {
+                        let candidate = &self.buf[..end + "</function>".len()];
+                        parse_single_tool_call(candidate, self.tool_call_index, self.tools)
+                    });
+                    if let Some(call) = recovered {
+                        out.push(StreamDelta::ToolCall {
+                            index: self.tool_call_index,
+                            call,
+                        });
+                        self.tool_call_index += 1;
+                        self.emitted_tool_calls = true;
+                    } else if !self.emitted_tool_calls {
+                        // 若未形成合法工具调用且此前尚未发出任何 tool_call，则按原样回退文本。
                         out.push(StreamDelta::Content(format!("{}{}", Self::TOOL_OPEN, self.buf)));
                     }
                 }
@@ -1023,6 +1035,23 @@ mod tests {
         }
         deltas.extend(p.flush());
         assert!(p.emitted_tool_calls);
+
+        // 验证漏写 `</tool_call>` 但 `</function>` 已闭合时的容错提取（防止原始 XML 泄漏到正文）
+        let mut p2 = StreamingOutputParser::new(true, None, false);
+        let mut d2 = p2.push(
+            "<tool_call>\n<function=read_file>\n<parameter=path>\nconfig.rs\n</parameter>\n</function>\n-stray-tail>",
+        );
+        d2.extend(p2.flush());
+        assert!(p2.emitted_tool_calls);
+        let calls2: Vec<&Value> = d2
+            .iter()
+            .filter_map(|d| match d {
+                StreamDelta::ToolCall { call, .. } => Some(call),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls2.len(), 1);
+        assert_eq!(calls2[0]["function"]["name"], "read_file");
         let reasoning: String = deltas
             .iter()
             .filter_map(|d| match d {

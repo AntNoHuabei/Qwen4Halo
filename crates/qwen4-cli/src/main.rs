@@ -145,8 +145,8 @@ enum Commands {
         /// Number of chained MTP draft tokens per verify step (0 = Adaptive K=1/K=2, 1 = Batch-2, 2 = Batch-3)
         #[arg(long, default_value_t = 0)]
         mtp_steps: usize,
-        /// KV Cache quantization mode: bf16 | q8 | q4wht (Hadamard-rotated Q4_G32, 3.56x smaller & faster)
-        #[arg(long, default_value = "q4wht")]
+        /// KV Cache quantization mode: q8 (default, near-lossless 1.88x) | q4wht (3.56x Hadamard Q4) | bf16
+        #[arg(long, default_value = "q8")]
         kv_quant: String,
     },
     /// Start an OpenAI-compatible HTTP/SSE API server (`/v1/chat/completions`, `/v1/models`, `/health`)
@@ -166,8 +166,8 @@ enum Commands {
         /// Max context length for KV cache allocation
         #[arg(long, default_value_t = 8192)]
         max_seq_len: usize,
-        /// KV Cache quantization mode: bf16 | q8 | q4wht (Hadamard-rotated Q4_G32, 3.56x smaller & faster)
-        #[arg(long, default_value = "q4wht")]
+        /// KV Cache quantization mode: q8 (default, near-lossless 1.88x) | q4wht (3.56x Hadamard Q4) | bf16
+        #[arg(long, default_value = "q8")]
         kv_quant: String,
         /// Enable chain-of-thought `<think>` output by default
         #[arg(long)]
