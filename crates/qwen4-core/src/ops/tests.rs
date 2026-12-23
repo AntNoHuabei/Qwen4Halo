@@ -1,0 +1,854 @@
+//! GPU 算子数值精度与 TFLOPs 回归测试。
+
+use super::*;
+use qwen4_hip::HipRuntime;
+
+fn det_val(i: usize) -> f32 {
+    let x = ((i as u64).wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        >> 33) as f32;
+    (x / (u32::MAX as f32 * 0.5)) - 1.0
+}
+
+    #[test]
+    fn verify_all_m2_part1_kernels_on_gpu() {
+        let rt = HipRuntime::init(0).expect("HIP runtime init failed");
+        let ops = Qwen4Kernels::load(&rt).expect("kernel load failed");
+        let stream = rt.create_stream().unwrap();
+
+        // 1. RMSNorm (rows=2, dim=2048, Qwen4 hidden_size)
+        {
+            let rows = 2usize;
+            let dim = 2048usize;
+            let eps = 1e-6f32;
+            let offset = 1.0f32;
+            let x_host: Vec<f32> = (0..rows * dim).map(|i| det_val(i) * 2.0).collect();
+            let w_bf16: Vec<u16> = (0..dim).map(|i| f32_to_bf16(det_val(i + 999) * 0.25)).collect();
+
+            let x_dev = rt.alloc_device(rows * dim * 4).unwrap();
+            let w_dev = rt.alloc_device(dim * 2).unwrap();
+            let o_dev = rt.alloc_device(rows * dim * 4).unwrap();
+            x_dev.copy_from_slice(&x_host).unwrap();
+            w_dev.copy_from_slice(&w_bf16).unwrap();
+
+            ops.rmsnorm_f32_bf16w(&stream, &x_dev, &w_dev, &o_dev, rows as u32, dim as u32, eps, offset)
+                .unwrap();
+            stream.synchronize().unwrap();
+
+            let mut o_gpu = vec![0.0f32; rows * dim];
+            o_dev.copy_to_slice(&mut o_gpu).unwrap();
+
+            let mut max_err = 0.0f32;
+            for r in 0..rows {
+                let row = &x_host[r * dim..(r + 1) * dim];
+                let mean_sq = row.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / dim as f64;
+                let inv_rms = 1.0 / (mean_sq + eps as f64).sqrt();
+                for c in 0..dim {
+                    let expected = (row[c] as f64 * inv_rms * (offset as f64 + bf16_to_f32(w_bf16[c]) as f64)) as f32;
+                    max_err = max_err.max((o_gpu[r * dim + c] - expected).abs());
+                }
+            }
+            assert!(max_err < 1e-5, "RMSNorm max_err={max_err}");
+        }
+
+        // 2. SwiGLU packed (rows=8, inter_dim=512, Qwen4 MoE intermediate size)
+        {
+            let rows = 8usize;
+            let inter = 512usize;
+            let gu_host: Vec<f32> = (0..rows * 2 * inter).map(|i| det_val(i + 17) * 3.0).collect();
+            let gu_dev = rt.alloc_device(gu_host.len() * 4).unwrap();
+            let o_dev = rt.alloc_device(rows * inter * 4).unwrap();
+            gu_dev.copy_from_slice(&gu_host).unwrap();
+
+            ops.swiglu_packed_f32(&stream, &gu_dev, &o_dev, rows as u32, inter as u32)
+                .unwrap();
+            stream.synchronize().unwrap();
+
+            let mut o_gpu = vec![0.0f32; rows * inter];
+            o_dev.copy_to_slice(&mut o_gpu).unwrap();
+
+            let mut max_err = 0.0f32;
+            for r in 0..rows {
+                for c in 0..inter {
+                    let g = gu_host[r * 2 * inter + c];
+                    let u = gu_host[r * 2 * inter + inter + c];
+                    let expected = (g / (1.0 + (-g).exp())) * u;
+                    max_err = max_err.max((o_gpu[r * inter + c] - expected).abs());
+                }
+            }
+            assert!(max_err < 1e-5, "SwiGLU max_err={max_err}");
+        }
+
+        // 3. MoE Router Softmax + Top-8 (256 experts, 4 tokens)
+        {
+            let tokens = 4usize;
+            let experts = 256usize;
+            let top_k = 8usize;
+            let logits_host: Vec<f32> = (0..tokens * experts).map(|i| det_val(i + 555) * 4.0).collect();
+
+            let l_dev = rt.alloc_device(logits_host.len() * 4).unwrap();
+            let i_dev = rt.alloc_device(tokens * top_k * 4).unwrap();
+            let w_dev = rt.alloc_device(tokens * top_k * 4).unwrap();
+            l_dev.copy_from_slice(&logits_host).unwrap();
+
+            ops.moe_router_softmax_topk_f32(
+                &stream,
+                &l_dev,
+                &i_dev,
+                &w_dev,
+                tokens as u32,
+                experts as u32,
+                top_k as u32,
+                true,
+            )
+            .unwrap();
+            stream.synchronize().unwrap();
+
+            let mut idx_gpu = vec![0i32; tokens * top_k];
+            let mut w_gpu = vec![0.0f32; tokens * top_k];
+            i_dev.copy_to_slice(&mut idx_gpu).unwrap();
+            w_dev.copy_to_slice(&mut w_gpu).unwrap();
+
+            for t in 0..tokens {
+                let row = &logits_host[t * experts..(t + 1) * experts];
+                let max_v = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let exps: Vec<f64> = row.iter().map(|&v| ((v - max_v) as f64).exp()).collect();
+                let sum: f64 = exps.iter().sum();
+                let mut probs: Vec<(usize, f64)> =
+                    exps.iter().enumerate().map(|(e, &v)| (e, v / sum)).collect();
+                probs.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let top = &probs[..top_k];
+                let top_sum: f64 = top.iter().map(|x| x.1).sum();
+
+                for k in 0..top_k {
+                    assert_eq!(idx_gpu[t * top_k + k] as usize, top[k].0);
+                    let expected_w = (top[k].1 / top_sum) as f32;
+                    let err = (w_gpu[t * top_k + k] - expected_w).abs();
+                    assert!(err < 1e-5, "Router weight err={err}");
+                }
+            }
+        }
+
+        // 4. BF16 GEMV (M=1024, K=2048 — Qwen4 gate_up_proj per expert)
+        {
+            let m = 1024usize;
+            let k = 2048usize;
+            let w_bf16: Vec<u16> = (0..m * k).map(|i| f32_to_bf16(det_val(i) * 0.5)).collect();
+            let x_host: Vec<f32> = (0..k).map(|i| det_val(i + 7777)).collect();
+
+            let w_dev = rt.alloc_device(w_bf16.len() * 2).unwrap();
+            let x_dev = rt.alloc_device(x_host.len() * 4).unwrap();
+            let y_dev = rt.alloc_device(m * 4).unwrap();
+            w_dev.copy_from_slice(&w_bf16).unwrap();
+            x_dev.copy_from_slice(&x_host).unwrap();
+
+            ops.gemv_bf16_f32(&stream, &w_dev, &x_dev, &y_dev, m as u32, k as u32)
+                .unwrap();
+            stream.synchronize().unwrap();
+
+            let mut y_gpu = vec![0.0f32; m];
+            y_dev.copy_to_slice(&mut y_gpu).unwrap();
+
+            let mut max_err = 0.0f32;
+            for r in 0..m {
+                let mut acc = 0.0f64;
+                for c in 0..k {
+                    acc += (bf16_to_f32(w_bf16[r * k + c]) as f64) * (x_host[c] as f64);
+                }
+                max_err = max_err.max((y_gpu[r] - acc as f32).abs());
+            }
+            assert!(max_err < 1e-3, "BF16 GEMV max_err={max_err}");
+        }
+
+        // 5. 3D Interleaved M-RoPE (head_dim=256, rotary_dim=64, mrope_section=[11, 11, 10])
+        {
+            let tokens = 2usize;
+            let heads = 16usize;
+            let head_dim = 256usize;
+            let rotary_dim = 64usize;
+            let half_rot = rotary_dim / 2;
+            let theta = 10_000_000.0f32;
+
+            let x_host: Vec<f32> = (0..tokens * heads * head_dim).map(|i| det_val(i + 42)).collect();
+            // Token 0: text (t=h=w=17), Token 1: vision 3D (t=3, h=12, w=25)
+            let pt = vec![17i32, 3];
+            let ph = vec![17i32, 12];
+            let pw = vec![17i32, 25];
+
+            let x_dev = rt.alloc_device(x_host.len() * 4).unwrap();
+            let pt_dev = rt.alloc_device(tokens * 4).unwrap();
+            let ph_dev = rt.alloc_device(tokens * 4).unwrap();
+            let pw_dev = rt.alloc_device(tokens * 4).unwrap();
+            x_dev.copy_from_slice(&x_host).unwrap();
+            pt_dev.copy_from_slice(&pt).unwrap();
+            ph_dev.copy_from_slice(&ph).unwrap();
+            pw_dev.copy_from_slice(&pw).unwrap();
+
+            ops.mrope_interleaved_f32(
+                &stream,
+                &x_dev,
+                &pt_dev,
+                &ph_dev,
+                &pw_dev,
+                tokens as u32,
+                heads as u32,
+                head_dim as u32,
+                rotary_dim as u32,
+                11,
+                10,
+                theta,
+            )
+            .unwrap();
+            stream.synchronize().unwrap();
+
+            let mut x_gpu = vec![0.0f32; x_host.len()];
+            x_dev.copy_to_slice(&mut x_gpu).unwrap();
+
+            let mut max_err = 0.0f32;
+            for t in 0..tokens {
+                for h in 0..heads {
+                    let base = (t * heads + h) * head_dim;
+                    for j in 0..half_rot {
+                        let pos = if j % 3 == 1 && j < 33 {
+                            ph[t]
+                        } else if j % 3 == 2 && j < 30 {
+                            pw[t]
+                        } else {
+                            pt[t]
+                        };
+                        let inv_freq = (theta as f64).powf(-2.0 * (j as f64) / (rotary_dim as f64));
+                        let angle = (pos as f64) * inv_freq;
+                        let (s, c) = angle.sin_cos();
+                        let x0 = x_host[base + j] as f64;
+                        let x1 = x_host[base + j + half_rot] as f64;
+                        let exp0 = (x0 * c - x1 * s) as f32;
+                        let exp1 = (x1 * c + x0 * s) as f32;
+                        max_err = max_err.max((x_gpu[base + j] - exp0).abs());
+                        max_err = max_err.max((x_gpu[base + j + half_rot] - exp1).abs());
+                    }
+                    // Unrotated tail dims [rotary_dim..head_dim] must remain untouched
+                    for d in rotary_dim..head_dim {
+                        assert_eq!(x_gpu[base + d], x_host[base + d]);
+                    }
+                }
+            }
+            assert!(max_err < 1e-5, "M-RoPE max_err={max_err}");
+        }
+    }
+
+    #[test]
+    fn verify_all_m2_part2_kernels_on_gpu() {
+        let rt = HipRuntime::init(0).expect("HIP runtime init failed");
+        let ops = Qwen4Kernels::load(&rt).expect("kernel load failed");
+        let stream = rt.create_stream().unwrap();
+
+        // 6. Causal Conv1d Decode Step (channels=512, kernel_dim=4, SiLU)
+        {
+            let ch = 512usize;
+            let kd = 4usize;
+            let st_len = kd - 1;
+            let x_new: Vec<f32> = (0..ch).map(|i| det_val(i + 11)).collect();
+            let state_init: Vec<f32> = (0..ch * st_len).map(|i| det_val(i + 22)).collect();
+            let w_bf16: Vec<u16> = (0..ch * kd).map(|i| f32_to_bf16(det_val(i + 33) * 0.5)).collect();
+
+            let x_dev = rt.alloc_device(ch * 4).unwrap();
+            let st_dev = rt.alloc_device(ch * st_len * 4).unwrap();
+            let w_dev = rt.alloc_device(ch * kd * 2).unwrap();
+            let o_dev = rt.alloc_device(ch * 4).unwrap();
+            x_dev.copy_from_slice(&x_new).unwrap();
+            st_dev.copy_from_slice(&state_init).unwrap();
+            w_dev.copy_from_slice(&w_bf16).unwrap();
+
+            ops.causal_conv1d_step_f32_bf16w(&stream, &x_dev, &st_dev, &w_dev, &o_dev, ch as u32, kd as u32, true)
+                .unwrap();
+            stream.synchronize().unwrap();
+
+            let mut o_gpu = vec![0.0f32; ch];
+            let mut st_gpu = vec![0.0f32; ch * st_len];
+            o_dev.copy_to_slice(&mut o_gpu).unwrap();
+            st_dev.copy_to_slice(&mut st_gpu).unwrap();
+
+            let mut max_err = 0.0f32;
+            for c in 0..ch {
+                let mut acc = 0.0f64;
+                for k in 0..st_len {
+                    acc += state_init[c * st_len + k] as f64 * bf16_to_f32(w_bf16[c * kd + k]) as f64;
+                }
+                acc += x_new[c] as f64 * bf16_to_f32(w_bf16[c * kd + st_len]) as f64;
+                let exp_o = (acc / (1.0 + (-acc).exp())) as f32;
+                max_err = max_err.max((o_gpu[c] - exp_o).abs());
+                assert_eq!(st_gpu[c * st_len], state_init[c * st_len + 1]);
+                assert_eq!(st_gpu[c * st_len + 1], state_init[c * st_len + 2]);
+                assert_eq!(st_gpu[c * st_len + 2], x_new[c]);
+            }
+            assert!(max_err < 1e-5, "CausalConv1d max_err={max_err}");
+        }
+
+        // 7. Gated DeltaNet FP32 Recurrent Step (Qwen4 exact dims: 16 K-heads, 32 V-heads, 128x128)
+        {
+            let nkh = 16usize;
+            let nvh = 32usize;
+            let kd = 128usize;
+            let vd = 128usize;
+            let eps = 1e-6f32;
+
+            let q_host: Vec<f32> = (0..nkh * kd).map(|i| det_val(i + 101)).collect();
+            let k_host: Vec<f32> = (0..nkh * kd).map(|i| det_val(i + 202)).collect();
+            let v_host: Vec<f32> = (0..nvh * vd).map(|i| det_val(i + 303)).collect();
+            let decay_host: Vec<f32> = (0..nvh).map(|i| 0.85 + 0.1 * det_val(i + 404).abs()).collect();
+            let beta_host: Vec<f32> = (0..nvh).map(|i| 0.2 + 0.6 * det_val(i + 505).abs()).collect();
+            let s_init: Vec<f32> = (0..nvh * kd * vd).map(|i| det_val(i + 606) * 0.1).collect();
+
+            let q_dev = rt.alloc_device(q_host.len() * 4).unwrap();
+            let k_dev = rt.alloc_device(k_host.len() * 4).unwrap();
+            let v_dev = rt.alloc_device(v_host.len() * 4).unwrap();
+            let d_dev = rt.alloc_device(decay_host.len() * 4).unwrap();
+            let b_dev = rt.alloc_device(beta_host.len() * 4).unwrap();
+            let s_dev = rt.alloc_device(s_init.len() * 4).unwrap();
+            let o_dev = rt.alloc_device(v_host.len() * 4).unwrap();
+
+            q_dev.copy_from_slice(&q_host).unwrap();
+            k_dev.copy_from_slice(&k_host).unwrap();
+            v_dev.copy_from_slice(&v_host).unwrap();
+            d_dev.copy_from_slice(&decay_host).unwrap();
+            b_dev.copy_from_slice(&beta_host).unwrap();
+            s_dev.copy_from_slice(&s_init).unwrap();
+
+            ops.gated_deltanet_step_f32(
+                &stream,
+                &q_dev,
+                &k_dev,
+                &v_dev,
+                &d_dev,
+                &b_dev,
+                &s_dev,
+                &o_dev,
+                nkh as u32,
+                nvh as u32,
+                kd as u32,
+                vd as u32,
+                true,
+                eps,
+            )
+            .unwrap();
+            stream.synchronize().unwrap();
+
+            let mut o_gpu = vec![0.0f32; nvh * vd];
+            o_dev.copy_to_slice(&mut o_gpu).unwrap();
+
+            let mut max_err = 0.0f32;
+            let q_scale = 1.0 / (kd as f64).sqrt();
+            for vh in 0..nvh {
+                let kh = vh / (nvh / nkh);
+                let q_sl = &q_host[kh * kd..(kh + 1) * kd];
+                let k_sl = &k_host[kh * kd..(kh + 1) * kd];
+                let qn = (q_sl.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() + eps as f64).sqrt();
+                let kn = (k_sl.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() + eps as f64).sqrt();
+                let q_u: Vec<f64> = q_sl.iter().map(|&x| (x as f64 / qn) * q_scale).collect();
+                let k_u: Vec<f64> = k_sl.iter().map(|&x| x as f64 / kn).collect();
+                let dec = decay_host[vh] as f64;
+                let bet = beta_host[vh] as f64;
+
+                for j in 0..vd {
+                    let mut v_pred = 0.0f64;
+                    for i in 0..kd {
+                        v_pred += (s_init[(vh * kd + i) * vd + j] as f64 * dec) * k_u[i];
+                    }
+                    let delta = bet * (v_host[vh * vd + j] as f64 - v_pred);
+                    let mut out_j = 0.0f64;
+                    for i in 0..kd {
+                        let s_new = s_init[(vh * kd + i) * vd + j] as f64 * dec + k_u[i] * delta;
+                        out_j += s_new * q_u[i];
+                    }
+                    max_err = max_err.max((o_gpu[vh * vd + j] - out_j as f32).abs());
+                }
+            }
+            assert!(max_err < 1e-4, "GatedDeltaNet max_err={max_err}");
+        }
+
+        // 8. GQA Decode Attention (Qwen4 exact dims: 16 Q-heads, 2 KV-heads, head_dim=256, seq_len=64)
+        {
+            let nqh = 16usize;
+            let nkvh = 2usize;
+            let hd = 256usize;
+            let seq_len = 64usize;
+            let scale = 1.0f32 / (hd as f32).sqrt();
+
+            let q_host: Vec<f32> = (0..nqh * hd).map(|i| det_val(i + 707)).collect();
+            let k_host: Vec<f32> = (0..seq_len * nkvh * hd).map(|i| det_val(i + 808)).collect();
+            let v_host: Vec<f32> = (0..seq_len * nkvh * hd).map(|i| det_val(i + 909)).collect();
+            let k_bf16: Vec<u16> = k_host.iter().map(|&v| f32_to_bf16(v)).collect();
+            let v_bf16: Vec<u16> = v_host.iter().map(|&v| f32_to_bf16(v)).collect();
+
+            let q_dev = rt.alloc_device(q_host.len() * 4).unwrap();
+            let k_dev = rt.alloc_device(k_bf16.len() * 2).unwrap();
+            let v_dev = rt.alloc_device(v_bf16.len() * 2).unwrap();
+            let o_dev = rt.alloc_device(q_host.len() * 4).unwrap();
+            q_dev.copy_from_slice(&q_host).unwrap();
+            k_dev.copy_from_slice(&k_bf16).unwrap();
+            v_dev.copy_from_slice(&v_bf16).unwrap();
+
+            ops.gqa_decode_attn_f32(
+                &stream,
+                &q_dev,
+                &k_dev,
+                &v_dev,
+                &o_dev,
+                seq_len as u32,
+                nqh as u32,
+                nkvh as u32,
+                hd as u32,
+                scale,
+            )
+            .unwrap();
+            stream.synchronize().unwrap();
+
+            let mut o_gpu = vec![0.0f32; nqh * hd];
+            o_dev.copy_to_slice(&mut o_gpu).unwrap();
+
+            let mut max_err = 0.0f32;
+            for qh in 0..nqh {
+                let kvh = qh / (nqh / nkvh);
+                let mut scores = vec![0.0f64; seq_len];
+                let mut max_s = f64::NEG_INFINITY;
+                for t in 0..seq_len {
+                    let mut dot = 0.0f64;
+                    for d in 0..hd {
+                        dot += q_host[qh * hd + d] as f64
+                            * k_host[(t * nkvh + kvh) * hd + d] as f64;
+                    }
+                    scores[t] = dot * scale as f64;
+                    max_s = max_s.max(scores[t]);
+                }
+                let exps: Vec<f64> = scores.iter().map(|&s| (s - max_s).exp()).collect();
+                let sum: f64 = exps.iter().sum();
+                for d in 0..hd {
+                    let mut acc = 0.0f64;
+                    for t in 0..seq_len {
+                        acc += (exps[t] / sum) * v_host[(t * nkvh + kvh) * hd + d] as f64;
+                    }
+                    max_err = max_err.max((o_gpu[qh * hd + d] - acc as f32).abs());
+                }
+            }
+            assert!(max_err < 1e-2, "GQA Decode Attn max_err={max_err}");
+        }
+
+        // 9. Fused Top-8 MoE (Gate+Up+SwiGLU -> Down+WeightedAccum)
+        {
+            let num_experts = 16usize; // subset for fast unit test
+            let top_k = 8usize;
+            let hidden = 256usize;
+            let inter = 128usize;
+
+            let w_gu: Vec<u16> = (0..num_experts * 2 * inter * hidden)
+                .map(|i| f32_to_bf16(det_val(i + 123) * 0.25))
+                .collect();
+            let w_dn: Vec<u16> = (0..num_experts * hidden * inter)
+                .map(|i| f32_to_bf16(det_val(i + 456) * 0.25))
+                .collect();
+            let x_host: Vec<f32> = (0..hidden).map(|i| det_val(i + 789)).collect();
+            let topk_idx: Vec<i32> = vec![14, 3, 9, 0, 11, 5, 2, 15];
+            let topk_w: Vec<f32> = vec![0.25, 0.20, 0.15, 0.12, 0.10, 0.08, 0.06, 0.04];
+
+            let w_gu_dev = rt.alloc_device(w_gu.len() * 2).unwrap();
+            let w_dn_dev = rt.alloc_device(w_dn.len() * 2).unwrap();
+            let x_dev = rt.alloc_device(hidden * 4).unwrap();
+            let idx_dev = rt.alloc_device(top_k * 4).unwrap();
+            let tw_dev = rt.alloc_device(top_k * 4).unwrap();
+            let h_dev = rt.alloc_device(top_k * inter * 4).unwrap();
+            let y_dev = rt.alloc_device(hidden * 4).unwrap();
+
+            w_gu_dev.copy_from_slice(&w_gu).unwrap();
+            w_dn_dev.copy_from_slice(&w_dn).unwrap();
+            x_dev.copy_from_slice(&x_host).unwrap();
+            idx_dev.copy_from_slice(&topk_idx).unwrap();
+            tw_dev.copy_from_slice(&topk_w).unwrap();
+
+            ops.moe_topk_gate_up_swiglu_bf16(
+                &stream,
+                &w_gu_dev,
+                &x_dev,
+                &idx_dev,
+                &h_dev,
+                top_k as u32,
+                inter as u32,
+                hidden as u32,
+            )
+            .unwrap();
+            ops.moe_topk_down_accum_bf16(
+                &stream,
+                &w_dn_dev,
+                &h_dev,
+                &idx_dev,
+                &tw_dev,
+                &y_dev,
+                top_k as u32,
+                hidden as u32,
+                inter as u32,
+            )
+            .unwrap();
+            stream.synchronize().unwrap();
+
+            let mut y_gpu = vec![0.0f32; hidden];
+            y_dev.copy_to_slice(&mut y_gpu).unwrap();
+
+            let mut y_cpu = vec![0.0f64; hidden];
+            for slot in 0..top_k {
+                let e = topk_idx[slot] as usize;
+                let rw = topk_w[slot] as f64;
+                let mut h_cpu = vec![0.0f64; inter];
+                for (col, h_slot) in h_cpu.iter_mut().enumerate() {
+                    let mut g = 0.0f64;
+                    let mut u = 0.0f64;
+                    let base_g = (e * 2 * inter + col) * hidden;
+                    let base_u = (e * 2 * inter + col + inter) * hidden;
+                    for k in 0..hidden {
+                        let xv = x_host[k] as f64;
+                        g += bf16_to_f32(w_gu[base_g + k]) as f64 * xv;
+                        u += bf16_to_f32(w_gu[base_u + k]) as f64 * xv;
+                    }
+                    *h_slot = (g / (1.0 + (-g).exp())) * u;
+                }
+                for (row, y_slot) in y_cpu.iter_mut().enumerate() {
+                    let mut acc = 0.0f64;
+                    let base_d = (e * hidden + row) * inter;
+                    for (col, &hv) in h_cpu.iter().enumerate() {
+                        acc += bf16_to_f32(w_dn[base_d + col]) as f64 * hv;
+                    }
+                    *y_slot += rw * acc;
+                }
+            }
+
+            let mut max_err = 0.0f32;
+            for row in 0..hidden {
+                max_err = max_err.max((y_gpu[row] - y_cpu[row] as f32).abs());
+            }
+            assert!(max_err < 1e-3, "Fused MoE Top-8 max_err={max_err}");
+        }
+    }
+
+    #[test]
+    fn verify_q8g32_q4g64_and_fused_moe_q4_on_gpu() {
+        use qwen4_weights::{
+            dequantize_q4g64, dequantize_q8g32, quantize_f32_to_q4g64, quantize_f32_to_q8g32,
+        };
+
+        let rt = HipRuntime::init(0).unwrap();
+        let ops = Qwen4Kernels::load(&rt).unwrap();
+        let stream = rt.create_stream().unwrap();
+
+        // 10. Q8_G32 GEMV (M=1024, K=2048)
+        {
+            let m = 1024usize;
+            let k = 2048usize;
+            let w_f32: Vec<f32> = (0..m * k).map(|i| det_val(i + 31) * 0.5).collect();
+            let x_host: Vec<f32> = (0..k).map(|i| det_val(i + 97)).collect();
+            let q8 = quantize_f32_to_q8g32(&w_f32, m, k);
+            let w_deq = dequantize_q8g32(&q8);
+
+            let qs_dev = rt.alloc_device(q8.qs.len()).unwrap();
+            let sc_dev = rt.alloc_device(q8.scales.len() * 4).unwrap();
+            let x_dev = rt.alloc_device(k * 4).unwrap();
+            let y_dev = rt.alloc_device(m * 4).unwrap();
+            qs_dev.copy_from_slice(&q8.qs).unwrap();
+            sc_dev.copy_from_slice(&q8.scales).unwrap();
+            x_dev.copy_from_slice(&x_host).unwrap();
+
+            ops.gemv_q8g32_f32(&stream, &qs_dev, &sc_dev, &x_dev, &y_dev, m as u32, k as u32)
+                .unwrap();
+            stream.synchronize().unwrap();
+
+            let mut y_gpu = vec![0.0f32; m];
+            y_dev.copy_to_slice(&mut y_gpu).unwrap();
+
+            let mut max_err = 0.0f32;
+            for r in 0..m {
+                let mut acc = 0.0f64;
+                for c in 0..k {
+                    acc += w_deq[r * k + c] as f64 * x_host[c] as f64;
+                }
+                max_err = max_err.max((y_gpu[r] - acc as f32).abs());
+            }
+            assert!(max_err < 1e-4, "Q8_G32 GEMV max_err={max_err}");
+        }
+
+        // 11. Q4_G64 GEMV (M=1024, K=2048)
+        {
+            let m = 1024usize;
+            let k = 2048usize;
+            let w_f32: Vec<f32> = (0..m * k).map(|i| det_val(i + 61) * 0.5).collect();
+            let x_host: Vec<f32> = (0..k).map(|i| det_val(i + 131)).collect();
+            let q4 = quantize_f32_to_q4g64(&w_f32, m, k);
+            let w_deq = dequantize_q4g64(&q4);
+
+            let qs_dev = rt.alloc_device(q4.qs.len()).unwrap();
+            let sc_dev = rt.alloc_device(q4.scales.len() * 4).unwrap();
+            let x_dev = rt.alloc_device(k * 4).unwrap();
+            let y_dev = rt.alloc_device(m * 4).unwrap();
+            qs_dev.copy_from_slice(&q4.qs).unwrap();
+            sc_dev.copy_from_slice(&q4.scales).unwrap();
+            x_dev.copy_from_slice(&x_host).unwrap();
+
+            ops.gemv_q4g64_f32(&stream, &qs_dev, &sc_dev, &x_dev, &y_dev, m as u32, k as u32)
+                .unwrap();
+            stream.synchronize().unwrap();
+
+            let mut y_gpu = vec![0.0f32; m];
+            y_dev.copy_to_slice(&mut y_gpu).unwrap();
+
+            let mut max_err = 0.0f32;
+            for r in 0..m {
+                let mut acc = 0.0f64;
+                for c in 0..k {
+                    acc += w_deq[r * k + c] as f64 * x_host[c] as f64;
+                }
+                max_err = max_err.max((y_gpu[r] - acc as f32).abs());
+            }
+            assert!(max_err < 1e-4, "Q4_G64 GEMV max_err={max_err}");
+        }
+
+        // 12. Fused Top-8 MoE Q4_G64 (exact Qwen4 dims: hidden=2048, inter=512, top_k=8) + live throughput print
+        {
+            let num_experts = 16usize;
+            let top_k = 8usize;
+            let hidden = 2048usize;
+            let inter = 512usize;
+
+            let w_gu_f32: Vec<f32> = (0..num_experts * 2 * inter * hidden)
+                .map(|i| det_val(i + 7) * 0.25)
+                .collect();
+            let w_dn_f32: Vec<f32> = (0..num_experts * hidden * inter)
+                .map(|i| det_val(i + 13) * 0.25)
+                .collect();
+            let q4_gu = quantize_f32_to_q4g64(&w_gu_f32, num_experts * 2 * inter, hidden);
+            let q4_dn = quantize_f32_to_q4g64(&w_dn_f32, num_experts * hidden, inter);
+            let deq_gu = dequantize_q4g64(&q4_gu);
+            let deq_dn = dequantize_q4g64(&q4_dn);
+
+            let x_host: Vec<f32> = (0..hidden).map(|i| det_val(i + 29)).collect();
+            let topk_idx: Vec<i32> = vec![15, 2, 11, 0, 8, 5, 13, 4];
+            let topk_w: Vec<f32> = vec![0.24, 0.19, 0.16, 0.12, 0.10, 0.08, 0.06, 0.05];
+
+            let gu_q_dev = rt.alloc_device(q4_gu.qs.len()).unwrap();
+            let gu_s_dev = rt.alloc_device(q4_gu.scales.len() * 4).unwrap();
+            let dn_q_dev = rt.alloc_device(q4_dn.qs.len()).unwrap();
+            let dn_s_dev = rt.alloc_device(q4_dn.scales.len() * 4).unwrap();
+            let x_dev = rt.alloc_device(hidden * 4).unwrap();
+            let idx_dev = rt.alloc_device(top_k * 4).unwrap();
+            let tw_dev = rt.alloc_device(top_k * 4).unwrap();
+            let h_dev = rt.alloc_device(top_k * inter * 4).unwrap();
+            let y_dev = rt.alloc_device(hidden * 4).unwrap();
+
+            gu_q_dev.copy_from_slice(&q4_gu.qs).unwrap();
+            gu_s_dev.copy_from_slice(&q4_gu.scales).unwrap();
+            dn_q_dev.copy_from_slice(&q4_dn.qs).unwrap();
+            dn_s_dev.copy_from_slice(&q4_dn.scales).unwrap();
+            x_dev.copy_from_slice(&x_host).unwrap();
+            idx_dev.copy_from_slice(&topk_idx).unwrap();
+            tw_dev.copy_from_slice(&topk_w).unwrap();
+
+            ops.moe_topk_gate_up_swiglu_q4g64(
+                &stream,
+                &gu_q_dev,
+                &gu_s_dev,
+                &x_dev,
+                &idx_dev,
+                &h_dev,
+                top_k as u32,
+                inter as u32,
+                hidden as u32,
+            )
+            .unwrap();
+            ops.moe_topk_down_accum_q4g64(
+                &stream,
+                &dn_q_dev,
+                &dn_s_dev,
+                &h_dev,
+                &idx_dev,
+                &tw_dev,
+                &y_dev,
+                top_k as u32,
+                hidden as u32,
+                inter as u32,
+            )
+            .unwrap();
+            stream.synchronize().unwrap();
+
+            let mut y_gpu = vec![0.0f32; hidden];
+            y_dev.copy_to_slice(&mut y_gpu).unwrap();
+
+            let mut y_cpu = vec![0.0f64; hidden];
+            for slot in 0..top_k {
+                let e = topk_idx[slot] as usize;
+                let rw = topk_w[slot] as f64;
+                let mut h_cpu = vec![0.0f64; inter];
+                for (col, h_slot) in h_cpu.iter_mut().enumerate() {
+                    let mut g = 0.0f64;
+                    let mut u = 0.0f64;
+                    let bg = (e * 2 * inter + col) * hidden;
+                    let bu = (e * 2 * inter + col + inter) * hidden;
+                    for k in 0..hidden {
+                        let xv = x_host[k] as f64;
+                        g += deq_gu[bg + k] as f64 * xv;
+                        u += deq_gu[bu + k] as f64 * xv;
+                    }
+                    *h_slot = (g / (1.0 + (-g).exp())) * u;
+                }
+                for (row, y_slot) in y_cpu.iter_mut().enumerate() {
+                    let mut acc = 0.0f64;
+                    let bd = (e * hidden + row) * inter;
+                    for (col, &hv) in h_cpu.iter().enumerate() {
+                        acc += deq_dn[bd + col] as f64 * hv;
+                    }
+                    *y_slot += rw * acc;
+                }
+            }
+
+            let mut max_abs_err = 0.0f32;
+            let mut max_rel_err = 0.0f32;
+            let mut max_mag = 0.0f32;
+            for row in 0..hidden {
+                let c = y_cpu[row] as f32;
+                let g = y_gpu[row];
+                let abs_e = (g - c).abs();
+                let rel_e = abs_e / c.abs().max(1.0);
+                max_abs_err = max_abs_err.max(abs_e);
+                max_rel_err = max_rel_err.max(rel_e);
+                max_mag = max_mag.max(c.abs());
+            }
+            println!(
+                "[8060S MoE Q4_G64 Accuracy] max_mag={:.2} max_abs_err={:.6} max_rel_err={:.2e}",
+                max_mag, max_abs_err, max_rel_err
+            );
+            assert!(
+                max_rel_err < 1e-4,
+                "Fused MoE Top-8 Q4_G64 max_rel_err={max_rel_err} (abs={max_abs_err}, mag={max_mag})"
+            );
+
+            // Quick GPU event timing over 100 iterations of a single Qwen4 MoE layer (8 experts active)
+            let ev0 = rt.create_event().unwrap();
+            let ev1 = rt.create_event().unwrap();
+            let iters = 100;
+            stream.record(&ev0).unwrap();
+            for _ in 0..iters {
+                ops.moe_topk_gate_up_swiglu_q4g64(
+                    &stream,
+                    &gu_q_dev,
+                    &gu_s_dev,
+                    &x_dev,
+                    &idx_dev,
+                    &h_dev,
+                    top_k as u32,
+                    inter as u32,
+                    hidden as u32,
+                )
+                .unwrap();
+                ops.moe_topk_down_accum_q4g64(
+                    &stream,
+                    &dn_q_dev,
+                    &dn_s_dev,
+                    &h_dev,
+                    &idx_dev,
+                    &tw_dev,
+                    &y_dev,
+                    top_k as u32,
+                    hidden as u32,
+                    inter as u32,
+                )
+                .unwrap();
+            }
+            stream.record(&ev1).unwrap();
+            ev1.synchronize().unwrap();
+            let avg_us = (ev0.elapsed_ms(&ev1).unwrap() as f64 * 1000.0) / iters as f64;
+            // Bytes read per layer for 8 active experts: 8 * 3 * (2048 * 512) * 4.5 / 8 = 14.155 MB
+            let bytes_per_layer = (top_k * 3 * hidden * inter) as f64 * (4.5 / 8.0);
+            let eff_gbs = (bytes_per_layer / (avg_us * 1e-6)) / 1e9;
+            println!(
+                "[8060S MoE Q4_G64 Bench] 1 layer (top-8, 2048x512): {:.1} us | {:.1} GB/s | 40 layers = {:.2} ms",
+                avg_us,
+                eff_gbs,
+                avg_us * 40.0 / 1000.0
+            );
+        }
+    }
+
+    #[test]
+    fn verify_wmma_bf16_gemm_and_bench_tflops_on_gpu() {
+        let rt = HipRuntime::init(0).unwrap();
+        let ops = Qwen4Kernels::load(&rt).unwrap();
+        let stream = rt.create_stream().unwrap();
+
+        // Accuracy test: M=64, N=96, K=128
+        {
+            let (m, n, k) = (64usize, 96usize, 128usize);
+            let a_bf16: Vec<u16> = (0..m * k).map(|i| f32_to_bf16(det_val(i + 3) * 0.5)).collect();
+            let b_bf16: Vec<u16> = (0..n * k).map(|i| f32_to_bf16(det_val(i + 9) * 0.5)).collect();
+
+            let a_dev = rt.alloc_device(a_bf16.len() * 2).unwrap();
+            let b_dev = rt.alloc_device(b_bf16.len() * 2).unwrap();
+            let c_dev = rt.alloc_device(m * n * 4).unwrap();
+            a_dev.copy_from_slice(&a_bf16).unwrap();
+            b_dev.copy_from_slice(&b_bf16).unwrap();
+
+            ops.wmma_gemm_bf16_nt_f32(&stream, &a_dev, &b_dev, &c_dev, m as u32, n as u32, k as u32)
+                .unwrap();
+            stream.synchronize().unwrap();
+
+            let mut c_gpu = vec![0.0f32; m * n];
+            c_dev.copy_to_slice(&mut c_gpu).unwrap();
+
+            let mut max_err = 0.0f32;
+            for r in 0..m {
+                for c in 0..n {
+                    let mut acc = 0.0f64;
+                    for kk in 0..k {
+                        acc += bf16_to_f32(a_bf16[r * k + kk]) as f64
+                            * bf16_to_f32(b_bf16[c * k + kk]) as f64;
+                    }
+                    max_err = max_err.max((c_gpu[r * n + c] - acc as f32).abs());
+                }
+            }
+            assert!(max_err < 1e-3, "WMMA BF16 GEMM max_err={max_err}");
+        }
+
+        // Prefill TFLOPS benchmark: M=1024 tokens, N=2048, K=2048
+        {
+            let (m, n, k) = (1024usize, 2048usize, 2048usize);
+            let a_dev = rt.alloc_device(m * k * 2).unwrap();
+            let b_dev = rt.alloc_device(n * k * 2).unwrap();
+            let c_dev = rt.alloc_device(m * n * 4).unwrap();
+            a_dev.zero().unwrap();
+            b_dev.zero().unwrap();
+
+            // Warmup
+            ops.wmma_gemm_bf16_nt_f32(&stream, &a_dev, &b_dev, &c_dev, m as u32, n as u32, k as u32)
+                .unwrap();
+            stream.synchronize().unwrap();
+
+            let ev0 = rt.create_event().unwrap();
+            let ev1 = rt.create_event().unwrap();
+            let iters = 20;
+            stream.record(&ev0).unwrap();
+            for _ in 0..iters {
+                ops.wmma_gemm_bf16_nt_f32(
+                    &stream,
+                    &a_dev,
+                    &b_dev,
+                    &c_dev,
+                    m as u32,
+                    n as u32,
+                    k as u32,
+                )
+                .unwrap();
+            }
+            stream.record(&ev1).unwrap();
+            ev1.synchronize().unwrap();
+
+            let avg_ms = ev0.elapsed_ms(&ev1).unwrap() as f64 / iters as f64;
+            let flops = 2.0 * (m as f64) * (n as f64) * (k as f64);
+            let tflops = (flops / (avg_ms * 1e-3)) / 1e12;
+            println!(
+                "[8060S WMMA BF16 GEMM Bench] 1024x2048x2048: {:.3} ms | {:.2} TFLOPS",
+                avg_ms, tflops
+            );
+        }
+    }

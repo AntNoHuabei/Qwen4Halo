@@ -1,0 +1,861 @@
+//! 有状态多轮对话推理会话（`ChatSession`）。
+//!
+//! 子模块职责划分：
+//! - `chatml.rs`     — ChatML 分段分词、助手精确 token 缓存、流式 UTF-8 解码
+//! - `checkpoint.rs` — 多会话 SSM+KV 内存快照 LRU 池
+//! - `mod.rs`        — Prefill（纯文本前缀复用 / 多模态双帧视频）与 Decode（自适应 MTP / 标准采样 / Thinking Budget）
+
+mod chatml;
+mod checkpoint;
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use anyhow::Result;
+use qwen4_core::{Qwen4Tokenizer, Sampler, SamplerConfig};
+use qwen4_model::{EncodedImage, Qwen4Model, RgbImage};
+
+use chatml::{StreamingUtf8Decoder, encode_chatml_tokens_cached};
+pub use checkpoint::CheckpointPool;
+
+pub const DEFAULT_MAX_IMAGE_PIXELS: usize = 512 * 512;
+const DEFAULT_MAX_CHECKPOINTS: usize = 16;
+const DEFAULT_MAX_CHECKPOINT_BYTES: usize = 2 * 1024 * 1024 * 1024; // 2 GB（128 GB UMA 中占比 <2%）
+const MAX_ASSISTANT_TOKEN_CACHE: usize = 64;
+
+#[derive(Debug, Clone)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+    /// 可选图片/视频帧（本地路径、`data:image/...;base64,...` 或极速 `data:image/x-q4h-rgb;...`）。
+    pub images: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GenerationParams {
+    pub max_tokens: usize,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub enable_thinking: bool,
+    /// 思考 token 上限（如 `low=256`、`medium=1024`）；达上限自动注入 `</think>` 收敛答案。
+    pub thinking_budget: Option<usize>,
+    pub use_mtp: bool,
+    /// `0` = 上下文自适应 `K=1 <-> K=2`；`1` = 固定 Batch-2；`2` = 固定 Batch-3。
+    pub mtp_steps: usize,
+    pub stop: Vec<String>,
+}
+
+impl Default for GenerationParams {
+    fn default() -> Self {
+        Self {
+            max_tokens: 512,
+            temperature: 0.0,
+            top_p: 0.9,
+            enable_thinking: false,
+            thinking_budget: None,
+            use_mtp: true,
+            mtp_steps: 1,
+            stop: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GenerationStats {
+    pub prompt_tokens: usize,
+    pub cached_prefix_tokens: usize,
+    pub checkpoint_restored: bool,
+    pub checkpoint_restore_ms: f64,
+    pub completion_tokens: usize,
+    pub prefill_s: f64,
+    pub decode_s: f64,
+    pub mtp_hits: usize,
+    pub mtp_total: usize,
+    pub mtp_k1_steps: usize,
+    pub mtp_k2_steps: usize,
+    pub finish_reason: String,
+}
+
+impl GenerationStats {
+    pub fn prefill_tps(&self) -> f64 {
+        let new_prompt = self.prompt_tokens.saturating_sub(self.cached_prefix_tokens);
+        if self.prefill_s > 0.0 {
+            new_prompt as f64 / self.prefill_s
+        } else {
+            0.0
+        }
+    }
+
+    pub fn decode_tps(&self) -> f64 {
+        if self.decode_s > 0.0 {
+            self.completion_tokens as f64 / self.decode_s
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Prefill 阶段输出：首步采样输入 + 缓存命中统计。
+struct PrefillOutcome {
+    prompt_tokens: usize,
+    cached_prefix_tokens: usize,
+    checkpoint_restored: bool,
+    checkpoint_restore_ms: f64,
+    first_greedy_tok: Option<u32>,
+    logits: Vec<f32>,
+}
+
+/// 解码循环共享状态：统一封装 UTF-8 输出、Stop 词判定与 Thinking Budget 计数。
+struct DecodeEmitter<'a, F> {
+    tokenizer: &'a Qwen4Tokenizer,
+    stop: &'a [String],
+    thinking_budget: Option<usize>,
+    think_start_id: Option<u32>,
+    think_end_id: Option<u32>,
+    in_thinking: bool,
+    think_tokens: usize,
+    utf8: StreamingUtf8Decoder,
+    full_text: String,
+    generated_ids: Vec<u32>,
+    finish_reason: String,
+    on_chunk: F,
+}
+
+impl<'a, F: FnMut(&str) -> Result<bool>> DecodeEmitter<'a, F> {
+    fn new(
+        tokenizer: &'a Qwen4Tokenizer,
+        params: &'a GenerationParams,
+        max_gen: usize,
+        on_chunk: F,
+    ) -> Self {
+        Self {
+            tokenizer,
+            stop: &params.stop,
+            thinking_budget: params.thinking_budget,
+            think_start_id: tokenizer.encode("<think>", true).first().copied(),
+            think_end_id: tokenizer.encode("</think>", true).first().copied(),
+            in_thinking: false,
+            think_tokens: 0,
+            utf8: StreamingUtf8Decoder::new(),
+            full_text: String::new(),
+            generated_ids: Vec::with_capacity(max_gen),
+            finish_reason: "length".to_string(),
+            on_chunk,
+        }
+    }
+
+    /// 若达到思考预算上限，将当前待发射 token 替换为 `</think>`。
+    fn apply_thinking_budget(&self, next_tok: u32) -> u32 {
+        if let (Some(budget), Some(end_id)) = (self.thinking_budget, self.think_end_id)
+            && self.in_thinking
+            && self.think_tokens >= budget
+            && next_tok != end_id
+        {
+            return end_id;
+        }
+        next_tok
+    }
+
+    fn is_eos(&self, tok: u32) -> bool {
+        tok == self.tokenizer.eos_id || tok == self.tokenizer.pad_id
+    }
+
+    /// 发射单个生成 token；返回 `Ok(false)` 表示命中 stop 词或客户端断开连接。
+    fn emit(&mut self, tok: u32) -> Result<bool> {
+        if Some(tok) == self.think_start_id {
+            self.in_thinking = true;
+        } else if Some(tok) == self.think_end_id {
+            self.in_thinking = false;
+        } else if self.in_thinking {
+            self.think_tokens += 1;
+        }
+
+        self.generated_ids.push(tok);
+        let bytes = self.tokenizer.decode_bytes(&[tok]);
+        let piece = self.utf8.push_bytes(&bytes);
+        if !piece.is_empty() {
+            self.full_text.push_str(&piece);
+            if !self.stop.is_empty()
+                && self.stop.iter().any(|s| !s.is_empty() && self.full_text.ends_with(s))
+            {
+                self.finish_reason = "stop".to_string();
+                let _ = (self.on_chunk)(&piece)?;
+                return Ok(false);
+            }
+            if !(self.on_chunk)(&piece)? {
+                self.finish_reason = "stop".to_string();
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn flush_tail(&mut self) {
+        let tail = self.utf8.flush();
+        if !tail.is_empty() {
+            self.full_text.push_str(&tail);
+            let _ = (self.on_chunk)(&tail);
+        }
+    }
+}
+
+pub struct ChatSession {
+    pub model: Qwen4Model,
+    pub tokenizer: Qwen4Tokenizer,
+    pub model_dir: PathBuf,
+    /// 当前驻留在 GPU 状态中的精确 token 序列（`cached_tokens.len() == model.seq_pos`）。
+    cached_tokens: Vec<u32>,
+    /// 多会话混合状态内存快照池（约 2 GB 上限）。
+    pub checkpoints: CheckpointPool,
+    /// 历史助手回复原文 → 精确 token IDs 缓存，防止多轮重分词 BPE 漂移。
+    assistant_token_cache: VecDeque<(String, Vec<u32>)>,
+}
+
+impl ChatSession {
+    pub fn new(model: Qwen4Model, tokenizer: Qwen4Tokenizer, model_dir: PathBuf) -> Self {
+        Self {
+            model,
+            tokenizer,
+            model_dir,
+            cached_tokens: Vec::new(),
+            checkpoints: CheckpointPool::new(DEFAULT_MAX_CHECKPOINTS, DEFAULT_MAX_CHECKPOINT_BYTES),
+            assistant_token_cache: VecDeque::with_capacity(MAX_ASSISTANT_TOKEN_CACHE),
+        }
+    }
+
+    pub fn reset(&mut self) -> Result<()> {
+        self.model.reset()?;
+        self.cached_tokens.clear();
+        Ok(())
+    }
+
+    pub fn cached_len(&self) -> usize {
+        self.cached_tokens.len()
+    }
+
+    fn snapshot_live_state_if_worthwhile(&mut self) {
+        if self.cached_tokens.len() < 16
+            || self.cached_tokens.len() != self.model.seq_pos
+            || self.checkpoints.contains_exact(&self.cached_tokens)
+        {
+            return;
+        }
+        if let Ok(ckpt) = self.model.capture_checkpoint() {
+            self.checkpoints.insert(self.cached_tokens.clone(), ckpt);
+        }
+    }
+
+    /// 完整对话生成入口：自动路由多模态/纯文本 Prefill 与自适应 MTP/标准采样 Decode。
+    pub fn generate_messages<F>(
+        &mut self,
+        messages: &[ChatMessage],
+        params: &GenerationParams,
+        on_chunk: F,
+    ) -> Result<(String, GenerationStats)>
+    where
+        F: FnMut(&str) -> Result<bool>,
+    {
+        let has_images = messages.iter().any(|m| !m.images.is_empty());
+        let use_mtp_spec =
+            params.use_mtp && params.temperature <= 0.0 && self.model.mtp.is_some();
+        let max_seq = self.model.kv_cache.max_seq_len;
+
+        // 1. Prefill 阶段
+        let t_prefill = Instant::now();
+        let prefill = if has_images {
+            self.prefill_multimodal(messages, params, use_mtp_spec, max_seq)?
+        } else {
+            let Some(out) = self.prefill_text_with_cache(messages, params, use_mtp_spec, max_seq)? else {
+                return Ok((
+                    String::new(),
+                    GenerationStats {
+                        finish_reason: "stop".to_string(),
+                        ..Default::default()
+                    },
+                ));
+            };
+            out
+        };
+        let prefill_s = t_prefill.elapsed().as_secs_f64();
+
+        // 2. Decode 阶段
+        let mut sampler = Sampler::new(if params.temperature <= 0.0 {
+            SamplerConfig::greedy()
+        } else {
+            SamplerConfig {
+                temperature: params.temperature,
+                top_p: params.top_p,
+                ..SamplerConfig::default()
+            }
+        });
+        let available_ctx = max_seq.saturating_sub(self.model.seq_pos + 2);
+        let max_gen = params.max_tokens.min(available_ctx);
+
+        let mut logits = prefill.logits;
+        let first_tok = match prefill.first_greedy_tok {
+            Some(t) => t,
+            None => sampler.sample(&mut logits, &[]),
+        };
+
+        let mut emitter = DecodeEmitter::new(&self.tokenizer, params, max_gen, on_chunk);
+        let t_decode = Instant::now();
+        let (mtp_hits, mtp_total, mtp_k1_steps, mtp_k2_steps) = if use_mtp_spec {
+            decode_mtp_adaptive(
+                &mut self.model,
+                &mut self.cached_tokens,
+                first_tok,
+                max_gen,
+                max_seq,
+                params.mtp_steps,
+                &mut emitter,
+            )?
+        } else {
+            decode_standard(
+                &mut self.model,
+                &mut self.cached_tokens,
+                first_tok,
+                max_gen,
+                params.temperature,
+                &mut sampler,
+                &mut emitter,
+            )?;
+            (0, 0, 0, 0)
+        };
+        emitter.flush_tail();
+        let decode_s = t_decode.elapsed().as_secs_f64();
+
+        // 3. 记录精确助手 token ID 供下一轮零漂移缓存复用
+        if has_images {
+            self.cached_tokens.clear();
+        } else if !emitter.full_text.is_empty() && !emitter.generated_ids.is_empty() {
+            if self.assistant_token_cache.len() >= MAX_ASSISTANT_TOKEN_CACHE {
+                self.assistant_token_cache.pop_front();
+            }
+            self.assistant_token_cache
+                .push_back((emitter.full_text.clone(), emitter.generated_ids.clone()));
+        }
+
+        let stats = GenerationStats {
+            prompt_tokens: prefill.prompt_tokens,
+            cached_prefix_tokens: prefill.cached_prefix_tokens,
+            checkpoint_restored: prefill.checkpoint_restored,
+            checkpoint_restore_ms: prefill.checkpoint_restore_ms,
+            completion_tokens: emitter.generated_ids.len(),
+            prefill_s,
+            decode_s,
+            mtp_hits,
+            mtp_total,
+            mtp_k1_steps,
+            mtp_k2_steps,
+            finish_reason: emitter.finish_reason,
+        };
+        Ok((emitter.full_text, stats))
+    }
+
+    /// 纯文本 Prefill：优先零拷贝复用 GPU 活态 → 次选 2 ms 恢复内存快照池 → 最后全量计算。
+    fn prefill_text_with_cache(
+        &mut self,
+        messages: &[ChatMessage],
+        params: &GenerationParams,
+        use_mtp_spec: bool,
+        max_seq: usize,
+    ) -> Result<Option<PrefillOutcome>> {
+        let prompt_ids = encode_chatml_tokens_cached(
+            &self.tokenizer,
+            messages,
+            params.enable_thinking,
+            Some(&self.assistant_token_cache),
+        );
+        if prompt_ids.is_empty() {
+            return Ok(None);
+        }
+        if prompt_ids.len() >= max_seq {
+            anyhow::bail!(
+                "prompt length ({}) exceeds allocated max_seq_len ({}); restart with a larger --max-seq-len",
+                prompt_ids.len(),
+                max_seq
+            );
+        }
+
+        let mut checkpoint_restored = false;
+        let mut checkpoint_restore_ms = 0.0f64;
+
+        let live_hit = !self.cached_tokens.is_empty()
+            && prompt_ids.len() > self.cached_tokens.len()
+            && prompt_ids.starts_with(&self.cached_tokens);
+
+        let start_idx = if live_hit {
+            self.cached_tokens.len()
+        } else {
+            // 切换会话前先将当前活态存入 RAM 快照池
+            self.snapshot_live_state_if_worthwhile();
+            if let Some(best_idx) = self.checkpoints.find_longest_prefix(&prompt_ids) {
+                let t_rest = Instant::now();
+                let restored_tokens = self.checkpoints.entry(best_idx).tokens.clone();
+                self.model
+                    .restore_checkpoint(&self.checkpoints.entry(best_idx).checkpoint)?;
+                self.cached_tokens = restored_tokens;
+                checkpoint_restored = true;
+                checkpoint_restore_ms = t_rest.elapsed().as_secs_f64() * 1e3;
+                let idx = self.cached_tokens.len();
+                if use_mtp_spec && idx > 0 {
+                    self.model.mtp_fill_kv_only(prompt_ids[idx], idx - 1)?;
+                }
+                println!(
+                    "  [checkpoint-hit] restored {idx}/{} tokens in {:.2}ms (pool={} slots, {:.0} MB)",
+                    prompt_ids.len(),
+                    checkpoint_restore_ms,
+                    self.checkpoints.len(),
+                    self.checkpoints.total_bytes() as f64 / (1024.0 * 1024.0)
+                );
+                idx
+            } else {
+                if !self.cached_tokens.is_empty() {
+                    let common = prompt_ids
+                        .iter()
+                        .zip(self.cached_tokens.iter())
+                        .take_while(|(a, b)| a == b)
+                        .count();
+                    println!(
+                        "  [prefix-cache miss] matched={common}/{} (new_len={}) -> saved live state to pool ({} slots)",
+                        self.cached_tokens.len(),
+                        prompt_ids.len(),
+                        self.checkpoints.len()
+                    );
+                }
+                self.reset()?;
+                0
+            }
+        };
+
+        let new_prefill = prompt_ids.len().saturating_sub(start_idx);
+        if start_idx + 1 < prompt_ids.len() {
+            let prefill_slice = &prompt_ids[start_idx..prompt_ids.len() - 1];
+            let mtp_next = use_mtp_spec.then_some(&prompt_ids[start_idx + 1..]);
+            self.model.forward_prefill_tokens(prefill_slice, mtp_next)?;
+            self.cached_tokens.extend_from_slice(prefill_slice);
+            // 较大 Prefill 后顺手留一份解码前快照，方便「重新生成」秒级恢复
+            if new_prefill >= 64 {
+                self.snapshot_live_state_if_worthwhile();
+            }
+        }
+
+        let mut first_greedy_tok = None;
+        let mut logits = Vec::new();
+        if let Some(&last_tok) = prompt_ids.last() {
+            if params.temperature <= 0.0 {
+                first_greedy_tok = Some(self.model.forward_token_greedy(last_tok)?);
+            } else if let Some(l) = self.model.forward_token(last_tok, true)? {
+                logits = l;
+            }
+            self.cached_tokens.push(last_tok);
+        }
+
+        Ok(Some(PrefillOutcome {
+            prompt_tokens: prompt_ids.len(),
+            cached_prefix_tokens: start_idx,
+            checkpoint_restored,
+            checkpoint_restore_ms,
+            first_greedy_tok,
+            logits,
+        }))
+    }
+
+    /// 多模态 Prefill：27 层 BF16 WMMA ViT 编码（相邻同尺寸帧自动双帧打包进 `temporal_patch_size=2`）+ 3D M-RoPE。
+    fn prefill_multimodal(
+        &mut self,
+        messages: &[ChatMessage],
+        params: &GenerationParams,
+        use_mtp_spec: bool,
+        max_seq: usize,
+    ) -> Result<PrefillOutcome> {
+        self.reset()?;
+        self.model.ensure_vision_loaded(&self.model_dir)?;
+
+        let image_token_id = self.model.config.image_token_id.unwrap_or(248_056);
+        let vision_start_id = self.model.config.vision_start_token_id.unwrap_or(248_053);
+        let vision_end_id = self.model.config.vision_end_token_id.unwrap_or(248_054);
+
+        enum PrefillStep {
+            Text { tok: u32, rope_pos: i32 },
+            Vision { img_idx: usize, tok_idx: usize, pos_t: i32, pos_h: i32, pos_w: i32 },
+        }
+
+        let mut encoded_images: Vec<EncodedImage> = Vec::new();
+        let mut steps: Vec<PrefillStep> = Vec::new();
+        let mut cur_rope_pos: i32 = 0;
+
+        for msg in messages {
+            for tok in self.tokenizer.encode(&format!("<|im_start|>{}\n", msg.role), true) {
+                steps.push(PrefillStep::Text { tok, rope_pos: cur_rope_pos });
+                cur_rope_pos += 1;
+            }
+
+            let mut loaded_frames: Vec<RgbImage> = Vec::with_capacity(msg.images.len());
+            for img_url in &msg.images {
+                loaded_frames
+                    .push(RgbImage::load_from_url_or_path(img_url, DEFAULT_MAX_IMAGE_PIXELS)?);
+            }
+
+            let mut fi = 0usize;
+            let mut temporal_idx = 0i32;
+            while fi < loaded_frames.len() {
+                let enc = if fi + 1 < loaded_frames.len()
+                    && loaded_frames[fi].width == loaded_frames[fi + 1].width
+                    && loaded_frames[fi].height == loaded_frames[fi + 1].height
+                {
+                    let e = self.model.vision.as_mut().unwrap().encode_frame_pair(
+                        &self.model.rt,
+                        &self.model.stream,
+                        &self.model.ops,
+                        &loaded_frames[fi],
+                        &loaded_frames[fi + 1],
+                    )?;
+                    fi += 2;
+                    e
+                } else {
+                    let e = self.model.vision.as_mut().unwrap().encode_image(
+                        &self.model.rt,
+                        &self.model.stream,
+                        &self.model.ops,
+                        &loaded_frames[fi],
+                    )?;
+                    fi += 1;
+                    e
+                };
+
+                let img_idx = encoded_images.len();
+                let llm_h = enc.grid_thw[1] / 2;
+                let llm_w = enc.grid_thw[2] / 2;
+                encoded_images.push(enc);
+
+                steps.push(PrefillStep::Text { tok: vision_start_id, rope_pos: cur_rope_pos });
+                cur_rope_pos += 1;
+
+                let start_pos = cur_rope_pos;
+                for r in 0..llm_h {
+                    for c in 0..llm_w {
+                        steps.push(PrefillStep::Vision {
+                            img_idx,
+                            tok_idx: r * llm_w + c,
+                            pos_t: start_pos + temporal_idx,
+                            pos_h: start_pos + r as i32,
+                            pos_w: start_pos + c as i32,
+                        });
+                    }
+                }
+                cur_rope_pos = start_pos + (llm_h.max(llm_w) as i32).max(temporal_idx + 1);
+                temporal_idx += 1;
+
+                steps.push(PrefillStep::Text { tok: vision_end_id, rope_pos: cur_rope_pos });
+                cur_rope_pos += 1;
+            }
+
+            for tok in self.tokenizer.encode(&format!("{}<|im_end|>\n", msg.content), true) {
+                steps.push(PrefillStep::Text { tok, rope_pos: cur_rope_pos });
+                cur_rope_pos += 1;
+            }
+        }
+
+        let tail_prompt = if params.enable_thinking {
+            "<|im_start|>assistant\n"
+        } else {
+            "<|im_start|>assistant\n<think>\n\n</think>\n"
+        };
+        for tok in self.tokenizer.encode(tail_prompt, true) {
+            steps.push(PrefillStep::Text { tok, rope_pos: cur_rope_pos });
+            cur_rope_pos += 1;
+        }
+
+        let total = steps.len();
+        if total >= max_seq {
+            anyhow::bail!("multimodal prompt length ({total}) exceeds max_seq_len ({max_seq})");
+        }
+
+        let all_ple_toks: Vec<u32> = steps
+            .iter()
+            .map(|s| match s {
+                PrefillStep::Text { tok, .. } => *tok,
+                PrefillStep::Vision { .. } => image_token_id,
+            })
+            .collect();
+
+        // 将连续文本段和连续视觉段分批送入 Batch Prefill
+        let mut idx = 0usize;
+        while idx + 1 < total {
+            match steps[idx] {
+                PrefillStep::Text { rope_pos, .. } => {
+                    let mut end = idx;
+                    let mut toks = Vec::new();
+                    while end + 1 < total {
+                        if let PrefillStep::Text { tok, .. } = steps[end] {
+                            toks.push(tok);
+                            end += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    self.model.rope_pos_delta = rope_pos - (self.model.seq_pos as i32);
+                    let mtp_next = use_mtp_spec.then_some(&all_ple_toks[idx + 1..end + 1]);
+                    self.model.forward_prefill_tokens(&toks, mtp_next)?;
+                    idx = end;
+                }
+                PrefillStep::Vision { img_idx, .. } => {
+                    let mut end = idx;
+                    let (mut pt, mut ph, mut pw) = (Vec::new(), Vec::new(), Vec::new());
+                    let mut start_tok = 0usize;
+                    while end + 1 < total {
+                        if let PrefillStep::Vision {
+                            img_idx: ii,
+                            tok_idx,
+                            pos_t,
+                            pos_h,
+                            pos_w,
+                        } = steps[end]
+                            && ii == img_idx
+                        {
+                            if end == idx {
+                                start_tok = tok_idx;
+                            }
+                            pt.push(pos_t);
+                            ph.push(pos_h);
+                            pw.push(pos_w);
+                            end += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let enc = &encoded_images[img_idx];
+                    let hdim = enc.out_hidden_size;
+                    let emb_slice = &enc.embeddings[start_tok * hdim..(start_tok + end - idx) * hdim];
+                    let mtp_next = use_mtp_spec.then_some(&all_ple_toks[idx + 1..end + 1]);
+                    self.model.forward_prefill_embeddings_3d(
+                        emb_slice,
+                        image_token_id,
+                        &pt,
+                        &ph,
+                        &pw,
+                        mtp_next,
+                    )?;
+                    idx = end;
+                }
+            }
+        }
+
+        let mut first_greedy_tok = None;
+        let mut logits = Vec::new();
+        if let Some(last_step) = steps.last() {
+            match *last_step {
+                PrefillStep::Text { tok, rope_pos } => {
+                    self.model.rope_pos_delta = rope_pos - (self.model.seq_pos as i32);
+                    if params.temperature <= 0.0 {
+                        first_greedy_tok = Some(self.model.forward_token_greedy(tok)?);
+                    } else if let Some(l) = self.model.forward_token(tok, true)? {
+                        logits = l;
+                    }
+                }
+                PrefillStep::Vision { img_idx, tok_idx, pos_t, pos_h, pos_w } => {
+                    let enc = &encoded_images[img_idx];
+                    let hdim = enc.out_hidden_size;
+                    let emb = &enc.embeddings[tok_idx * hdim..(tok_idx + 1) * hdim];
+                    if let Some(l) =
+                        self.model
+                            .forward_embedding_3d(emb, image_token_id, pos_t, pos_h, pos_w, true)?
+                    {
+                        logits = l;
+                    }
+                }
+            }
+        }
+
+        self.model.rope_pos_delta = cur_rope_pos - (self.model.seq_pos as i32);
+        self.cached_tokens.clear();
+
+        Ok(PrefillOutcome {
+            prompt_tokens: total,
+            cached_prefix_tokens: 0,
+            checkpoint_restored: false,
+            checkpoint_restore_ms: 0.0,
+            first_greedy_tok,
+            logits,
+        })
+    }
+}
+
+/// 1-Layer MTP 无损推测解码循环（支持 `mtp_steps == 0` 滑动窗口自适应 `K=1 <-> K=2`）。
+fn decode_mtp_adaptive<F: FnMut(&str) -> Result<bool>>(
+    model: &mut Qwen4Model,
+    cached_tokens: &mut Vec<u32>,
+    mut next_tok: u32,
+    max_gen: usize,
+    max_seq: usize,
+    mtp_steps: usize,
+    emitter: &mut DecodeEmitter<'_, F>,
+) -> Result<(usize, usize, usize, usize)> {
+    let adaptive = mtp_steps == 0;
+    let mut active_k: usize = if adaptive { 1 } else { mtp_steps.clamp(1, 2) };
+    let mut recent_d1: VecDeque<bool> = VecDeque::with_capacity(8);
+    let mut recent_d2: VecDeque<bool> = VecDeque::with_capacity(8);
+    let (mut mtp_hits, mut mtp_total, mut k1_steps, mut k2_steps) = (0, 0, 0, 0);
+
+    while emitter.generated_ids.len() < max_gen {
+        next_tok = emitter.apply_thinking_budget(next_tok);
+        if emitter.is_eos(next_tok) {
+            emitter.finish_reason = "stop".to_string();
+            break;
+        }
+        if !emitter.emit(next_tok)? || emitter.generated_ids.len() >= max_gen {
+            break;
+        }
+
+        if active_k >= 2 {
+            if emitter.generated_ids.len() + 2 >= max_gen || model.seq_pos + 3 >= max_seq {
+                let next = model.forward_token_greedy(next_tok)?;
+                cached_tokens.push(next_tok);
+                next_tok = next;
+                continue;
+            }
+
+            let mtp_pos = model.seq_pos - 1;
+            let d1 = model.mtp_draft_token(next_tok, mtp_pos)?.unwrap();
+            let d2 = model.mtp_draft_token_chained(d1, mtp_pos + 1)?.unwrap();
+            let (v0, v1, v2) = model.forward_verify3_greedy(next_tok, d1, d2)?;
+            mtp_total += 1;
+            k2_steps += 1;
+            let accepted = if v0 == d1 { if v1 == d2 { 2 } else { 1 } } else { 0 };
+            mtp_hits += accepted;
+            model.commit_verify3_step(accepted, d1, d2)?;
+            cached_tokens.push(next_tok);
+
+            if adaptive {
+                push_window(&mut recent_d1, accepted >= 1);
+                push_window(&mut recent_d2, accepted == 2);
+                if recent_d1.len() >= 6
+                    && (win_rate(&recent_d1) < 0.65
+                        || (recent_d2.len() >= 4 && win_rate(&recent_d2) < 0.45))
+                {
+                    active_k = 1;
+                    recent_d2.clear();
+                }
+            }
+
+            match accepted {
+                2 => {
+                    cached_tokens.push(d1);
+                    cached_tokens.push(d2);
+                    if emitter.is_eos(d1) {
+                        emitter.finish_reason = "stop".to_string();
+                        break;
+                    }
+                    if !emitter.emit(d1)? {
+                        break;
+                    }
+                    if emitter.is_eos(d2) {
+                        emitter.finish_reason = "stop".to_string();
+                        break;
+                    }
+                    if !emitter.emit(d2)? {
+                        break;
+                    }
+                    next_tok = v2;
+                }
+                1 => {
+                    cached_tokens.push(d1);
+                    if emitter.is_eos(d1) {
+                        emitter.finish_reason = "stop".to_string();
+                        break;
+                    }
+                    if !emitter.emit(d1)? {
+                        break;
+                    }
+                    next_tok = v1;
+                }
+                _ => next_tok = v0,
+            }
+        } else {
+            if emitter.generated_ids.len() + 1 == max_gen || model.seq_pos + 2 >= max_seq {
+                let next = model.forward_token_greedy(next_tok)?;
+                cached_tokens.push(next_tok);
+                next_tok = next;
+                continue;
+            }
+
+            let mtp_pos = model.seq_pos - 1;
+            let draft = model.mtp_draft_token(next_tok, mtp_pos)?.unwrap();
+            let (v0, v1) = model.forward_verify2_greedy(next_tok, draft)?;
+            mtp_total += 1;
+            k1_steps += 1;
+            let accepted = v0 == draft;
+            model.commit_verify2_step(accepted, draft)?;
+            cached_tokens.push(next_tok);
+
+            if adaptive {
+                push_window(&mut recent_d1, accepted);
+                if recent_d1.len() >= 6 && win_rate(&recent_d1) >= 0.78 {
+                    active_k = 2;
+                    recent_d2.clear();
+                }
+            }
+
+            if accepted {
+                cached_tokens.push(draft);
+                mtp_hits += 1;
+                if emitter.is_eos(draft) {
+                    emitter.finish_reason = "stop".to_string();
+                    break;
+                }
+                if !emitter.emit(draft)? {
+                    break;
+                }
+                next_tok = v1;
+            } else {
+                next_tok = v0;
+            }
+        }
+    }
+    Ok((mtp_hits, mtp_total, k1_steps, k2_steps))
+}
+
+/// 标准逐 token 解码循环（用于 `temperature > 0` 采样或禁用 MTP 时）。
+fn decode_standard<F: FnMut(&str) -> Result<bool>>(
+    model: &mut Qwen4Model,
+    cached_tokens: &mut Vec<u32>,
+    mut next_tok: u32,
+    max_gen: usize,
+    temperature: f32,
+    sampler: &mut Sampler,
+    emitter: &mut DecodeEmitter<'_, F>,
+) -> Result<()> {
+    while emitter.generated_ids.len() < max_gen {
+        next_tok = emitter.apply_thinking_budget(next_tok);
+        if emitter.is_eos(next_tok) {
+            emitter.finish_reason = "stop".to_string();
+            break;
+        }
+        if !emitter.emit(next_tok)? || emitter.generated_ids.len() >= max_gen {
+            break;
+        }
+        if temperature <= 0.0 {
+            let next = model.forward_token_greedy(next_tok)?;
+            cached_tokens.push(next_tok);
+            next_tok = next;
+        } else {
+            let mut logits = model.forward_token(next_tok, true)?.unwrap();
+            cached_tokens.push(next_tok);
+            next_tok = sampler.sample(&mut logits, &emitter.generated_ids);
+        }
+    }
+    Ok(())
+}
+
+fn push_window(win: &mut VecDeque<bool>, val: bool) {
+    if win.len() == 8 {
+        win.pop_front();
+    }
+    win.push_back(val);
+}
+
+fn win_rate(win: &VecDeque<bool>) -> f64 {
+    win.iter().filter(|&&b| b).count() as f64 / win.len().max(1) as f64
+}
