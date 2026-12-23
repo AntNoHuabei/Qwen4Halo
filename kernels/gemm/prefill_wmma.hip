@@ -1593,15 +1593,18 @@ extern "C" __global__ void gated_deltanet_chunk32_wmma_f32(
         }
         __syncthreads();
 
-        // Exact forward substitution in Wave 0 (lockstep Wave32, <1 us!)
+        // Exact forward substitution in Wave 0 via Wave32 register shuffle (zero LDS WAR/RAW hazard!)
         if (wave == 0u) {
             for (uint32_t i = 1u; i < len; ++i) {
-                s_arow[lane] = s_t[i][lane];
-                if (lane < i) {
-                    float sum = 0.0f;
-                    for (uint32_t r = lane; r < i; ++r) {
-                        sum = fmaf(-s_arow[r], s_t[r][lane], sum);
+                float ai_lane = s_t[i][lane];
+                float sum = 0.0f;
+                for (uint32_t r = 0u; r < i; ++r) {
+                    float a_ir = __shfl(ai_lane, r, 32);
+                    if (lane <= r && lane < i) {
+                        sum = fmaf(-a_ir, s_t[r][lane], sum);
                     }
+                }
+                if (lane < i) {
                     s_t[i][lane] = sum;
                 }
             }
@@ -2825,6 +2828,7 @@ extern "C" __global__ void hc_norm_quant_inject_batch_f32(
         }
         __syncthreads();
         float inv_rms = s_red[0];
+        __syncthreads();
 
         uint2 nw0 = *reinterpret_cast<const uint2*>(norm_w + s_off + d0);
         uint2 nw1 = *reinterpret_cast<const uint2*>(norm_w + s_off + d1);

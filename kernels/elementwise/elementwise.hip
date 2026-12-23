@@ -131,6 +131,7 @@ extern "C" __global__ void moe_router_softmax_topk_f32(
     }
     __syncthreads();
     float max_val = s_wave_buf[0];
+    __syncthreads();
 
     float exp_v = (tid < num_experts) ? expf(val - max_val) : 0.0f;
     float wsum = wave_reduce_sum(exp_v);
@@ -145,6 +146,7 @@ extern "C" __global__ void moe_router_softmax_topk_f32(
     __syncthreads();
 
     float p = (tid < num_experts) ? (exp_v / s_wave_buf[0]) : -2.0f;
+    __syncthreads();
     int32_t my_idx = (int32_t)tid;
 
     // Parallel 256-thread deterministic top-k extraction (32x faster than serial tid==0 loop!)
@@ -186,6 +188,7 @@ extern "C" __global__ void moe_router_softmax_topk_f32(
         }
         __syncthreads();
         if (my_idx == s_best_i) p = -2.0f;
+        __syncthreads();
     }
 
     if (tid == 0) {

@@ -1279,3 +1279,172 @@ fn det_val(i: usize) -> f32 {
             }
         }
     }
+
+    #[test]
+    fn gpu_war_race_free_router_and_hc_norm_determinism() {
+        let rt = HipRuntime::init(0).expect("HIP init");
+        let stream = rt.create_stream().expect("HIP stream");
+        let ops = Qwen4Kernels::load(&rt).expect("load kernels");
+
+        // 1. Stress moe_router_softmax_topk_f32 at B=2048 (verifies all 3 WAR barriers & no duplicate top-8 experts)
+        {
+            let batch = 2048usize;
+            let num_experts = 256usize;
+            let top_k = 8usize;
+            let logits: Vec<f32> = (0..batch * num_experts)
+                .map(|i| det_val(i + 17) * 6.0)
+                .collect();
+            let d_logits = rt.alloc_device(logits.len() * 4).unwrap();
+            let d_idx = rt.alloc_device(batch * top_k * 4).unwrap();
+            let d_w = rt.alloc_device(batch * top_k * 4).unwrap();
+            d_logits.copy_from_slice(&logits).unwrap();
+
+            let mut ref_idx = vec![0i32; batch * top_k];
+            let mut ref_w = vec![0.0f32; batch * top_k];
+            for run in 0..8 {
+                ops.moe_router_softmax_topk_f32(
+                    &stream,
+                    &d_logits,
+                    &d_idx,
+                    &d_w,
+                    batch as u32,
+                    num_experts as u32,
+                    top_k as u32,
+                    true,
+                )
+                .unwrap();
+                stream.synchronize().unwrap();
+                let mut cur_idx = vec![0i32; batch * top_k];
+                let mut cur_w = vec![0.0f32; batch * top_k];
+                d_idx.copy_to_slice(&mut cur_idx).unwrap();
+                d_w.copy_to_slice(&mut cur_w).unwrap();
+                if run == 0 {
+                    for t in 0..batch {
+                        let row = &logits[t * num_experts..(t + 1) * num_experts];
+                        let max_v = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                        let mut probs: Vec<(usize, f32)> = row
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &v)| (i, (v - max_v).exp()))
+                            .collect();
+                        let sum: f32 = probs.iter().map(|&(_, p)| p).sum();
+                        for p in &mut probs {
+                            p.1 /= sum;
+                        }
+                        probs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                        let top_sum: f32 = probs[..top_k].iter().map(|&(_, p)| p).sum();
+                        for k in 0..top_k {
+                            let got_i = cur_idx[t * top_k + k];
+                            let got_w = cur_w[t * top_k + k];
+                            assert_eq!(got_i, probs[k].0 as i32, "router top-{k} idx mismatch at tok {t}");
+                            let exp_w = probs[k].1 / top_sum;
+                            assert!(
+                                (got_w - exp_w).abs() < 1e-5,
+                                "router top-{k} weight mismatch at tok {t}: got {got_w} vs {exp_w}"
+                            );
+                        }
+                    }
+                    ref_idx = cur_idx;
+                    ref_w = cur_w;
+                } else {
+                    assert_eq!(cur_idx, ref_idx, "router non-deterministic idx on run {run}");
+                    assert_eq!(cur_w, ref_w, "router non-deterministic weights on run {run}");
+                }
+            }
+        }
+
+        // 2. Stress hc_norm_quant_inject_batch_f32 at B=1024 (verifies s_red[0] WAR barriers across 4 streams + absmax)
+        {
+            let batch = 1024usize;
+            let hc_hidden = 4 * 2048usize;
+            let streams: Vec<f32> = (0..batch * hc_hidden)
+                .map(|i| det_val(i + 41) * 3.0)
+                .collect();
+            let norm_w: Vec<u16> = (0..hc_hidden)
+                .map(|i| f32_to_bf16(det_val(i + 73) * 0.25))
+                .collect();
+            let inj_w: Vec<u16> = (0..4 * hc_hidden)
+                .map(|i| f32_to_bf16(det_val(i + 97) * 0.1))
+                .collect();
+
+            let d_streams = rt.alloc_device(streams.len() * 4).unwrap();
+            let d_nw = rt.alloc_device(norm_w.len() * 2).unwrap();
+            let d_iw = rt.alloc_device(inj_w.len() * 2).unwrap();
+            let d_norm_bf16 = rt.alloc_device(batch * hc_hidden * 2).unwrap();
+            let d_xi8 = rt.alloc_device(batch * hc_hidden).unwrap();
+            let d_xsc = rt.alloc_device(batch * 4).unwrap();
+            let d_inj = rt.alloc_device(batch * 4 * 4).unwrap();
+            d_streams.copy_from_slice(&streams).unwrap();
+            d_nw.copy_from_slice(&norm_w).unwrap();
+            d_iw.copy_from_slice(&inj_w).unwrap();
+
+            let mut ref_sc = vec![0.0f32; batch];
+            let mut ref_inj = vec![0.0f32; batch * 4];
+            for run in 0..8 {
+                ops.hc_norm_quant_inject_batch_f32(
+                    &stream,
+                    &d_streams,
+                    None,
+                    None,
+                    &d_nw,
+                    Some(&d_iw),
+                    &d_norm_bf16,
+                    &d_xi8,
+                    &d_xsc,
+                    &d_inj,
+                    batch as u32,
+                    1e-6,
+                )
+                .unwrap();
+                stream.synchronize().unwrap();
+                let mut cur_sc = vec![0.0f32; batch];
+                let mut cur_inj = vec![0.0f32; batch * 4];
+                d_xsc.copy_to_slice(&mut cur_sc).unwrap();
+                d_inj.copy_to_slice(&mut cur_inj).unwrap();
+                if run == 0 {
+                    for t in 0..16 {
+                        let mut normed = vec![0.0f32; hc_hidden];
+                        let mut amax = 0.0f32;
+                        for s in 0..4 {
+                            let base = t * hc_hidden + s * 2048;
+                            let sq: f64 = streams[base..base + 2048]
+                                .iter()
+                                .map(|&v| (v as f64) * (v as f64))
+                                .sum();
+                            let inv_rms = 1.0 / (sq / 2048.0 + 1e-6).sqrt();
+                            for d in 0..2048 {
+                                let w = 1.0 + f32::from_bits((norm_w[s * 2048 + d] as u32) << 16);
+                                let v = (streams[base + d] as f64 * inv_rms) as f32 * w;
+                                normed[s * 2048 + d] = v;
+                                amax = amax.max(v.abs());
+                            }
+                        }
+                        let exp_sc = amax.max(1e-8) / 127.0;
+                        assert!(
+                            (cur_sc[t] - exp_sc).abs() < 1e-4,
+                            "hc_norm scale mismatch at tok {t}: got {} vs {exp_sc}",
+                            cur_sc[t]
+                        );
+                        for m in 0..4 {
+                            let dot: f64 = (0..hc_hidden)
+                                .map(|i| {
+                                    let w = f32::from_bits((inj_w[m * hc_hidden + i] as u32) << 16);
+                                    (normed[i] as f64) * (w as f64)
+                                })
+                                .sum();
+                            assert!(
+                                (cur_inj[t * 4 + m] - dot as f32).abs() < 1e-2,
+                                "hc_norm inj mismatch at tok {t} m {m}: got {} vs {dot}",
+                                cur_inj[t * 4 + m]
+                            );
+                        }
+                    }
+                    ref_sc = cur_sc;
+                    ref_inj = cur_inj;
+                } else {
+                    assert_eq!(cur_sc, ref_sc, "hc_norm non-deterministic scales on run {run}");
+                    assert_eq!(cur_inj, ref_inj, "hc_norm non-deterministic inj on run {run}");
+                }
+            }
+        }
+    }

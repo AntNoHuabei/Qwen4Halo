@@ -134,6 +134,7 @@ extern "C" __global__ void layernorm_f32_bf16wb(
     }
     __syncthreads();
     float mean = s_wave[0];
+    __syncthreads();
 
     float var = 0.0f;
     for (uint32_t i = tid; i < dim; i += blockDim.x) {
@@ -300,6 +301,7 @@ extern "C" __global__ void vision_full_attn_f32(
             acc_v = fmaf(p, v_val, acc_v * alpha);
             m_run = m_new;
         }
+        __syncthreads();
     }
 
     if (d < head_dim) {

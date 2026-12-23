@@ -420,6 +420,7 @@ impl ChatSession {
         let mut checkpoint_restore_ms = 0.0f64;
 
         let live_hit = !self.cached_tokens.is_empty()
+            && self.cached_tokens.len() == self.model.seq_pos
             && prompt_ids.len() > self.cached_tokens.len()
             && prompt_ids.starts_with(&self.cached_tokens);
 
@@ -779,8 +780,6 @@ fn decode_mtp_adaptive<F: FnMut(&str) -> Result<bool>>(
             mtp_total += 1;
             k2_steps += 1;
             let accepted = if v0 == d1 { if v1 == d2 { 2 } else { 1 } } else { 0 };
-            mtp_hits += accepted;
-            model.commit_verify3_step(accepted, d1, d2)?;
             cached_tokens.push(next_tok);
 
             if adaptive {
@@ -797,15 +796,24 @@ fn decode_mtp_adaptive<F: FnMut(&str) -> Result<bool>>(
 
             match accepted {
                 2 => {
-                    cached_tokens.push(d1);
-                    cached_tokens.push(d2);
+                    // 若 d1 为 EOS 或命中 stop 词，必须仅提交 1 步以回滚 d2，确保 model.seq_pos == cached_tokens.len()
                     if emitter.is_eos(d1) {
+                        model.commit_verify3_step(1, d1, d2)?;
+                        mtp_hits += 1;
+                        cached_tokens.push(d1);
                         emitter.finish_reason = "stop".to_string();
                         break;
                     }
                     if !emitter.emit(d1)? {
+                        model.commit_verify3_step(1, d1, d2)?;
+                        mtp_hits += 1;
+                        cached_tokens.push(d1);
                         break;
                     }
+                    model.commit_verify3_step(2, d1, d2)?;
+                    mtp_hits += 2;
+                    cached_tokens.push(d1);
+                    cached_tokens.push(d2);
                     if emitter.is_eos(d2) {
                         emitter.finish_reason = "stop".to_string();
                         break;
@@ -816,6 +824,8 @@ fn decode_mtp_adaptive<F: FnMut(&str) -> Result<bool>>(
                     next_tok = v2;
                 }
                 1 => {
+                    model.commit_verify3_step(1, d1, d2)?;
+                    mtp_hits += 1;
                     cached_tokens.push(d1);
                     if emitter.is_eos(d1) {
                         emitter.finish_reason = "stop".to_string();
@@ -826,7 +836,10 @@ fn decode_mtp_adaptive<F: FnMut(&str) -> Result<bool>>(
                     }
                     next_tok = v1;
                 }
-                _ => next_tok = v0,
+                _ => {
+                    model.commit_verify3_step(0, d1, d2)?;
+                    next_tok = v0;
+                }
             }
         } else {
             if emitter.generated_ids.len() + 1 == max_gen || model.seq_pos + 2 >= max_seq {
@@ -930,19 +943,26 @@ fn decode_mtp_stochastic<F: FnMut(&str) -> Result<bool>>(
                         sampler.distribution_from_candidates(&q1_cands, &emitter.generated_ids);
                     match sampler.verify_speculative(d2, &p2, &q1) {
                         Ok(acc2) => {
+                            // 若 acc1 为 EOS 或命中 stop 词，必须仅提交 1 步以回滚 acc2，确保 model.seq_pos == cached_tokens.len()
+                            if emitter.is_eos(acc1) {
+                                model.commit_verify3_step(1, acc1, acc2)?;
+                                mtp_hits += 1;
+                                cached_tokens.push(acc1);
+                                emitter.finish_reason = "stop".to_string();
+                                break;
+                            }
+                            if !emitter.emit(acc1)? {
+                                model.commit_verify3_step(1, acc1, acc2)?;
+                                mtp_hits += 1;
+                                cached_tokens.push(acc1);
+                                break;
+                            }
                             model.commit_verify3_step(2, acc1, acc2)?;
                             mtp_hits += 2;
                             if adaptive {
                                 push_window(&mut recent_d2, true);
                             }
                             cached_tokens.push(acc1);
-                            if emitter.is_eos(acc1) {
-                                emitter.finish_reason = "stop".to_string();
-                                break;
-                            }
-                            if !emitter.emit(acc1)? {
-                                break;
-                            }
                             cached_tokens.push(acc2);
                             if emitter.is_eos(acc2) {
                                 emitter.finish_reason = "stop".to_string();
