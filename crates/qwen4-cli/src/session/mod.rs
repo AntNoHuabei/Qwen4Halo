@@ -362,6 +362,8 @@ impl ChatSession {
                 (0, 0, 0, 0)
             };
         emitter.flush_tail();
+        // 确保末步 commit_verify* 排队的异步 D2D/回滚全部完成，避免未同步指令跨请求空闲挂起。
+        self.model.stream.synchronize()?;
         let decode_s = t_decode.elapsed().as_secs_f64();
 
         // 3. 记录精确助手 token ID 供下一轮零漂移缓存复用
