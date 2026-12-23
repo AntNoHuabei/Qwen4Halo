@@ -30,6 +30,18 @@ __device__ __forceinline__ float quarter_wave_reduce_sum(float val) {
     return val;
 }
 
+__device__ __forceinline__ float dot_i8x4_f4(uint32_t packed_i8, float4 x) {
+    int8_t b0 = (int8_t)(packed_i8 & 0xFFu);
+    int8_t b1 = (int8_t)((packed_i8 >> 8) & 0xFFu);
+    int8_t b2 = (int8_t)((packed_i8 >> 16) & 0xFFu);
+    int8_t b3 = (int8_t)((packed_i8 >> 24) & 0xFFu);
+    float acc = (float)b0 * x.x;
+    acc = fmaf((float)b1, x.y, acc);
+    acc = fmaf((float)b2, x.z, acc);
+    acc = fmaf((float)b3, x.w, acc);
+    return acc;
+}
+
 __device__ __forceinline__ float dot_q4x8_f4x2(uint32_t p, float4 x0, float4 x1) {
     float a0 = (float)(p & 0xFu) * x0.x;
     float a1 = (float)((p >> 4) & 0xFu) * x0.y;
@@ -537,7 +549,7 @@ extern "C" __global__ void moe_topk_down_accum2_q4g64(
     }
 }
 
-// Batch-2 weight-sharing Q8_G32 GEMV: reads each weight ONCE for both tokens.
+// Batch-2 weight-sharing Q8_G32 GEMV (16-byte coalesced uint4 loads): reads each weight ONCE for both tokens!
 extern "C" __global__ void gemv2_q8g32_f32(
     const int8_t* __restrict__ w_qs,
     const float* __restrict__ w_scales,
@@ -552,25 +564,172 @@ extern "C" __global__ void gemv2_q8g32_f32(
     uint32_t row = blockIdx.x * waves_per_block + wave_in_block;
     if (row >= m) return;
 
-    const int8_t* w_row = w_qs + (uint64_t)row * k;
+    const uint4* w_u4 = reinterpret_cast<const uint4*>(w_qs + (uint64_t)row * k);
     const float* s_row = w_scales + (uint64_t)row * (k >> 5);
-    const float* x0 = x;
-    const float* x1 = x + k;
+    const float4* x0_f4 = reinterpret_cast<const float4*>(x);
+    const float4* x1_f4 = reinterpret_cast<const float4*>(x + k);
 
-    uint32_t num_groups = k >> 5;
+    uint32_t num_u4 = k >> 4;
     float acc0 = 0.0f;
     float acc1 = 0.0f;
-    for (uint32_t g = 0; g < num_groups; ++g) {
-        float w = (float)w_row[(uint64_t)g * 32u + lane];
-        float s = s_row[g];
-        acc0 = fmaf(w * s, x0[(uint64_t)g * 32u + lane], acc0);
-        acc1 = fmaf(w * s, x1[(uint64_t)g * 32u + lane], acc1);
+    for (uint32_t i = lane; i < num_u4; i += 32u) {
+        uint4 wv = w_u4[i];
+        float scale = s_row[i >> 1];
+        float s0 = dot_i8x4_f4(wv.x, x0_f4[i * 4u + 0u])
+                 + dot_i8x4_f4(wv.y, x0_f4[i * 4u + 1u])
+                 + dot_i8x4_f4(wv.z, x0_f4[i * 4u + 2u])
+                 + dot_i8x4_f4(wv.w, x0_f4[i * 4u + 3u]);
+        float s1 = dot_i8x4_f4(wv.x, x1_f4[i * 4u + 0u])
+                 + dot_i8x4_f4(wv.y, x1_f4[i * 4u + 1u])
+                 + dot_i8x4_f4(wv.z, x1_f4[i * 4u + 2u])
+                 + dot_i8x4_f4(wv.w, x1_f4[i * 4u + 3u]);
+        acc0 = fmaf(s0, scale, acc0);
+        acc1 = fmaf(s1, scale, acc1);
     }
     acc0 = wave_reduce_sum(acc0);
     acc1 = wave_reduce_sum(acc1);
     if (lane == 0u) {
         y[row] = acc0;
         y[m + row] = acc1;
+    }
+}
+
+// Batch-2 MoE Top-K Gate+Up+SwiGLU for Q8_G32.
+// Grid: ((inter_dim + 3) / 4, top_k, 2), Block: (128, 1, 1).
+extern "C" __global__ void moe_topk_gate_up_swiglu2_q8g32(
+    const int8_t* __restrict__ w_qs,
+    const float* __restrict__ w_scales,
+    const float* __restrict__ x,         // [2, hidden]
+    const int32_t* __restrict__ topk_idx,// [2, top_k]
+    float* __restrict__ out_h,           // [2, top_k, inter_dim]
+    uint32_t top_k,
+    uint32_t inter_dim,
+    uint32_t hidden
+) {
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t wave_in_block = threadIdx.x >> 5;
+    uint32_t waves_per_block = blockDim.x >> 5;
+
+    uint32_t col = blockIdx.x * waves_per_block + wave_in_block;
+    uint32_t slot = blockIdx.y;
+    uint32_t tok = blockIdx.z;
+    if (col >= inter_dim || slot >= top_k || tok >= 2u) return;
+
+    int32_t expert = topk_idx[tok * top_k + slot];
+    uint64_t row_q_bytes = hidden;
+    uint64_t row_s_elems = hidden >> 5;
+    uint64_t exp_q_off = (uint64_t)expert * (2u * inter_dim) * row_q_bytes;
+    uint64_t exp_s_off = (uint64_t)expert * (2u * inter_dim) * row_s_elems;
+
+    const uint4* wg_u4 = reinterpret_cast<const uint4*>(w_qs + exp_q_off + (uint64_t)col * row_q_bytes);
+    const uint4* wu_u4 = reinterpret_cast<const uint4*>(w_qs + exp_q_off + (uint64_t)(col + inter_dim) * row_q_bytes);
+    const float* sg_row = w_scales + exp_s_off + (uint64_t)col * row_s_elems;
+    const float* su_row = w_scales + exp_s_off + (uint64_t)(col + inter_dim) * row_s_elems;
+    const float4* x_f4 = reinterpret_cast<const float4*>(x + (uint64_t)tok * hidden);
+
+    uint32_t num_u4 = hidden >> 4;
+    float acc_g = 0.0f, acc_u = 0.0f;
+    for (uint32_t i = lane; i < num_u4; i += 32u) {
+        uint4 wg = wg_u4[i];
+        uint4 wu = wu_u4[i];
+        float sg = sg_row[i >> 1];
+        float su = su_row[i >> 1];
+        float4 x0 = x_f4[i * 4u + 0u], x1 = x_f4[i * 4u + 1u];
+        float4 x2 = x_f4[i * 4u + 2u], x3 = x_f4[i * 4u + 3u];
+        acc_g = fmaf(dot_i8x4_f4(wg.x, x0) + dot_i8x4_f4(wg.y, x1)
+                   + dot_i8x4_f4(wg.z, x2) + dot_i8x4_f4(wg.w, x3), sg, acc_g);
+        acc_u = fmaf(dot_i8x4_f4(wu.x, x0) + dot_i8x4_f4(wu.y, x1)
+                   + dot_i8x4_f4(wu.z, x2) + dot_i8x4_f4(wu.w, x3), su, acc_u);
+    }
+
+    acc_g = wave_reduce_sum(acc_g);
+    acc_u = wave_reduce_sum(acc_u);
+    if (lane == 0u) {
+        out_h[((uint64_t)tok * top_k + slot) * inter_dim + col] =
+            (acc_g / (1.0f + expf(-acc_g))) * acc_u;
+    }
+}
+
+// Batch-2 MoE Top-K Down + Weighted Accum for Q8_G32 (32-lane Wave32 per row).
+// Grid: ((hidden + 7) / 8, 2, 1), Block: (256, 1, 1).
+extern "C" __global__ void moe_topk_down_accum2_q8g32(
+    const int8_t* __restrict__ w_qs,
+    const float* __restrict__ w_scales,
+    const float* __restrict__ h,          // [2, top_k, inter_dim]
+    const int32_t* __restrict__ topk_idx, // [2, top_k]
+    const float* __restrict__ topk_w,     // [2, top_k]
+    float* __restrict__ out_y,            // [2, hidden]
+    uint32_t top_k,
+    uint32_t hidden,
+    uint32_t inter_dim
+) {
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t wave_in_block = threadIdx.x >> 5;
+    uint32_t waves_per_block = blockDim.x >> 5;
+    uint32_t row = blockIdx.x * waves_per_block + wave_in_block;
+    uint32_t tok = blockIdx.y;
+    if (row >= hidden || tok >= 2u) return;
+
+    uint64_t row_q_bytes = inter_dim;
+    uint64_t row_s_elems = inter_dim >> 5;
+    uint64_t exp_q_stride = (uint64_t)hidden * row_q_bytes;
+    uint64_t exp_s_stride = (uint64_t)hidden * row_s_elems;
+    uint32_t num_u4 = inter_dim >> 4;
+
+    float total = 0.0f;
+    if (num_u4 == 32u && top_k == 8u) {
+        uint4 wv[8];
+        float rw_sc[8];
+        #pragma unroll
+        for (uint32_t slot = 0; slot < 8u; ++slot) {
+            int32_t expert = topk_idx[tok * 8u + slot];
+            const uint4* w_u4 = reinterpret_cast<const uint4*>(
+                w_qs + (uint64_t)expert * exp_q_stride + (uint64_t)row * row_q_bytes
+            );
+            const float* s_row = w_scales + (uint64_t)expert * exp_s_stride + (uint64_t)row * row_s_elems;
+            wv[slot] = w_u4[lane];
+            rw_sc[slot] = topk_w[tok * 8u + slot] * s_row[lane >> 1];
+        }
+        #pragma unroll
+        for (uint32_t slot = 0; slot < 8u; ++slot) {
+            const float4* h_f4 = reinterpret_cast<const float4*>(
+                h + ((uint64_t)tok * 8u + slot) * inter_dim
+            );
+            float sub = dot_i8x4_f4(wv[slot].x, h_f4[lane * 4u + 0u])
+                      + dot_i8x4_f4(wv[slot].y, h_f4[lane * 4u + 1u])
+                      + dot_i8x4_f4(wv[slot].z, h_f4[lane * 4u + 2u])
+                      + dot_i8x4_f4(wv[slot].w, h_f4[lane * 4u + 3u]);
+            total = fmaf(rw_sc[slot], sub, total);
+        }
+        total = wave_reduce_sum(total);
+    } else {
+        for (uint32_t slot = 0; slot < top_k; ++slot) {
+            int32_t expert = topk_idx[tok * top_k + slot];
+            float router_w = topk_w[tok * top_k + slot];
+            const uint4* w_u4 = reinterpret_cast<const uint4*>(
+                w_qs + (uint64_t)expert * exp_q_stride + (uint64_t)row * row_q_bytes
+            );
+            const float* s_row = w_scales + (uint64_t)expert * exp_s_stride + (uint64_t)row * row_s_elems;
+            const float4* h_f4 = reinterpret_cast<const float4*>(
+                h + ((uint64_t)tok * top_k + slot) * inter_dim
+            );
+            float acc = 0.0f;
+            for (uint32_t i = lane; i < num_u4; i += 32u) {
+                uint4 wv = w_u4[i];
+                float scale = s_row[i >> 1];
+                float sub = dot_i8x4_f4(wv.x, h_f4[i * 4u + 0u])
+                          + dot_i8x4_f4(wv.y, h_f4[i * 4u + 1u])
+                          + dot_i8x4_f4(wv.z, h_f4[i * 4u + 2u])
+                          + dot_i8x4_f4(wv.w, h_f4[i * 4u + 3u]);
+                acc = fmaf(sub, scale, acc);
+            }
+            total = fmaf(router_w, acc, total);
+        }
+        total = wave_reduce_sum(total);
+    }
+
+    if (lane == 0u) {
+        out_y[(uint64_t)tok * hidden + row] = total;
     }
 }
 

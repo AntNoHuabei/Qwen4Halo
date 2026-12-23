@@ -1165,4 +1165,184 @@ impl Qwen4Kernels {
         }
     }
 
+    pub fn moe_topk_gate_up_swiglu_q8g32(
+        &self,
+        stream: &HipStream,
+        w_qs: &DeviceBuffer,
+        w_scales: &DeviceBuffer,
+        x: &DeviceBuffer,
+        topk_idx: &DeviceBuffer,
+        out_h: &DeviceBuffer,
+        top_k: u32,
+        inter_dim: u32,
+        hidden: u32,
+    ) -> Result<()> {
+        assert!(hidden.is_multiple_of(32));
+        if top_k == 0 || inter_dim == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let mut qp = w_qs.as_ptr();
+        let mut sp = w_scales.as_ptr();
+        let mut xp = x.as_ptr();
+        let mut ip = topk_idx.as_ptr();
+        let mut op = out_h.as_ptr();
+        let mut tk = top_k;
+        let mut id = inter_dim;
+        let mut hd = hidden;
+        let mut params = [
+            &mut qp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut ip as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut tk as *mut _ as *mut c_void,
+            &mut id as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_moe_gate_up_swiglu_q8.launch(
+                [inter_dim.div_ceil(4), top_k, 1],
+                [128, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    pub fn moe_topk_down_accum_q8g32(
+        &self,
+        stream: &HipStream,
+        w_qs: &DeviceBuffer,
+        w_scales: &DeviceBuffer,
+        h: &DeviceBuffer,
+        topk_idx: &DeviceBuffer,
+        topk_w: &DeviceBuffer,
+        out_y: &DeviceBuffer,
+        top_k: u32,
+        hidden: u32,
+        inter_dim: u32,
+    ) -> Result<()> {
+        assert!(inter_dim.is_multiple_of(32));
+        if top_k == 0 || hidden == 0 || inter_dim == 0 {
+            return Ok(());
+        }
+        let mut qp = w_qs.as_ptr();
+        let mut sp = w_scales.as_ptr();
+        let mut hp = h.as_ptr();
+        let mut ip = topk_idx.as_ptr();
+        let mut twp = topk_w.as_ptr();
+        let mut op = out_y.as_ptr();
+        let mut tk = top_k;
+        let mut hd = hidden;
+        let mut id = inter_dim;
+        let mut params = [
+            &mut qp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut hp as *mut _ as *mut c_void,
+            &mut ip as *mut _ as *mut c_void,
+            &mut twp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut tk as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+            &mut id as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_moe_down_accum_q8.launch(
+                [hidden.div_ceil(8), 1, 1],
+                [256, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    pub fn moe_topk_gate_up_swiglu2_q8g32(
+        &self,
+        stream: &HipStream,
+        w_qs: &DeviceBuffer,
+        w_scales: &DeviceBuffer,
+        x: &DeviceBuffer,
+        topk_idx: &DeviceBuffer,
+        out_h: &DeviceBuffer,
+        top_k: u32,
+        inter_dim: u32,
+        hidden: u32,
+    ) -> Result<()> {
+        assert!(hidden.is_multiple_of(32));
+        let mut qp = w_qs.as_ptr();
+        let mut sp = w_scales.as_ptr();
+        let mut xp = x.as_ptr();
+        let mut ip = topk_idx.as_ptr();
+        let mut op = out_h.as_ptr();
+        let mut tk = top_k;
+        let mut id = inter_dim;
+        let mut hd = hidden;
+        let mut params = [
+            &mut qp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut ip as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut tk as *mut _ as *mut c_void,
+            &mut id as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_moe_gate_up_swiglu2_q8.launch(
+                [inter_dim.div_ceil(4), top_k, 2],
+                [128, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    pub fn moe_topk_down_accum2_q8g32(
+        &self,
+        stream: &HipStream,
+        w_qs: &DeviceBuffer,
+        w_scales: &DeviceBuffer,
+        h: &DeviceBuffer,
+        topk_idx: &DeviceBuffer,
+        topk_w: &DeviceBuffer,
+        out_y: &DeviceBuffer,
+        top_k: u32,
+        hidden: u32,
+        inter_dim: u32,
+    ) -> Result<()> {
+        assert!(inter_dim.is_multiple_of(32));
+        let mut qp = w_qs.as_ptr();
+        let mut sp = w_scales.as_ptr();
+        let mut hp = h.as_ptr();
+        let mut ip = topk_idx.as_ptr();
+        let mut twp = topk_w.as_ptr();
+        let mut op = out_y.as_ptr();
+        let mut tk = top_k;
+        let mut hd = hidden;
+        let mut id = inter_dim;
+        let mut params = [
+            &mut qp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut hp as *mut _ as *mut c_void,
+            &mut ip as *mut _ as *mut c_void,
+            &mut twp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut tk as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+            &mut id as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_moe_down_accum2_q8.launch(
+                [hidden.div_ceil(8), 2, 1],
+                [256, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
 }

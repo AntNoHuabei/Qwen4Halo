@@ -3061,3 +3061,477 @@ extern "C" __global__ void wmma_i8_hc_up_gated_mean_q4g64(
         }
     }
 }
+
+// ============================================================================
+// [12] RDNA 3.5 Hardware INT8 WMMA (2x BF16 rate!) W8A8 Q8_G32 Dense GEMM:
+//      Y_f32[B, M] = (X_i8[B, K] * X_scale[B]) * (W_i8[M, K] * W_scale[M, K/32])^T
+// Block tile: 128 x 64 (B x M), K tile = 32 (= EXACTLY 1 Q8_G32 scale group!),
+// 256 threads (4x2 Wave32 grid, 2x2 WMMA tiles). Double-buffered LDS = 18.4 KB!
+// Grid: ((M + 63) / 64, (B + 127) / 128, 1), Block: (256, 1, 1).
+// ============================================================================
+extern "C" __global__ void wmma_i8_gemm_q8g32_f32(
+    const int8_t* __restrict__ w_qs,
+    const float* __restrict__ w_scales,
+    const int8_t* __restrict__ x_i8,
+    const float* __restrict__ x_scales,
+    float* __restrict__ y,
+    uint32_t batch,
+    uint32_t m,
+    uint32_t k
+) {
+    uint32_t tid = threadIdx.x;
+    if (batch == 0u || m == 0u || k == 0u) return;
+
+    uint32_t lane = tid & 31u;
+    uint32_t wave = tid >> 5;    // 0..7
+    uint32_t wave_m = wave >> 1; // 0..3 -> 32 rows each
+    uint32_t wave_n = wave & 1u; // 0..1 -> 32 cols each
+    uint32_t block_m = blockIdx.y * 128u;
+    uint32_t block_n = blockIdx.x * 64u;
+
+    __shared__ int8_t s_a[2][128][48]; // 12.29 KB (16-byte aligned!)
+    __shared__ int8_t s_b[2][64][48];  //  6.14 KB (16-byte aligned!)
+
+    float8 c00 = {0,0,0,0,0,0,0,0};
+    float8 c01 = {0,0,0,0,0,0,0,0};
+    float8 c10 = {0,0,0,0,0,0,0,0};
+    float8 c11 = {0,0,0,0,0,0,0,0};
+
+    // 256 threads: 128 rows * 2 threads/row -> 16 bytes (uint4) each!
+    uint32_t ld_row = tid >> 1;        // 0..127
+    uint32_t ld_col = (tid & 1u) << 4; // 0 or 16
+    uint64_t row_s_elems = k >> 5;
+
+    auto load_a16 = [&](uint32_t row, uint32_t kt) -> uint4 {
+        if (row < batch) {
+            return *reinterpret_cast<const uint4*>(x_i8 + (uint64_t)row * k + kt + ld_col);
+        }
+        return make_uint4(0u, 0u, 0u, 0u);
+    };
+
+    auto load_b16 = [&](uint32_t row, uint32_t kt) -> uint4 {
+        if (row < m) {
+            return *reinterpret_cast<const uint4*>(w_qs + (uint64_t)row * k + kt + ld_col);
+        }
+        return make_uint4(0u, 0u, 0u, 0u);
+    };
+
+    // Prologue kt = 0
+    {
+        uint4 a0 = load_a16(block_m + ld_row, 0u);
+        *reinterpret_cast<uint4*>(&s_a[0][ld_row][ld_col]) = a0;
+        if (ld_row < 64u) {
+            *reinterpret_cast<uint4*>(&s_b[0][ld_row][ld_col]) = load_b16(block_n + ld_row, 0u);
+        }
+    }
+    __syncthreads();
+
+    uint32_t lane16 = lane & 15u;
+    uint32_t a_r0 = wave_m * 32u + lane16;
+    uint32_t a_r1 = a_r0 + 16u;
+    uint32_t b_r0 = wave_n * 32u + lane16;
+    uint32_t b_r1 = b_r0 + 16u;
+    uint32_t col0 = block_n + b_r0;
+    uint32_t col1 = block_n + b_r1;
+
+    uint32_t buf = 0u;
+    for (uint32_t kt = 0u; kt < k; kt += 32u) {
+        uint32_t next_kt = kt + 32u;
+        uint32_t next_buf = buf ^ 1u;
+
+        uint4 pa0 = make_uint4(0u, 0u, 0u, 0u);
+        uint4 pb0 = make_uint4(0u, 0u, 0u, 0u);
+        if (next_kt < k) {
+            pa0 = load_a16(block_m + ld_row, next_kt);
+            if (ld_row < 64u) pb0 = load_b16(block_n + ld_row, next_kt);
+        }
+
+        int8_v i00 = {0,0,0,0,0,0,0,0};
+        int8_v i01 = {0,0,0,0,0,0,0,0};
+        int8_v i10 = {0,0,0,0,0,0,0,0};
+        int8_v i11 = {0,0,0,0,0,0,0,0};
+
+        union FragI8 { int4_v vec; uint4 u; };
+        #pragma unroll
+        for (uint32_t ks = 0u; ks < 32u; ks += 16u) {
+            FragI8 af0, af1, bf0, bf1;
+            af0.u = *reinterpret_cast<const uint4*>(&s_a[buf][a_r0][ks]);
+            af1.u = *reinterpret_cast<const uint4*>(&s_a[buf][a_r1][ks]);
+            bf0.u = *reinterpret_cast<const uint4*>(&s_b[buf][b_r0][ks]);
+            bf1.u = *reinterpret_cast<const uint4*>(&s_b[buf][b_r1][ks]);
+            i00 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, af0.vec, true, bf0.vec, i00, false);
+            i01 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, af0.vec, true, bf1.vec, i01, false);
+            i10 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, af1.vec, true, bf0.vec, i10, false);
+            i11 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, af1.vec, true, bf1.vec, i11, false);
+        }
+
+        uint32_t grp = kt >> 5;
+        float ws0 = (col0 < m) ? w_scales[(uint64_t)col0 * row_s_elems + grp] : 0.0f;
+        float ws1 = (col1 < m) ? w_scales[(uint64_t)col1 * row_s_elems + grp] : 0.0f;
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            c00[j] = fmaf((float)i00[j], ws0, c00[j]);
+            c10[j] = fmaf((float)i10[j], ws0, c10[j]);
+            c01[j] = fmaf((float)i01[j], ws1, c01[j]);
+            c11[j] = fmaf((float)i11[j], ws1, c11[j]);
+        }
+
+        if (next_kt < k) {
+            *reinterpret_cast<uint4*>(&s_a[next_buf][ld_row][ld_col]) = pa0;
+            if (ld_row < 64u) *reinterpret_cast<uint4*>(&s_b[next_buf][ld_row][ld_col]) = pb0;
+            __syncthreads();
+            buf = next_buf;
+        }
+    }
+
+    uint32_t row0_base = block_m + wave_m * 32u + (lane >> 4);
+    uint32_t row1_base = row0_base + 16u;
+
+    if (col0 < m) {
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            uint32_t r0 = row0_base + j * 2u;
+            if (r0 < batch) y[(uint64_t)r0 * m + col0] = c00[j] * x_scales[r0];
+            uint32_t r1 = row1_base + j * 2u;
+            if (r1 < batch) y[(uint64_t)r1 * m + col0] = c10[j] * x_scales[r1];
+        }
+    }
+    if (col1 < m) {
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            uint32_t r0 = row0_base + j * 2u;
+            if (r0 < batch) y[(uint64_t)r0 * m + col1] = c01[j] * x_scales[r0];
+            uint32_t r1 = row1_base + j * 2u;
+            if (r1 < batch) y[(uint64_t)r1 * m + col1] = c11[j] * x_scales[r1];
+        }
+    }
+}
+
+// ============================================================================
+// [13] Hardware INT8 WMMA W8A8 Grouped MoE Gate+Up+SwiGLU for Q8_G32!
+// Block tile: 64 tokens x 64 cols, K tile = 32 (= 1 Q8_G32 group), 256 threads.
+// Double-buffered LDS = 18.4 KB (>=3 blocks/WGP residency!).
+// Grid: ((inter_dim + 63) / 64, num_experts, 1), Block: (256, 1, 1).
+// ============================================================================
+extern "C" __global__ void moe_grouped_gate_up_swiglu_i8_q8g32(
+    const int8_t* __restrict__ w_qs,
+    const float* __restrict__ w_scales,
+    const int8_t* __restrict__ x_i8,        // [B, hidden]
+    const float* __restrict__ x_scales,     // [B]
+    const uint32_t* __restrict__ exp_counts,
+    const uint32_t* __restrict__ exp_tokens,
+    const uint32_t* __restrict__ exp_slots,
+    float* __restrict__ out_h,              // [B, top_k, inter_dim]
+    uint32_t top_k,
+    uint32_t inter_dim,
+    uint32_t hidden,
+    uint32_t max_b
+) {
+    uint32_t expert = blockIdx.y;
+    uint32_t cnt = exp_counts[expert];
+    if (cnt == 0u) return;
+
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t wave = tid >> 5;
+    uint32_t wave_m = wave >> 1;
+    uint32_t wave_n = wave & 1u;
+    uint32_t block_n = blockIdx.x * 64u;
+    if (block_n >= inter_dim) return;
+
+    uint64_t row_q_bytes = hidden;
+    uint64_t row_s_elems = hidden >> 5;
+    uint64_t exp_q_off = (uint64_t)expert * (2u * inter_dim) * row_q_bytes;
+    uint64_t exp_s_off = (uint64_t)expert * (2u * inter_dim) * row_s_elems;
+    const int8_t* wg_qs = w_qs + exp_q_off;
+    const int8_t* wu_qs = w_qs + exp_q_off + (uint64_t)inter_dim * row_q_bytes;
+    const float* wg_sc = w_scales + exp_s_off;
+    const float* wu_sc = w_scales + exp_s_off + (uint64_t)inter_dim * row_s_elems;
+    uint32_t e_base = expert * max_b;
+
+    __shared__ int8_t s_a[2][64][48];   // 6.14 KB (16-byte aligned)
+    __shared__ int8_t s_bg[2][64][48];  // 6.14 KB
+    __shared__ int8_t s_bu[2][64][48];  // 6.14 KB
+    __shared__ uint32_t s_tk[64];
+    __shared__ uint32_t s_sl[64];
+    __shared__ float s_xsc[64];
+
+    // 256 threads: 64 rows * 4 threads/row -> 8 bytes (uint2) each!
+    uint32_t ld_r = tid >> 2;        // 0..63
+    uint32_t ld_c = (tid & 3u) << 3; // 0, 8, 16, 24
+    uint32_t lane16 = lane & 15u;
+    uint32_t a_row = wave_m * 16u + lane16;
+    uint32_t b_r0 = wave_n * 32u + lane16;
+    uint32_t b_r1 = b_r0 + 16u;
+    uint32_t col0 = block_n + b_r0;
+    uint32_t col1 = block_n + b_r1;
+
+    auto load_a8 = [&](uint32_t rem, uint32_t kt) -> uint2 {
+        if (ld_r < rem) {
+            return *reinterpret_cast<const uint2*>(x_i8 + (uint64_t)s_tk[ld_r] * hidden + kt + ld_c);
+        }
+        return make_uint2(0u, 0u);
+    };
+
+    auto load_w8 = [&](const int8_t* qs, uint32_t row, uint32_t kt) -> uint2 {
+        if (row < inter_dim) {
+            return *reinterpret_cast<const uint2*>(qs + (uint64_t)row * row_q_bytes + kt + ld_c);
+        }
+        return make_uint2(0u, 0u);
+    };
+
+    for (uint32_t t0 = 0u; t0 < cnt; t0 += 64u) {
+        uint32_t rem = cnt - t0;
+        if (rem > 64u) rem = 64u;
+        if (tid < rem) {
+            uint32_t tk = exp_tokens[e_base + t0 + tid];
+            s_tk[tid] = tk;
+            s_sl[tid] = exp_slots[e_base + t0 + tid];
+            s_xsc[tid] = x_scales[tk];
+        }
+        __syncthreads();
+
+        float8 cg0 = {0,0,0,0,0,0,0,0}, cg1 = {0,0,0,0,0,0,0,0};
+        float8 cu0 = {0,0,0,0,0,0,0,0}, cu1 = {0,0,0,0,0,0,0,0};
+
+        {
+            *reinterpret_cast<uint2*>(&s_a[0][ld_r][ld_c]) = load_a8(rem, 0u);
+            *reinterpret_cast<uint2*>(&s_bg[0][ld_r][ld_c]) = load_w8(wg_qs, block_n + ld_r, 0u);
+            *reinterpret_cast<uint2*>(&s_bu[0][ld_r][ld_c]) = load_w8(wu_qs, block_n + ld_r, 0u);
+        }
+        __syncthreads();
+
+        uint32_t buf = 0u;
+        for (uint32_t kt = 0u; kt < hidden; kt += 32u) {
+            uint32_t next_kt = kt + 32u;
+            uint32_t next_buf = buf ^ 1u;
+
+            uint2 pa = make_uint2(0u, 0u);
+            uint2 pg = make_uint2(0u, 0u);
+            uint2 pu = make_uint2(0u, 0u);
+            if (next_kt < hidden) {
+                pa = load_a8(rem, next_kt);
+                pg = load_w8(wg_qs, block_n + ld_r, next_kt);
+                pu = load_w8(wu_qs, block_n + ld_r, next_kt);
+            }
+
+            int8_v ig0 = {0,0,0,0,0,0,0,0}, ig1 = {0,0,0,0,0,0,0,0};
+            int8_v iu0 = {0,0,0,0,0,0,0,0}, iu1 = {0,0,0,0,0,0,0,0};
+            union FragI8 { int4_v vec; uint4 u; };
+            #pragma unroll
+            for (uint32_t ks = 0u; ks < 32u; ks += 16u) {
+                FragI8 af, bfg0, bfg1, bfu0, bfu1;
+                af.u   = *reinterpret_cast<const uint4*>(&s_a[buf][a_row][ks]);
+                bfg0.u = *reinterpret_cast<const uint4*>(&s_bg[buf][b_r0][ks]);
+                bfg1.u = *reinterpret_cast<const uint4*>(&s_bg[buf][b_r1][ks]);
+                bfu0.u = *reinterpret_cast<const uint4*>(&s_bu[buf][b_r0][ks]);
+                bfu1.u = *reinterpret_cast<const uint4*>(&s_bu[buf][b_r1][ks]);
+                ig0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, af.vec, true, bfg0.vec, ig0, false);
+                ig1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, af.vec, true, bfg1.vec, ig1, false);
+                iu0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, af.vec, true, bfu0.vec, iu0, false);
+                iu1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, af.vec, true, bfu1.vec, iu1, false);
+            }
+
+            uint32_t grp = kt >> 5;
+            float sg0 = (col0 < inter_dim) ? wg_sc[(uint64_t)col0 * row_s_elems + grp] : 0.0f;
+            float sg1 = (col1 < inter_dim) ? wg_sc[(uint64_t)col1 * row_s_elems + grp] : 0.0f;
+            float su0 = (col0 < inter_dim) ? wu_sc[(uint64_t)col0 * row_s_elems + grp] : 0.0f;
+            float su1 = (col1 < inter_dim) ? wu_sc[(uint64_t)col1 * row_s_elems + grp] : 0.0f;
+            #pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                cg0[j] = fmaf((float)ig0[j], sg0, cg0[j]);
+                cg1[j] = fmaf((float)ig1[j], sg1, cg1[j]);
+                cu0[j] = fmaf((float)iu0[j], su0, cu0[j]);
+                cu1[j] = fmaf((float)iu1[j], su1, cu1[j]);
+            }
+
+            if (next_kt < hidden) {
+                *reinterpret_cast<uint2*>(&s_a[next_buf][ld_r][ld_c]) = pa;
+                *reinterpret_cast<uint2*>(&s_bg[next_buf][ld_r][ld_c]) = pg;
+                *reinterpret_cast<uint2*>(&s_bu[next_buf][ld_r][ld_c]) = pu;
+                __syncthreads();
+                buf = next_buf;
+            }
+        }
+
+        uint32_t row_base = wave_m * 16u + (lane >> 4);
+        if (col0 < inter_dim) {
+            #pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                uint32_t r = row_base + j * 2u;
+                if (r < rem) {
+                    float xs = s_xsc[r];
+                    out_h[((uint64_t)s_tk[r] * top_k + s_sl[r]) * inter_dim + col0] =
+                        silu_f32(cg0[j] * xs) * (cu0[j] * xs);
+                }
+            }
+        }
+        if (col1 < inter_dim) {
+            #pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                uint32_t r = row_base + j * 2u;
+                if (r < rem) {
+                    float xs = s_xsc[r];
+                    out_h[((uint64_t)s_tk[r] * top_k + s_sl[r]) * inter_dim + col1] =
+                        silu_f32(cg1[j] * xs) * (cu1[j] * xs);
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// ============================================================================
+// [14] Hardware INT8 WMMA W8A8 Grouped MoE Down + Scatter-Add for Q8_G32!
+// Block tile: 64 tokens x 64 hidden rows, K tile = 32 (= 1 Q8_G32 group).
+// Double-buffered LDS = 12.3 KB (>=4 blocks/WGP residency!).
+// Grid: ((hidden + 63) / 64, num_experts, 1), Block: (256, 1, 1).
+// ============================================================================
+extern "C" __global__ void moe_grouped_down_accum_i8_q8g32(
+    const int8_t* __restrict__ w_qs,
+    const float* __restrict__ w_scales,
+    const int8_t* __restrict__ h_i8,        // [B * top_k, inter_dim]
+    const float* __restrict__ h_scales,     // [B * top_k]
+    const uint32_t* __restrict__ exp_counts,
+    const uint32_t* __restrict__ exp_tokens,
+    const uint32_t* __restrict__ exp_slots,
+    const float* __restrict__ exp_weights,
+    float* __restrict__ out_y,              // [B, hidden] (pre-zeroed)
+    uint32_t top_k,
+    uint32_t hidden,
+    uint32_t inter_dim,
+    uint32_t max_b
+) {
+    uint32_t expert = blockIdx.y;
+    uint32_t cnt = exp_counts[expert];
+    if (cnt == 0u) return;
+
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t wave = tid >> 5;
+    uint32_t wave_m = wave >> 1;
+    uint32_t wave_n = wave & 1u;
+    uint32_t block_n = blockIdx.x * 64u;
+    if (block_n >= hidden) return;
+
+    uint64_t row_q_bytes = inter_dim;
+    uint64_t row_s_elems = inter_dim >> 5;
+    const int8_t* wd_qs = w_qs + (uint64_t)expert * hidden * row_q_bytes;
+    const float* wd_sc = w_scales + (uint64_t)expert * hidden * row_s_elems;
+    uint32_t e_base = expert * max_b;
+
+    __shared__ int8_t s_a[2][64][48];   // 6.14 KB (16-byte aligned)
+    __shared__ int8_t s_b[2][64][48];   // 6.14 KB
+    __shared__ uint32_t s_tk[64];
+    __shared__ uint32_t s_row_h[64];
+    __shared__ float s_rw_hs[64];
+
+    uint32_t ld_r = tid >> 2;
+    uint32_t ld_c = (tid & 3u) << 3;
+    uint32_t lane16 = lane & 15u;
+    uint32_t a_row = wave_m * 16u + lane16;
+    uint32_t b_r0 = wave_n * 32u + lane16;
+    uint32_t b_r1 = b_r0 + 16u;
+    uint32_t col0 = block_n + b_r0;
+    uint32_t col1 = block_n + b_r1;
+
+    auto load_h8 = [&](uint32_t rem, uint32_t kt) -> uint2 {
+        if (ld_r < rem) {
+            return *reinterpret_cast<const uint2*>(
+                h_i8 + (uint64_t)s_row_h[ld_r] * inter_dim + kt + ld_c
+            );
+        }
+        return make_uint2(0u, 0u);
+    };
+
+    auto load_w8 = [&](uint32_t row, uint32_t kt) -> uint2 {
+        if (row < hidden) {
+            return *reinterpret_cast<const uint2*>(wd_qs + (uint64_t)row * row_q_bytes + kt + ld_c);
+        }
+        return make_uint2(0u, 0u);
+    };
+
+    for (uint32_t t0 = 0u; t0 < cnt; t0 += 64u) {
+        uint32_t rem = cnt - t0;
+        if (rem > 64u) rem = 64u;
+        if (tid < rem) {
+            uint32_t tk = exp_tokens[e_base + t0 + tid];
+            uint32_t sl = exp_slots[e_base + t0 + tid];
+            uint32_t rh = tk * top_k + sl;
+            s_tk[tid] = tk;
+            s_row_h[tid] = rh;
+            s_rw_hs[tid] = exp_weights[e_base + t0 + tid] * h_scales[rh];
+        }
+        __syncthreads();
+
+        float8 c0 = {0,0,0,0,0,0,0,0}, c1 = {0,0,0,0,0,0,0,0};
+
+        {
+            *reinterpret_cast<uint2*>(&s_a[0][ld_r][ld_c]) = load_h8(rem, 0u);
+            *reinterpret_cast<uint2*>(&s_b[0][ld_r][ld_c]) = load_w8(block_n + ld_r, 0u);
+        }
+        __syncthreads();
+
+        uint32_t buf = 0u;
+        for (uint32_t kt = 0u; kt < inter_dim; kt += 32u) {
+            uint32_t next_kt = kt + 32u;
+            uint32_t next_buf = buf ^ 1u;
+
+            uint2 pa = make_uint2(0u, 0u);
+            uint2 pw = make_uint2(0u, 0u);
+            if (next_kt < inter_dim) {
+                pa = load_h8(rem, next_kt);
+                pw = load_w8(block_n + ld_r, next_kt);
+            }
+
+            int8_v i0 = {0,0,0,0,0,0,0,0}, i1 = {0,0,0,0,0,0,0,0};
+            union FragI8 { int4_v vec; uint4 u; };
+            #pragma unroll
+            for (uint32_t ks = 0u; ks < 32u; ks += 16u) {
+                FragI8 af, bf0, bf1;
+                af.u  = *reinterpret_cast<const uint4*>(&s_a[buf][a_row][ks]);
+                bf0.u = *reinterpret_cast<const uint4*>(&s_b[buf][b_r0][ks]);
+                bf1.u = *reinterpret_cast<const uint4*>(&s_b[buf][b_r1][ks]);
+                i0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, af.vec, true, bf0.vec, i0, false);
+                i1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, af.vec, true, bf1.vec, i1, false);
+            }
+
+            uint32_t grp = kt >> 5;
+            float sw0 = (col0 < hidden) ? wd_sc[(uint64_t)col0 * row_s_elems + grp] : 0.0f;
+            float sw1 = (col1 < hidden) ? wd_sc[(uint64_t)col1 * row_s_elems + grp] : 0.0f;
+            #pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                c0[j] = fmaf((float)i0[j], sw0, c0[j]);
+                c1[j] = fmaf((float)i1[j], sw1, c1[j]);
+            }
+
+            if (next_kt < inter_dim) {
+                *reinterpret_cast<uint2*>(&s_a[next_buf][ld_r][ld_c]) = pa;
+                *reinterpret_cast<uint2*>(&s_b[next_buf][ld_r][ld_c]) = pw;
+                __syncthreads();
+                buf = next_buf;
+            }
+        }
+
+        uint32_t row_base = wave_m * 16u + (lane >> 4);
+        if (col0 < hidden) {
+            #pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                uint32_t r = row_base + j * 2u;
+                if (r < rem) {
+                    atomicAdd(&out_y[(uint64_t)s_tk[r] * hidden + col0], s_rw_hs[r] * c0[j]);
+                }
+            }
+        }
+        if (col1 < hidden) {
+            #pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                uint32_t r = row_base + j * 2u;
+                if (r < rem) {
+                    atomicAdd(&out_y[(uint64_t)s_tk[r] * hidden + col1], s_rw_hs[r] * c1[j]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+}

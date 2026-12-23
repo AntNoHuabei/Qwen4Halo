@@ -206,6 +206,36 @@ impl Qwen4Model {
                     tc.moe_intermediate_size as u32,
                 )?;
             }
+            GpuMoeExperts::Q8G32 {
+                gu_qs,
+                gu_scales,
+                dn_qs,
+                dn_scales,
+            } => {
+                self.ops.moe_topk_gate_up_swiglu_q8g32(
+                    &self.stream,
+                    gu_qs,
+                    gu_scales,
+                    &self.block_in,
+                    &self.topk_indices,
+                    &self.moe_inter,
+                    tc.num_experts_per_tok as u32,
+                    tc.moe_intermediate_size as u32,
+                    hidden,
+                )?;
+                self.ops.moe_topk_down_accum_q8g32(
+                    &self.stream,
+                    dn_qs,
+                    dn_scales,
+                    &self.moe_inter,
+                    &self.topk_indices,
+                    &self.topk_weights,
+                    &self.block_out,
+                    tc.num_experts_per_tok as u32,
+                    hidden,
+                    tc.moe_intermediate_size as u32,
+                )?;
+            }
             GpuMoeExperts::Q4G64 {
                 gu_qs,
                 gu_scales,
@@ -620,7 +650,41 @@ impl Qwen4Model {
             )?;
             Ok(())
         } else {
-            bail!("Batch-2 speculative verify requires Q4_G64 shared_expert weights")
+            mlp.shared_gate
+                .matvec2(&self.ops, &self.stream, &self.block_in2, &self.shared_act_buf2)?;
+            mlp.shared_up.matvec2(
+                &self.ops,
+                &self.stream,
+                &self.block_in2,
+                &self.prefill_scratch.shared_up_buf,
+            )?;
+            self.ops.swiglu_mul_batch_f32(
+                &self.stream,
+                &self.shared_act_buf2,
+                &self.prefill_scratch.shared_up_buf,
+                2 * inter,
+            )?;
+            mlp.shared_expert_gate.matvec2(
+                &self.ops,
+                &self.stream,
+                &self.block_in2,
+                &self.shared_scalar2,
+            )?;
+            mlp.shared_down.matvec2(
+                &self.ops,
+                &self.stream,
+                &self.shared_act_buf2,
+                &self.prefill_scratch.shared_down_buf,
+            )?;
+            self.ops.add_gated_residual_batch_f32(
+                &self.stream,
+                &self.block_out2,
+                &self.prefill_scratch.shared_down_buf,
+                &self.shared_scalar2,
+                2,
+                hidden,
+            )?;
+            Ok(())
         }
     }
 
@@ -985,8 +1049,38 @@ impl Qwen4Model {
                         tc.moe_intermediate_size as u32,
                     )?;
                 }
+                GpuMoeExperts::Q8G32 {
+                    gu_qs,
+                    gu_scales,
+                    dn_qs,
+                    dn_scales,
+                } => {
+                    self.ops.moe_topk_gate_up_swiglu2_q8g32(
+                        &self.stream,
+                        gu_qs,
+                        gu_scales,
+                        &self.block_in2,
+                        &self.topk_indices2,
+                        &self.moe_inter2,
+                        tc.num_experts_per_tok as u32,
+                        tc.moe_intermediate_size as u32,
+                        hidden,
+                    )?;
+                    self.ops.moe_topk_down_accum2_q8g32(
+                        &self.stream,
+                        dn_qs,
+                        dn_scales,
+                        &self.moe_inter2,
+                        &self.topk_indices2,
+                        &self.topk_weights2,
+                        &self.block_out2,
+                        tc.num_experts_per_tok as u32,
+                        hidden,
+                        tc.moe_intermediate_size as u32,
+                    )?;
+                }
                 GpuMoeExperts::Bf16 { .. } => {
-                    bail!("Batch-2 speculative verify requires Q4_G64 MoE experts")
+                    bail!("Batch-2 speculative verify requires Q8_G32 or Q4_G64 MoE experts")
                 }
             }
 
@@ -1380,7 +1474,17 @@ impl Qwen4Model {
                         &ps.block_out, batch, tc.num_experts_per_tok as u32, hidden, tc.moe_intermediate_size as u32,
                     )?;
                 }
-                GpuMoeExperts::Bf16 { .. } => bail!("Batch-3 verify requires Q4_G64 MoE experts"),
+                GpuMoeExperts::Q8G32 { gu_qs, gu_scales, dn_qs, dn_scales } => {
+                    self.ops.moe_topk_gate_up_swiglu_batch_q8g32(
+                        &self.stream, gu_qs, gu_scales, &ps.block_in, &ps.topk_indices, &ps.moe_inter,
+                        batch, tc.num_experts_per_tok as u32, tc.moe_intermediate_size as u32, hidden,
+                    )?;
+                    self.ops.moe_topk_down_accum_batch_q8g32(
+                        &self.stream, dn_qs, dn_scales, &ps.moe_inter, &ps.topk_indices, &ps.topk_weights,
+                        &ps.block_out, batch, tc.num_experts_per_tok as u32, hidden, tc.moe_intermediate_size as u32,
+                    )?;
+                }
+                GpuMoeExperts::Bf16 { .. } => bail!("Batch-3 verify requires Q8_G32 or Q4_G64 MoE experts"),
             }
 
             if let (
@@ -1401,7 +1505,27 @@ impl Qwen4Model {
                     batch, hidden, tc.shared_expert_intermediate_size as u32,
                 )?;
             } else {
-                bail!("Batch-3 verify requires Q4_G64 shared_expert weights")
+                mlp.shared_gate.matvec_batch(
+                    &self.ops, &self.stream, &ps.block_in, &ps.shared_act_buf, batch,
+                )?;
+                mlp.shared_up.matvec_batch(
+                    &self.ops, &self.stream, &ps.block_in, &ps.shared_up_buf, batch,
+                )?;
+                self.ops.swiglu_mul_batch_f32(
+                    &self.stream,
+                    &ps.shared_act_buf,
+                    &ps.shared_up_buf,
+                    batch * tc.shared_expert_intermediate_size as u32,
+                )?;
+                mlp.shared_expert_gate.matvec_batch(
+                    &self.ops, &self.stream, &ps.block_in, &ps.shared_scalar, batch,
+                )?;
+                mlp.shared_down.matvec_batch(
+                    &self.ops, &self.stream, &ps.shared_act_buf, &ps.shared_down_buf, batch,
+                )?;
+                self.ops.add_gated_residual_batch_f32(
+                    &self.stream, &ps.block_out, &ps.shared_down_buf, &ps.shared_scalar, batch, hidden,
+                )?;
             }
 
             self.ops.hc_broadcast_inject_batch_f32(

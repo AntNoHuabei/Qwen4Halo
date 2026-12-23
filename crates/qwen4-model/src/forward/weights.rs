@@ -140,6 +140,12 @@ pub enum GpuMoeExperts {
         gate_up: DeviceBuffer,
         down: DeviceBuffer,
     },
+    Q8G32 {
+        gu_qs: DeviceBuffer,
+        gu_scales: DeviceBuffer,
+        dn_qs: DeviceBuffer,
+        dn_scales: DeviceBuffer,
+    },
     Q4G64 {
         gu_qs: DeviceBuffer,
         gu_scales: DeviceBuffer,
@@ -178,6 +184,29 @@ impl GpuMoeExperts {
                 down.copy_from_host_bytes(dn_raw)?;
                 Ok(Self::Bf16 { gate_up, down })
             }
+            QuantFormat::Q8G32 => {
+                let gu_raw = file.tensor_data(gu_name)?;
+                let gu_sc = file.tensor_scales(gu_name)?.context("missing gu scales")?;
+                let dn_raw = file.tensor_data(dn_name)?;
+                let dn_sc = file.tensor_scales(dn_name)?.context("missing dn scales")?;
+
+                let gu_qs = rt.alloc_device(gu_raw.len())?;
+                gu_qs.copy_from_host_bytes(gu_raw)?;
+                let gu_scales = rt.alloc_device(std::mem::size_of_val(gu_sc))?;
+                gu_scales.copy_from_slice(gu_sc)?;
+
+                let dn_qs = rt.alloc_device(dn_raw.len())?;
+                dn_qs.copy_from_host_bytes(dn_raw)?;
+                let dn_scales = rt.alloc_device(std::mem::size_of_val(dn_sc))?;
+                dn_scales.copy_from_slice(dn_sc)?;
+
+                Ok(Self::Q8G32 {
+                    gu_qs,
+                    gu_scales,
+                    dn_qs,
+                    dn_scales,
+                })
+            }
             QuantFormat::Q4G64 => {
                 let gu_raw = file.tensor_data(gu_name)?;
                 let gu_sc = file.tensor_scales(gu_name)?.context("missing gu scales")?;
@@ -201,7 +230,7 @@ impl GpuMoeExperts {
                     dn_scales,
                 })
             }
-            other => bail!("unsupported MoE expert quant {other:?} (expected BF16 or Q4G64)"),
+            other => bail!("unsupported MoE expert quant {other:?} (expected BF16, Q8G32, or Q4G64)"),
         }
     }
 }
@@ -557,6 +586,17 @@ impl GpuMtpHead {
         quant_mode: KvQuantMode,
     ) -> Result<Option<Self>> {
         if file.entry("mtp.fc_embedding.weight").is_none() {
+            return Ok(None);
+        }
+        // GPU-fused MTP requires Q4_G64 fc_hidden and BF16/Q4_G64 experts; gracefully disable MTP
+        // for profiles (like legacy q4-moe-fast) where MTP tensors were packed as Q8_G32.
+        let mtp_fc_ok = file
+            .entry("mtp.fc_hidden.weight")
+            .is_some_and(|e| e.quant == QuantFormat::Q4G64);
+        let mtp_exp_ok = file
+            .entry("mtp.layers.0.mlp.experts.gate_up_proj")
+            .is_some_and(|e| matches!(e.quant, QuantFormat::BF16 | QuantFormat::Q8G32 | QuantFormat::Q4G64));
+        if !mtp_fc_ok || !mtp_exp_ok {
             return Ok(None);
         }
         let tc = &cfg.text_config;

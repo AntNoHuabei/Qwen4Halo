@@ -643,3 +643,147 @@ extern "C" __global__ void lin_in_proj_qkvzab_q4g64_f32(
         y_dst[row] = acc;
     }
 }
+
+// Fused Decode Top-K MoE Gate+Up+SwiGLU for Q8_G32 packed 3D expert tensors.
+//   w_qs:     [num_experts, 2 * inter_dim, hidden] int8
+//   w_scales: [num_experts, 2 * inter_dim, hidden / 32] f32
+// Grid: ((inter_dim + 3) / 4, top_k, 1), Block: (128, 1, 1).
+extern "C" __global__ void moe_topk_gate_up_swiglu_q8g32(
+    const int8_t* __restrict__ w_qs,
+    const float* __restrict__ w_scales,
+    const float* __restrict__ x,
+    const int32_t* __restrict__ topk_idx,
+    float* __restrict__ out_h,
+    uint32_t top_k,
+    uint32_t inter_dim,
+    uint32_t hidden
+) {
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t wave_in_block = threadIdx.x >> 5;
+    uint32_t waves_per_block = blockDim.x >> 5;
+
+    uint32_t col = blockIdx.x * waves_per_block + wave_in_block;
+    uint32_t slot = blockIdx.y;
+    if (col >= inter_dim || slot >= top_k) return;
+
+    int32_t expert = topk_idx[slot];
+    uint64_t row_q_bytes = hidden;
+    uint64_t row_s_elems = hidden >> 5;
+    uint64_t exp_q_off = (uint64_t)expert * (2u * inter_dim) * row_q_bytes;
+    uint64_t exp_s_off = (uint64_t)expert * (2u * inter_dim) * row_s_elems;
+
+    const uint4* wg_u4 = reinterpret_cast<const uint4*>(w_qs + exp_q_off + (uint64_t)col * row_q_bytes);
+    const uint4* wu_u4 = reinterpret_cast<const uint4*>(w_qs + exp_q_off + (uint64_t)(col + inter_dim) * row_q_bytes);
+    const float* sg_row = w_scales + exp_s_off + (uint64_t)col * row_s_elems;
+    const float* su_row = w_scales + exp_s_off + (uint64_t)(col + inter_dim) * row_s_elems;
+    const float4* x_f4 = reinterpret_cast<const float4*>(x);
+
+    uint32_t num_u4 = hidden >> 4; // 16 int8 per uint4
+    float acc_g = 0.0f;
+    float acc_u = 0.0f;
+
+    for (uint32_t i = lane; i < num_u4; i += 32u) {
+        uint4 wg = wg_u4[i];
+        uint4 wu = wu_u4[i];
+        float sg = sg_row[i >> 1];
+        float su = su_row[i >> 1];
+
+        float4 x0 = x_f4[i * 4u + 0u];
+        float4 x1 = x_f4[i * 4u + 1u];
+        float4 x2 = x_f4[i * 4u + 2u];
+        float4 x3 = x_f4[i * 4u + 3u];
+
+        acc_g = fmaf(dot_i8x4_f4(wg.x, x0) + dot_i8x4_f4(wg.y, x1)
+                   + dot_i8x4_f4(wg.z, x2) + dot_i8x4_f4(wg.w, x3), sg, acc_g);
+        acc_u = fmaf(dot_i8x4_f4(wu.x, x0) + dot_i8x4_f4(wu.y, x1)
+                   + dot_i8x4_f4(wu.z, x2) + dot_i8x4_f4(wu.w, x3), su, acc_u);
+    }
+
+    acc_g = wave_reduce_sum(acc_g);
+    acc_u = wave_reduce_sum(acc_u);
+
+    if (lane == 0u) {
+        float silu = acc_g / (1.0f + expf(-acc_g));
+        out_h[(uint64_t)slot * inter_dim + col] = silu * acc_u;
+    }
+}
+
+// Fused Decode Top-K MoE Down Projection + Router-Weighted Accumulation for Q8_G32.
+// For Qwen4 inter_dim=512: num_u4=32 -> EXACTLY 1 uint4/lane across Wave32 (100% lane occupancy!).
+// Grid: ((hidden + 7) / 8, 1, 1), Block: (256, 1, 1) -> 8 rows/block.
+extern "C" __global__ void moe_topk_down_accum_q8g32(
+    const int8_t* __restrict__ w_qs,
+    const float* __restrict__ w_scales,
+    const float* __restrict__ h,
+    const int32_t* __restrict__ topk_idx,
+    const float* __restrict__ topk_w,
+    float* __restrict__ out_y,
+    uint32_t top_k,
+    uint32_t hidden,
+    uint32_t inter_dim
+) {
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t wave_in_block = threadIdx.x >> 5;
+    uint32_t waves_per_block = blockDim.x >> 5;
+    uint32_t row = blockIdx.x * waves_per_block + wave_in_block;
+    if (row >= hidden) return;
+
+    uint64_t row_q_bytes = inter_dim;
+    uint64_t row_s_elems = inter_dim >> 5;
+    uint64_t exp_q_stride = (uint64_t)hidden * row_q_bytes;
+    uint64_t exp_s_stride = (uint64_t)hidden * row_s_elems;
+    uint32_t num_u4 = inter_dim >> 4; // 32 for inter_dim=512
+
+    float total = 0.0f;
+    if (num_u4 == 32u && top_k == 8u) {
+        uint4 wv[8];
+        float rw_sc[8];
+        #pragma unroll
+        for (uint32_t slot = 0; slot < 8u; ++slot) {
+            int32_t expert = topk_idx[slot];
+            const uint4* w_u4 = reinterpret_cast<const uint4*>(
+                w_qs + (uint64_t)expert * exp_q_stride + (uint64_t)row * row_q_bytes
+            );
+            const float* s_row = w_scales + (uint64_t)expert * exp_s_stride + (uint64_t)row * row_s_elems;
+            wv[slot] = w_u4[lane];
+            rw_sc[slot] = topk_w[slot] * s_row[lane >> 1];
+        }
+        #pragma unroll
+        for (uint32_t slot = 0; slot < 8u; ++slot) {
+            const float4* h_f4 = reinterpret_cast<const float4*>(h + (uint64_t)slot * inter_dim);
+            float sub = dot_i8x4_f4(wv[slot].x, h_f4[lane * 4u + 0u])
+                      + dot_i8x4_f4(wv[slot].y, h_f4[lane * 4u + 1u])
+                      + dot_i8x4_f4(wv[slot].z, h_f4[lane * 4u + 2u])
+                      + dot_i8x4_f4(wv[slot].w, h_f4[lane * 4u + 3u]);
+            total = fmaf(rw_sc[slot], sub, total);
+        }
+        total = wave_reduce_sum(total);
+    } else {
+        for (uint32_t slot = 0; slot < top_k; ++slot) {
+            int32_t expert = topk_idx[slot];
+            float router_w = topk_w[slot];
+            const uint4* w_u4 = reinterpret_cast<const uint4*>(
+                w_qs + (uint64_t)expert * exp_q_stride + (uint64_t)row * row_q_bytes
+            );
+            const float* s_row = w_scales + (uint64_t)expert * exp_s_stride + (uint64_t)row * row_s_elems;
+            const float4* h_f4 = reinterpret_cast<const float4*>(h + (uint64_t)slot * inter_dim);
+
+            float acc = 0.0f;
+            for (uint32_t i = lane; i < num_u4; i += 32u) {
+                uint4 wv = w_u4[i];
+                float scale = s_row[i >> 1];
+                float sub = dot_i8x4_f4(wv.x, h_f4[i * 4u + 0u])
+                          + dot_i8x4_f4(wv.y, h_f4[i * 4u + 1u])
+                          + dot_i8x4_f4(wv.z, h_f4[i * 4u + 2u])
+                          + dot_i8x4_f4(wv.w, h_f4[i * 4u + 3u]);
+                acc = fmaf(sub, scale, acc);
+            }
+            total = fmaf(router_w, acc, total);
+        }
+        total = wave_reduce_sum(total);
+    }
+
+    if (lane == 0u) {
+        out_y[row] = total;
+    }
+}

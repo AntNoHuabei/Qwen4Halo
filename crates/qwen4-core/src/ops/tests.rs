@@ -1448,3 +1448,342 @@ fn det_val(i: usize) -> f32 {
             }
         }
     }
+
+    #[test]
+    fn verify_q8g32_moe_and_wmma_i8_kernels_on_gpu() {
+        use qwen4_weights::{dequantize_q8g32, quantize_f32_to_q8g32};
+
+        let rt = HipRuntime::init(0).unwrap();
+        let ops = Qwen4Kernels::load(&rt).unwrap();
+        let stream = rt.create_stream().unwrap();
+
+        let to_u8 = |qs: &[i8]| -> Vec<u8> { qs.iter().map(|&v| v as u8).collect() };
+
+        // 1. Vectorized uint4 gemv2_q8g32_f32 (B=2) and gemm_q8g32_batch_f32 (B=3)
+        {
+            let (m, k) = (256usize, 2048usize);
+            let w_f32: Vec<f32> = (0..m * k).map(|i| det_val(i + 17) * 0.4).collect();
+            let q8 = quantize_f32_to_q8g32(&w_f32, m, k);
+            let w_deq = dequantize_q8g32(&q8);
+            let x3: Vec<f32> = (0..3 * k).map(|i| det_val(i + 73) * 0.8).collect();
+
+            let qs_dev = rt.alloc_device(q8.qs.len()).unwrap();
+            let sc_dev = rt.alloc_device(q8.scales.len() * 4).unwrap();
+            let x_dev = rt.alloc_device(3 * k * 4).unwrap();
+            let y2_dev = rt.alloc_device(2 * m * 4).unwrap();
+            let y3_dev = rt.alloc_device(3 * m * 4).unwrap();
+            qs_dev.copy_from_slice(&to_u8(&q8.qs)).unwrap();
+            sc_dev.copy_from_slice(&q8.scales).unwrap();
+            x_dev.copy_from_slice(&x3).unwrap();
+
+            ops.gemv2_q8g32_f32(&stream, &qs_dev, &sc_dev, &x_dev, &y2_dev, m as u32, k as u32)
+                .unwrap();
+            ops.gemm_q8g32_batch_f32(
+                &stream, &qs_dev, &sc_dev, &x_dev, &y3_dev, 3, m as u32, k as u32,
+            )
+            .unwrap();
+            stream.synchronize().unwrap();
+
+            let mut y2 = vec![0.0f32; 2 * m];
+            let mut y3 = vec![0.0f32; 3 * m];
+            y2_dev.copy_to_slice(&mut y2).unwrap();
+            y3_dev.copy_to_slice(&mut y3).unwrap();
+
+            let mut err2 = 0.0f32;
+            let mut err3 = 0.0f32;
+            for b in 0..3 {
+                for r in 0..m {
+                    let mut acc = 0.0f64;
+                    for c in 0..k {
+                        acc += w_deq[r * k + c] as f64 * x3[b * k + c] as f64;
+                    }
+                    let exp = acc as f32;
+                    err3 = err3.max((y3[b * m + r] - exp).abs());
+                    if b < 2 {
+                        err2 = err2.max((y2[b * m + r] - exp).abs());
+                    }
+                }
+            }
+            assert!(err2 < 1e-4, "gemv2_q8g32_f32 max_err={err2}");
+            assert!(err3 < 1e-4, "gemm_q8g32_batch_f32 max_err={err3}");
+        }
+
+        // 2. W8A8 INT8 WMMA GEMM (B=129 non-aligned, M=192, K=2048)
+        {
+            let (batch, m, k) = (129usize, 192usize, 2048usize);
+            let w_f32: Vec<f32> = (0..m * k).map(|i| det_val(i + 23) * 0.3).collect();
+            let q8 = quantize_f32_to_q8g32(&w_f32, m, k);
+            let w_deq = dequantize_q8g32(&q8);
+            let x_f32: Vec<f32> = (0..batch * k).map(|i| det_val(i + 59) * 0.9).collect();
+
+            let qs_dev = rt.alloc_device(q8.qs.len()).unwrap();
+            let sc_dev = rt.alloc_device(q8.scales.len() * 4).unwrap();
+            let x_dev = rt.alloc_device(batch * k * 4).unwrap();
+            let xi8_dev = rt.alloc_device(batch * k).unwrap();
+            let xsc_dev = rt.alloc_device(batch * 4).unwrap();
+            let y_dev = rt.alloc_device(batch * m * 4).unwrap();
+            qs_dev.copy_from_slice(&to_u8(&q8.qs)).unwrap();
+            sc_dev.copy_from_slice(&q8.scales).unwrap();
+            x_dev.copy_from_slice(&x_f32).unwrap();
+
+            ops.quantize_f32_to_i8_per_row(
+                &stream, &x_dev, &xi8_dev, &xsc_dev, batch as u32, k as u32,
+            )
+            .unwrap();
+            ops.wmma_i8_gemm_q8g32_f32(
+                &stream,
+                &qs_dev,
+                &sc_dev,
+                &xi8_dev,
+                &xsc_dev,
+                &y_dev,
+                batch as u32,
+                m as u32,
+                k as u32,
+            )
+            .unwrap();
+            stream.synchronize().unwrap();
+
+            let mut y_gpu = vec![0.0f32; batch * m];
+            y_dev.copy_to_slice(&mut y_gpu).unwrap();
+
+            let mut dot = 0.0f64;
+            let mut ng = 0.0f64;
+            let mut nc = 0.0f64;
+            for b in [0usize, 15, 63, 64, 127, 128] {
+                for r in 0..m {
+                    let mut acc = 0.0f64;
+                    for c in 0..k {
+                        acc += w_deq[r * k + c] as f64 * x_f32[b * k + c] as f64;
+                    }
+                    let g = y_gpu[b * m + r] as f64;
+                    dot += g * acc;
+                    ng += g * g;
+                    nc += acc * acc;
+                }
+            }
+            let cos = dot / (ng.sqrt() * nc.sqrt());
+            println!("[8060S W8A8 WMMA Q8_G32 GEMM] B=129 M=192 K=2048 cos={cos:.6}");
+            assert!(cos > 0.9998, "wmma_i8_gemm_q8g32_f32 cos={cos}");
+        }
+
+        // 3. Q8_G32 MoE Top-8: B=1, B=2, B=3, and W8A8 Grouped WMMA (B=70 crossing 64-token tile!)
+        {
+            let num_experts = 12usize;
+            let top_k = 8usize;
+            let hidden = 2048usize;
+            let inter = 512usize;
+            let max_b = 128usize;
+
+            let w_gu_f32: Vec<f32> = (0..num_experts * 2 * inter * hidden)
+                .map(|i| det_val(i + 11) * 0.25)
+                .collect();
+            let w_dn_f32: Vec<f32> = (0..num_experts * hidden * inter)
+                .map(|i| det_val(i + 19) * 0.25)
+                .collect();
+            let q8_gu = quantize_f32_to_q8g32(&w_gu_f32, num_experts * 2 * inter, hidden);
+            let q8_dn = quantize_f32_to_q8g32(&w_dn_f32, num_experts * hidden, inter);
+            let deq_gu = dequantize_q8g32(&q8_gu);
+            let deq_dn = dequantize_q8g32(&q8_dn);
+
+            let gu_q_dev = rt.alloc_device(q8_gu.qs.len()).unwrap();
+            let gu_s_dev = rt.alloc_device(q8_gu.scales.len() * 4).unwrap();
+            let dn_q_dev = rt.alloc_device(q8_dn.qs.len()).unwrap();
+            let dn_s_dev = rt.alloc_device(q8_dn.scales.len() * 4).unwrap();
+            gu_q_dev.copy_from_slice(&to_u8(&q8_gu.qs)).unwrap();
+            gu_s_dev.copy_from_slice(&q8_gu.scales).unwrap();
+            dn_q_dev.copy_from_slice(&to_u8(&q8_dn.qs)).unwrap();
+            dn_s_dev.copy_from_slice(&q8_dn.scales).unwrap();
+
+            let batch_big = 70usize;
+            let x_all: Vec<f32> = (0..batch_big * hidden).map(|i| det_val(i + 41) * 0.7).collect();
+            let mut topk_idx = vec![0i32; batch_big * top_k];
+            let mut topk_w = vec![0.0f32; batch_big * top_k];
+            for b in 0..batch_big {
+                // Ensure expert 0 gets all 70 tokens (> 64 tile boundary!)
+                for s in 0..top_k {
+                    topk_idx[b * top_k + s] = if s == 0 {
+                        0
+                    } else {
+                        ((b + s) % (num_experts - 1) + 1) as i32
+                    };
+                    topk_w[b * top_k + s] = 1.0 / (top_k as f32);
+                }
+            }
+
+            let cpu_moe_tok = |b: usize| -> Vec<f32> {
+                let mut y_cpu = vec![0.0f64; hidden];
+                for slot in 0..top_k {
+                    let e = topk_idx[b * top_k + slot] as usize;
+                    let rw = topk_w[b * top_k + slot] as f64;
+                    let mut h_cpu = vec![0.0f64; inter];
+                    for (col, h_slot) in h_cpu.iter_mut().enumerate() {
+                        let mut g = 0.0f64;
+                        let mut u = 0.0f64;
+                        let bg = (e * 2 * inter + col) * hidden;
+                        let bu = (e * 2 * inter + col + inter) * hidden;
+                        for kk in 0..hidden {
+                            let xv = x_all[b * hidden + kk] as f64;
+                            g += deq_gu[bg + kk] as f64 * xv;
+                            u += deq_gu[bu + kk] as f64 * xv;
+                        }
+                        *h_slot = (g / (1.0 + (-g).exp())) * u;
+                    }
+                    for (row, y_slot) in y_cpu.iter_mut().enumerate() {
+                        let mut acc = 0.0f64;
+                        let bd = (e * hidden + row) * inter;
+                        for (col, &hv) in h_cpu.iter().enumerate() {
+                            acc += deq_dn[bd + col] as f64 * hv;
+                        }
+                        *y_slot += rw * acc;
+                    }
+                }
+                y_cpu.into_iter().map(|v| v as f32).collect()
+            };
+
+            let x_dev = rt.alloc_device(batch_big * hidden * 4).unwrap();
+            let idx_dev = rt.alloc_device(batch_big * top_k * 4).unwrap();
+            let tw_dev = rt.alloc_device(batch_big * top_k * 4).unwrap();
+            let h_dev = rt.alloc_device(batch_big * top_k * inter * 4).unwrap();
+            let y_dev = rt.alloc_device(batch_big * hidden * 4).unwrap();
+            x_dev.copy_from_slice(&x_all).unwrap();
+            idx_dev.copy_from_slice(&topk_idx).unwrap();
+            tw_dev.copy_from_slice(&topk_w).unwrap();
+
+            // B=1 decode MoE Q8_G32
+            ops.moe_topk_gate_up_swiglu_q8g32(
+                &stream, &gu_q_dev, &gu_s_dev, &x_dev, &idx_dev, &h_dev,
+                top_k as u32, inter as u32, hidden as u32,
+            )
+            .unwrap();
+            ops.moe_topk_down_accum_q8g32(
+                &stream, &dn_q_dev, &dn_s_dev, &h_dev, &idx_dev, &tw_dev, &y_dev,
+                top_k as u32, hidden as u32, inter as u32,
+            )
+            .unwrap();
+            stream.synchronize().unwrap();
+            let mut y1 = vec![0.0f32; hidden];
+            y_dev.copy_to_slice(&mut y1).unwrap();
+            let ref0 = cpu_moe_tok(0);
+            let rel1 = y1.iter().zip(&ref0).map(|(a, b)| (a - b).abs() / b.abs().max(1.0)).fold(0.0f32, f32::max);
+            assert!(rel1 < 1e-4, "B=1 MoE Q8_G32 rel_err={rel1}");
+
+            // B=2 verify2 MoE Q8_G32
+            ops.moe_topk_gate_up_swiglu2_q8g32(
+                &stream, &gu_q_dev, &gu_s_dev, &x_dev, &idx_dev, &h_dev,
+                top_k as u32, inter as u32, hidden as u32,
+            )
+            .unwrap();
+            ops.moe_topk_down_accum2_q8g32(
+                &stream, &dn_q_dev, &dn_s_dev, &h_dev, &idx_dev, &tw_dev, &y_dev,
+                top_k as u32, hidden as u32, inter as u32,
+            )
+            .unwrap();
+            stream.synchronize().unwrap();
+            let mut y2 = vec![0.0f32; 2 * hidden];
+            y_dev.copy_to_slice(&mut y2).unwrap();
+            let ref1 = cpu_moe_tok(1);
+            let rel2 = y2[hidden..2 * hidden].iter().zip(&ref1).map(|(a, b)| (a - b).abs() / b.abs().max(1.0)).fold(0.0f32, f32::max);
+            assert!(rel2 < 1e-4, "B=2 MoE Q8_G32 rel_err={rel2}");
+
+            // B=3 verify3/small-batch MoE Q8_G32
+            ops.moe_topk_gate_up_swiglu_batch_q8g32(
+                &stream, &gu_q_dev, &gu_s_dev, &x_dev, &idx_dev, &h_dev,
+                3, top_k as u32, inter as u32, hidden as u32,
+            )
+            .unwrap();
+            ops.moe_topk_down_accum_batch_q8g32(
+                &stream, &dn_q_dev, &dn_s_dev, &h_dev, &idx_dev, &tw_dev, &y_dev,
+                3, top_k as u32, hidden as u32, inter as u32,
+            )
+            .unwrap();
+            stream.synchronize().unwrap();
+            let mut y3 = vec![0.0f32; 3 * hidden];
+            y_dev.copy_to_slice(&mut y3).unwrap();
+            let ref2 = cpu_moe_tok(2);
+            let rel3 = y3[2 * hidden..3 * hidden].iter().zip(&ref2).map(|(a, b)| (a - b).abs() / b.abs().max(1.0)).fold(0.0f32, f32::max);
+            assert!(rel3 < 1e-4, "B=3 MoE Q8_G32 rel_err={rel3}");
+
+            // B=70 W8A8 Grouped WMMA MoE Q8_G32 (crosses 64-token tile boundary!)
+            let ec_dev = rt.alloc_device(num_experts * 4).unwrap();
+            let et_dev = rt.alloc_device(num_experts * max_b * 4).unwrap();
+            let es_dev = rt.alloc_device(num_experts * max_b * 4).unwrap();
+            let ew_dev = rt.alloc_device(num_experts * max_b * 4).unwrap();
+            let xi8_dev = rt.alloc_device(batch_big * hidden).unwrap();
+            let xsc_dev = rt.alloc_device(batch_big * 4).unwrap();
+            let hi8_dev = rt.alloc_device(batch_big * top_k * inter).unwrap();
+            let hsc_dev = rt.alloc_device(batch_big * top_k * 4).unwrap();
+
+            ops.moe_build_expert_groups_f32(
+                &stream, &idx_dev, &tw_dev, &ec_dev, &et_dev, &es_dev, &ew_dev,
+                batch_big as u32, top_k as u32, num_experts as u32, max_b as u32,
+            )
+            .unwrap();
+            ops.quantize_f32_to_i8_per_row(
+                &stream, &x_dev, &xi8_dev, &xsc_dev, batch_big as u32, hidden as u32,
+            )
+            .unwrap();
+            ops.moe_grouped_gate_up_swiglu_i8_q8g32(
+                &stream, &gu_q_dev, &gu_s_dev, &xi8_dev, &xsc_dev, &ec_dev, &et_dev, &es_dev, &h_dev,
+                num_experts as u32, top_k as u32, inter as u32, hidden as u32, max_b as u32,
+            )
+            .unwrap();
+            ops.quantize_f32_to_i8_per_row(
+                &stream, &h_dev, &hi8_dev, &hsc_dev, (batch_big * top_k) as u32, inter as u32,
+            )
+            .unwrap();
+            ops.zero_f32(&stream, &y_dev, (batch_big * hidden) as u32).unwrap();
+            ops.moe_grouped_down_accum_i8_q8g32(
+                &stream, &dn_q_dev, &dn_s_dev, &hi8_dev, &hsc_dev, &ec_dev, &et_dev, &es_dev, &ew_dev, &y_dev,
+                num_experts as u32, top_k as u32, hidden as u32, inter as u32, max_b as u32,
+            )
+            .unwrap();
+            stream.synchronize().unwrap();
+
+            let mut y70 = vec![0.0f32; batch_big * hidden];
+            y_dev.copy_to_slice(&mut y70).unwrap();
+            let ref69 = cpu_moe_tok(69);
+            for (tok_idx, ref_v) in [(0usize, &ref0), (69usize, &ref69)] {
+                let mut dot = 0.0f64;
+                let mut ng = 0.0f64;
+                let mut nc = 0.0f64;
+                for d in 0..hidden {
+                    let g = y70[tok_idx * hidden + d] as f64;
+                    let c = ref_v[d] as f64;
+                    dot += g * c;
+                    ng += g * g;
+                    nc += c * c;
+                }
+                let cos = dot / (ng.sqrt() * nc.sqrt());
+                println!("[8060S W8A8 Grouped MoE Q8_G32] tok={tok_idx} cos={cos:.6}");
+                assert!(cos > 0.9995, "W8A8 Grouped MoE Q8_G32 tok={tok_idx} cos={cos}");
+            }
+
+            // Quick B=1 Q8_G32 MoE latency bench
+            let ev0 = rt.create_event().unwrap();
+            let ev1 = rt.create_event().unwrap();
+            let iters = 100;
+            stream.record(&ev0).unwrap();
+            for _ in 0..iters {
+                ops.moe_topk_gate_up_swiglu_q8g32(
+                    &stream, &gu_q_dev, &gu_s_dev, &x_dev, &idx_dev, &h_dev,
+                    top_k as u32, inter as u32, hidden as u32,
+                )
+                .unwrap();
+                ops.moe_topk_down_accum_q8g32(
+                    &stream, &dn_q_dev, &dn_s_dev, &h_dev, &idx_dev, &tw_dev, &y_dev,
+                    top_k as u32, hidden as u32, inter as u32,
+                )
+                .unwrap();
+            }
+            stream.record(&ev1).unwrap();
+            ev1.synchronize().unwrap();
+            let avg_us = (ev0.elapsed_ms(&ev1).unwrap() as f64 * 1000.0) / iters as f64;
+            let bytes = (top_k * 3 * hidden * inter) as f64 * (9.0 / 8.0);
+            let eff_gbs = (bytes / (avg_us * 1e-6)) / 1e9;
+            println!(
+                "[8060S MoE Q8_G32 Bench] 1 layer (top-8, 2048x512): {avg_us:.1} us | {eff_gbs:.1} GB/s | 40 layers = {:.2} ms",
+                avg_us * 40.0 / 1000.0
+            );
+        }
+    }

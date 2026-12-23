@@ -541,6 +541,36 @@ impl Qwen4Model {
                         tc.moe_intermediate_size as u32,
                     )?;
                 }
+                GpuMoeExperts::Q8G32 {
+                    gu_qs,
+                    gu_scales,
+                    dn_qs,
+                    dn_scales,
+                } => {
+                    self.ops.moe_topk_gate_up_swiglu_q8g32(
+                        &self.stream,
+                        gu_qs,
+                        gu_scales,
+                        &self.block_in,
+                        &self.topk_indices,
+                        &self.moe_inter,
+                        tc.num_experts_per_tok as u32,
+                        tc.moe_intermediate_size as u32,
+                        hidden,
+                    )?;
+                    self.ops.moe_topk_down_accum_q8g32(
+                        &self.stream,
+                        dn_qs,
+                        dn_scales,
+                        &self.moe_inter,
+                        &self.topk_indices,
+                        &self.topk_weights,
+                        &self.block_out,
+                        tc.num_experts_per_tok as u32,
+                        hidden,
+                        tc.moe_intermediate_size as u32,
+                    )?;
+                }
                 GpuMoeExperts::Q4G64 {
                     gu_qs,
                     gu_scales,
@@ -1065,6 +1095,36 @@ impl Qwen4Model {
                         self.ops.moe_topk_down_accum_bf16(
                             &self.stream,
                             down,
+                            &self.moe_inter,
+                            &self.topk_indices,
+                            &self.topk_weights,
+                            &self.block_out,
+                            tc.num_experts_per_tok as u32,
+                            hidden,
+                            tc.moe_intermediate_size as u32,
+                        )?;
+                    }
+                    GpuMoeExperts::Q8G32 {
+                        gu_qs,
+                        gu_scales,
+                        dn_qs,
+                        dn_scales,
+                    } => {
+                        self.ops.moe_topk_gate_up_swiglu_q8g32(
+                            &self.stream,
+                            gu_qs,
+                            gu_scales,
+                            &self.block_in,
+                            &self.topk_indices,
+                            &self.moe_inter,
+                            tc.num_experts_per_tok as u32,
+                            tc.moe_intermediate_size as u32,
+                            hidden,
+                        )?;
+                        self.ops.moe_topk_down_accum_q8g32(
+                            &self.stream,
+                            dn_qs,
+                            dn_scales,
                             &self.moe_inter,
                             &self.topk_indices,
                             &self.topk_weights,

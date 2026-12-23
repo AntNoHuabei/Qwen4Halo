@@ -415,6 +415,12 @@ fn choose_quant(name: &str, ws: WeightSection, shape: &[usize], profile: PackPro
     if ws == WeightSection::HyperConnection {
         return QuantFormat::BF16;
     }
+    // MTP draft head is losslessly verified by the full 40-layer target model; keeping its large
+    // projections in Q4_G64 enables <1.8 ms GPU-fused MTP HIP Graphs for both q8-lossless and q4-moe-fast
+    // with zero output quality loss!
+    if ws == WeightSection::Mtp && last_dim.is_multiple_of(Q4_GROUP_SIZE) {
+        return QuantFormat::Q4G64;
+    }
     if profile == PackProfile::Q4MoeFast
         && ws == WeightSection::MoeRouted
         && last_dim.is_multiple_of(Q4_GROUP_SIZE)

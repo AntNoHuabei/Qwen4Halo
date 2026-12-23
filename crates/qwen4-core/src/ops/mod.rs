@@ -80,6 +80,8 @@ pub struct Qwen4Kernels {
     fn_moe_down_accum: HipFunction,
     fn_moe_gate_up_swiglu_q4: HipFunction,
     fn_moe_down_accum_q4: HipFunction,
+    fn_moe_gate_up_swiglu_q8: HipFunction,
+    fn_moe_down_accum_q8: HipFunction,
     fn_wmma_gemm_bf16: HipFunction,
     fn_mrope_interleaved: HipFunction,
     fn_causal_conv1d_step: HipFunction,
@@ -109,6 +111,8 @@ pub struct Qwen4Kernels {
     fn_lin_in_proj_qkvzab2_q4: HipFunction,
     fn_moe_gate_up_swiglu2_q4: HipFunction,
     fn_moe_down_accum2_q4: HipFunction,
+    fn_moe_gate_up_swiglu2_q8: HipFunction,
+    fn_moe_down_accum2_q8: HipFunction,
     fn_causal_conv1d_step2_spec: HipFunction,
     fn_gated_deltanet_step2_spec: HipFunction,
     fn_gated_deltanet_rmsnorm_step2_spec: HipFunction,
@@ -149,6 +153,8 @@ pub struct Qwen4Kernels {
     fn_shared_down_add_gated_batch_q4: HipFunction,
     fn_moe_gate_up_swiglu_batch_q4: HipFunction,
     fn_moe_down_accum_batch_q4: HipFunction,
+    fn_moe_gate_up_swiglu_batch_q8: HipFunction,
+    fn_moe_down_accum_batch_q8: HipFunction,
     fn_causal_conv1d_batch: HipFunction,
     fn_causal_conv1d_parallel: HipFunction,
     fn_causal_conv1d_update_state: HipFunction,
@@ -187,8 +193,11 @@ pub struct Qwen4Kernels {
     fn_dequant_q4g64_to_bf16: HipFunction,
     fn_quantize_f32_to_i8_per_row: HipFunction,
     fn_wmma_i8_gemm_q4g64: HipFunction,
+    fn_wmma_i8_gemm_q8g32: HipFunction,
     fn_moe_grouped_gate_up_swiglu_i8_q4: HipFunction,
     fn_moe_grouped_down_accum_i8_q4: HipFunction,
+    fn_moe_grouped_gate_up_swiglu_i8_q8: HipFunction,
+    fn_moe_grouped_down_accum_i8_q8: HipFunction,
     fn_hc_norm_quant_inject_batch: HipFunction,
     fn_wmma_i8_hc_up_gated_mean_q4: HipFunction,
 }
@@ -257,6 +266,9 @@ impl Qwen4Kernels {
         let fn_moe_gate_up_swiglu_q4 =
             mod_gemv_quant.get_function("moe_topk_gate_up_swiglu_q4g64")?;
         let fn_moe_down_accum_q4 = mod_gemv_quant.get_function("moe_topk_down_accum_q4g64")?;
+        let fn_moe_gate_up_swiglu_q8 =
+            mod_gemv_quant.get_function("moe_topk_gate_up_swiglu_q8g32")?;
+        let fn_moe_down_accum_q8 = mod_gemv_quant.get_function("moe_topk_down_accum_q8g32")?;
         let fn_wmma_gemm_bf16 = mod_wmma_gemm.get_function("wmma_gemm_bf16_nt_f32")?;
         let fn_mrope_interleaved = mod_mrope.get_function("mrope_interleaved_f32")?;
         let fn_causal_conv1d_step = mod_linear_attn.get_function("causal_conv1d_step_f32_bf16w")?;
@@ -431,6 +443,20 @@ impl Qwen4Kernels {
         let fn_ple_gated_value_batch = mod_prefill_q4.get_function("ple_gated_value_batch_f32")?;
         let fn_dilated_conv1d_batch =
             mod_prefill_q4.get_function("dilated_conv1d_batch_f32_bf16w")?;
+        let fn_moe_gate_up_swiglu2_q8 =
+            mod_gemv_batch2.get_function("moe_topk_gate_up_swiglu2_q8g32")?;
+        let fn_moe_down_accum2_q8 =
+            mod_gemv_batch2.get_function("moe_topk_down_accum2_q8g32")?;
+        let fn_moe_gate_up_swiglu_batch_q8 =
+            mod_prefill_q4.get_function("moe_topk_gate_up_swiglu_batch_q8g32")?;
+        let fn_moe_down_accum_batch_q8 =
+            mod_prefill_q4.get_function("moe_topk_down_accum_batch_q8g32")?;
+        let fn_wmma_i8_gemm_q8g32 =
+            mod_prefill_wmma.get_function("wmma_i8_gemm_q8g32_f32")?;
+        let fn_moe_grouped_gate_up_swiglu_i8_q8 =
+            mod_prefill_wmma.get_function("moe_grouped_gate_up_swiglu_i8_q8g32")?;
+        let fn_moe_grouped_down_accum_i8_q8 =
+            mod_prefill_wmma.get_function("moe_grouped_down_accum_i8_q8g32")?;
 
         Ok(Self {
             _mod_elem: mod_elem,
@@ -484,6 +510,8 @@ impl Qwen4Kernels {
             fn_moe_down_accum,
             fn_moe_gate_up_swiglu_q4,
             fn_moe_down_accum_q4,
+            fn_moe_gate_up_swiglu_q8,
+            fn_moe_down_accum_q8,
             fn_wmma_gemm_bf16,
             fn_mrope_interleaved,
             fn_causal_conv1d_step,
@@ -512,6 +540,8 @@ impl Qwen4Kernels {
             fn_lin_in_proj_qkvzab2_q4,
             fn_moe_gate_up_swiglu2_q4,
             fn_moe_down_accum2_q4,
+            fn_moe_gate_up_swiglu2_q8,
+            fn_moe_down_accum2_q8,
             fn_causal_conv1d_step2_spec,
             fn_gated_deltanet_step2_spec,
             fn_gated_deltanet_rmsnorm_step2_spec,
@@ -549,6 +579,8 @@ impl Qwen4Kernels {
             fn_shared_down_add_gated_batch_q4,
             fn_moe_gate_up_swiglu_batch_q4,
             fn_moe_down_accum_batch_q4,
+            fn_moe_gate_up_swiglu_batch_q8,
+            fn_moe_down_accum_batch_q8,
             fn_causal_conv1d_batch,
             fn_causal_conv1d_parallel,
             fn_causal_conv1d_update_state,
@@ -585,8 +617,11 @@ impl Qwen4Kernels {
             fn_dequant_q4g64_to_bf16,
             fn_quantize_f32_to_i8_per_row,
             fn_wmma_i8_gemm_q4g64,
+            fn_wmma_i8_gemm_q8g32,
             fn_moe_grouped_gate_up_swiglu_i8_q4,
             fn_moe_grouped_down_accum_i8_q4,
+            fn_moe_grouped_gate_up_swiglu_i8_q8,
+            fn_moe_grouped_down_accum_i8_q8,
             fn_hc_norm_quant_inject_batch,
             fn_wmma_i8_hc_up_gated_mean_q4,
         })

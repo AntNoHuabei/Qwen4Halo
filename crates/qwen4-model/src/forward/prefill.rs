@@ -38,12 +38,64 @@ impl Qwen4Model {
         y: &DeviceBuffer,
         batch: u32,
     ) -> Result<()> {
-        if batch >= 64
-            && let GpuLinear::Q4G64 { qs, scales, m, k } = lin
-            && k.is_multiple_of(64)
+        if batch >= 64 {
+            let ps = &self.prefill_scratch;
+            match lin {
+                GpuLinear::Q4G64 { qs, scales, m, k } if k.is_multiple_of(64) => {
+                    self.ops.wmma_i8_gemm_q4g64_f32(
+                        &self.stream,
+                        qs,
+                        scales,
+                        &ps.x_i8_scratch,
+                        &ps.x_i8_scales,
+                        y,
+                        batch,
+                        *m,
+                        *k,
+                    )?;
+                    return Ok(());
+                }
+                GpuLinear::Q8G32 { qs, scales, m, k } if k.is_multiple_of(32) => {
+                    self.ops.wmma_i8_gemm_q8g32_f32(
+                        &self.stream,
+                        qs,
+                        scales,
+                        &ps.x_i8_scratch,
+                        &ps.x_i8_scales,
+                        y,
+                        batch,
+                        *m,
+                        *k,
+                    )?;
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        self.matvec_prefill(lin, x, y, batch)
+    }
+
+    fn matvec_prefill(
+        &self,
+        lin: &GpuLinear,
+        x: &DeviceBuffer,
+        y: &DeviceBuffer,
+        batch: u32,
+    ) -> Result<()> {
+        if batch > 8
+            && let GpuLinear::Q8G32 { qs, scales, m, k } = lin
+            && k.is_multiple_of(32)
         {
             let ps = &self.prefill_scratch;
-            self.ops.wmma_i8_gemm_q4g64_f32(
+            self.ops.quantize_f32_to_i8_per_row(
+                &self.stream,
+                x,
+                &ps.x_i8_scratch,
+                &ps.x_i8_scales,
+                batch,
+                *k,
+            )?;
+            self.ops.wmma_i8_gemm_q8g32_f32(
                 &self.stream,
                 qs,
                 scales,
@@ -56,16 +108,6 @@ impl Qwen4Model {
             )?;
             return Ok(());
         }
-        self.matvec_prefill(lin, x, y, batch)
-    }
-
-    fn matvec_prefill(
-        &self,
-        lin: &GpuLinear,
-        x: &DeviceBuffer,
-        y: &DeviceBuffer,
-        batch: u32,
-    ) -> Result<()> {
         if batch >= 64 {
             let ps = &self.prefill_scratch;
             match lin {
@@ -187,6 +229,17 @@ impl Qwen4Model {
             )?;
             return Ok(());
         }
+        if fuse_prev_broadcast {
+            self.ops.hc_broadcast_inject_batch_f32(
+                &self.stream,
+                &ps.hc_streams,
+                &ps.block_out,
+                &ps.hc_inj_logits,
+                batch,
+                tc.hc_count as u32,
+                tc.hidden_size as u32,
+            )?;
+        }
         self.ops.rmsnorm_grouped_batch_f32_bf16w(
             &self.stream,
             &ps.hc_streams,
@@ -260,7 +313,18 @@ impl Qwen4Model {
                     batch, tc.hc_count as u32, tc.hidden_size as u32, tc.hc_lowrank as u32,
                 )?;
             }
-            _ => bail!("Batch Prefill requires Q4_G64 Hyper-Connection up weights"),
+            _ => {
+                self.matvec_prefill(&hc.up, &ps.hc_lowrank, &ps.hc_up_logits, batch)?;
+                self.ops.hc_gated_mean_batch_f32(
+                    &self.stream,
+                    &ps.hc_normed,
+                    &ps.hc_up_logits,
+                    &ps.block_in,
+                    batch,
+                    tc.hc_count as u32,
+                    tc.hidden_size as u32,
+                )?;
+            }
         }
         Ok(())
     }
@@ -638,8 +702,84 @@ impl Qwen4Model {
                         )?;
                     }
                 }
+                GpuMoeExperts::Q8G32 { gu_qs, gu_scales, dn_qs, dn_scales } => {
+                    if batch > 8 {
+                        self.ops.moe_build_expert_groups_f32(
+                            &self.stream,
+                            &ps.topk_indices,
+                            &ps.topk_weights,
+                            &ps.moe_exp_counts,
+                            &ps.moe_exp_tokens,
+                            &ps.moe_exp_slots,
+                            &ps.moe_exp_weights,
+                            batch,
+                            tc.num_experts_per_tok as u32,
+                            tc.num_experts as u32,
+                            PREFILL_MAX_B as u32,
+                        )?;
+                        self.ops.quantize_f32_to_i8_per_row(
+                            &self.stream,
+                            &ps.block_in,
+                            &ps.x_i8_scratch,
+                            &ps.x_i8_scales,
+                            batch,
+                            hidden,
+                        )?;
+                        self.ops.moe_grouped_gate_up_swiglu_i8_q8g32(
+                            &self.stream,
+                            gu_qs,
+                            gu_scales,
+                            &ps.x_i8_scratch,
+                            &ps.x_i8_scales,
+                            &ps.moe_exp_counts,
+                            &ps.moe_exp_tokens,
+                            &ps.moe_exp_slots,
+                            &ps.moe_inter,
+                            tc.num_experts as u32,
+                            tc.num_experts_per_tok as u32,
+                            tc.moe_intermediate_size as u32,
+                            hidden,
+                            PREFILL_MAX_B as u32,
+                        )?;
+                        self.ops.quantize_f32_to_i8_per_row(
+                            &self.stream,
+                            &ps.moe_inter,
+                            &ps.moe_inter_i8,
+                            &ps.moe_inter_scales,
+                            batch * tc.num_experts_per_tok as u32,
+                            tc.moe_intermediate_size as u32,
+                        )?;
+                        self.ops.zero_f32(&self.stream, &ps.block_out, batch * hidden)?;
+                        self.ops.moe_grouped_down_accum_i8_q8g32(
+                            &self.stream,
+                            dn_qs,
+                            dn_scales,
+                            &ps.moe_inter_i8,
+                            &ps.moe_inter_scales,
+                            &ps.moe_exp_counts,
+                            &ps.moe_exp_tokens,
+                            &ps.moe_exp_slots,
+                            &ps.moe_exp_weights,
+                            &ps.block_out,
+                            tc.num_experts as u32,
+                            tc.num_experts_per_tok as u32,
+                            hidden,
+                            tc.moe_intermediate_size as u32,
+                            PREFILL_MAX_B as u32,
+                        )?;
+                    } else {
+                        self.ops.moe_topk_gate_up_swiglu_batch_q8g32(
+                            &self.stream, gu_qs, gu_scales, &ps.block_in, &ps.topk_indices, &ps.moe_inter,
+                            batch, tc.num_experts_per_tok as u32, tc.moe_intermediate_size as u32, hidden,
+                        )?;
+                        self.ops.moe_topk_down_accum_batch_q8g32(
+                            &self.stream, dn_qs, dn_scales, &ps.moe_inter, &ps.topk_indices, &ps.topk_weights,
+                            &ps.block_out, batch, tc.num_experts_per_tok as u32, hidden, tc.moe_intermediate_size as u32,
+                        )?;
+                    }
+                }
                 GpuMoeExperts::Bf16 { .. } => {
-                    bail!("Batch Prefill requires Q4_G64 MoE experts")
+                    bail!("Batch Prefill requires Q8_G32 or Q4_G64 MoE experts")
                 }
             }
             if let Some(t) = t0 {
@@ -679,7 +819,19 @@ impl Qwen4Model {
                     batch, hidden, tc.shared_expert_intermediate_size as u32,
                 )?;
             } else {
-                bail!("Batch Prefill requires Q4_G64 shared_expert weights")
+                self.matvec_prefill(&mlp.shared_gate, &ps.block_in, &ps.shared_act_buf, batch)?;
+                self.matvec_prefill(&mlp.shared_up, &ps.block_in, &ps.shared_up_buf, batch)?;
+                self.ops.swiglu_mul_batch_f32(
+                    &self.stream,
+                    &ps.shared_act_buf,
+                    &ps.shared_up_buf,
+                    batch * tc.shared_expert_intermediate_size as u32,
+                )?;
+                self.matvec_prefill(&mlp.shared_expert_gate, &ps.block_in, &ps.shared_scalar, batch)?;
+                self.matvec_prefill(&mlp.shared_down, &ps.shared_act_buf, &ps.shared_down_buf, batch)?;
+                self.ops.add_gated_residual_batch_f32(
+                    &self.stream, &ps.block_out, &ps.shared_down_buf, &ps.shared_scalar, batch, hidden,
+                )?;
             }
             if let Some(t) = t0 {
                 t_shared += sync_t(&self.stream)?.duration_since(t).as_secs_f64() * 1000.0;
