@@ -338,6 +338,8 @@ pub struct GpuPleLayer {
     pub head_vocab_sizes: Vec<i64>,
     pub head_offsets: Vec<i64>,
     pub ngram_shards: Option<SafetensorsIndex>,
+    /// Pre-resolved `(mmap_ptr_addr, byte_len)` for each `shard_{i}` tensor (pinned for lifetime of `ngram_shards`).
+    ngram_shard_ptrs: Vec<Option<(usize, usize)>>,
     pub shard_rows: usize,
     pub head_dim: usize,
     pub eos_id: u32,
@@ -384,6 +386,26 @@ impl GpuPleLayer {
             None
         };
 
+        let shard_rows = 1_250_028usize;
+        let max_gid = head_vocab_sizes
+            .iter()
+            .zip(head_offsets.iter())
+            .map(|(&v, &o)| (v + o).max(0) as usize)
+            .max()
+            .unwrap_or(0);
+        let num_shards = max_gid.div_ceil(shard_rows);
+        let mut ngram_shard_ptrs = vec![None; num_shards];
+        if let Some(ref shards) = ngram_shards {
+            for (sid, slot) in ngram_shard_ptrs.iter_mut().enumerate() {
+                let tname = format!(
+                    "model.language_model.layers.{layer_idx}.ple.ple_embedding.ngram_embedding.shard_{sid}.weight"
+                );
+                if let Ok(bytes) = shards.tensor_bytes(&tname) {
+                    *slot = Some((bytes.as_ptr() as usize, bytes.len()));
+                }
+            }
+        }
+
         let eos_id = tc.eos_token_id.unwrap_or(248_044);
 
         Ok(Self {
@@ -401,7 +423,8 @@ impl GpuPleLayer {
             head_vocab_sizes,
             head_offsets,
             ngram_shards,
-            shard_rows: 1_250_028,
+            ngram_shard_ptrs,
+            shard_rows,
             head_dim: tc.ple_embed_dim / ((tc.ngram_size - 1) * tc.heads_per_ngram),
             eos_id,
             token_history: [eos_id, eos_id],
@@ -508,9 +531,9 @@ impl GpuPleLayer {
         self.token_history[0] = self.token_history[1];
         self.token_history[1] = token_id;
 
-        let Some(ref shards) = self.ngram_shards else {
+        if self.ngram_shards.is_none() {
             return out;
-        };
+        }
 
         let m0 = self.multipliers[0];
         let m1 = self.multipliers[1];
@@ -518,6 +541,7 @@ impl GpuPleLayer {
 
         let mix2 = t0.wrapping_mul(m0) ^ t1.wrapping_mul(m1);
         let mix3 = mix2 ^ t2.wrapping_mul(m2);
+        let row_bytes = self.head_dim * 2;
 
         for (h, (&vsize, &offset)) in self
             .head_vocab_sizes
@@ -530,15 +554,12 @@ impl GpuPleLayer {
             let gid = (mixed.rem_euclid(vsize) + offset) as usize;
             let shard_id = gid / self.shard_rows;
             let local_row = gid % self.shard_rows;
-            let tname = format!(
-                "model.language_model.layers.{}.ple.ple_embedding.ngram_embedding.shard_{}.weight",
-                self.layer_idx, shard_id
-            );
-            if let Ok(bytes) = shards.tensor_bytes(&tname) {
-                let row_bytes = self.head_dim * 2;
+            if let Some((base_addr, byte_len)) = self.ngram_shard_ptrs.get(shard_id).copied().flatten() {
                 let start = local_row * row_bytes;
-                if start + row_bytes <= bytes.len() {
-                    let row = &bytes[start..start + row_bytes];
+                if start + row_bytes <= byte_len {
+                    // SAFETY: `base_addr..base_addr+byte_len` points into an immutable `Mmap` owned by
+                    // `self.ngram_shards`, which outlives `&self` and is never mutated after `load()`.
+                    let row = unsafe { std::slice::from_raw_parts((base_addr + start) as *const u8, row_bytes) };
                     let dst = &mut out[h * self.head_dim..(h + 1) * self.head_dim];
                     for (i, chunk) in row.chunks_exact(2).enumerate() {
                         let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
@@ -740,7 +761,13 @@ pub(super) struct PrefillBatchScratch {
     pub(super) x_i8_scales: DeviceBuffer,
     pub(super) moe_inter_i8: DeviceBuffer,
     pub(super) moe_inter_scales: DeviceBuffer,
+    pub(super) splitkv_prefill_o: DeviceBuffer,
+    pub(super) splitkv_prefill_m: DeviceBuffer,
+    pub(super) splitkv_prefill_l: DeviceBuffer,
 }
+
+/// Split-KV 增量 Prefill 共享暂存容量：`batch * num_splits <= 1024`（仅占 ~16.1 MB VRAM）。
+pub(super) const SPLITKV_PREFILL_MAX_TOKEN_SPLITS: u32 = 1024;
 
 impl PrefillBatchScratch {
     pub(super) fn allocate(rt: &HipRuntime, cfg: &Qwen4Config) -> Result<Self> {
@@ -804,6 +831,14 @@ impl PrefillBatchScratch {
             x_i8_scales: rt.alloc_device(b * tc.hc_count * 4)?,
             moe_inter_i8: rt.alloc_device(b * tc.num_experts_per_tok * tc.moe_intermediate_size)?,
             moe_inter_scales: rt.alloc_device(b * tc.num_experts_per_tok * 4)?,
+            splitkv_prefill_o: rt
+                .alloc_device(SPLITKV_PREFILL_MAX_TOKEN_SPLITS as usize * q_dim * 4)?,
+            splitkv_prefill_m: rt.alloc_device(
+                SPLITKV_PREFILL_MAX_TOKEN_SPLITS as usize * tc.num_attention_heads * 4,
+            )?,
+            splitkv_prefill_l: rt.alloc_device(
+                SPLITKV_PREFILL_MAX_TOKEN_SPLITS as usize * tc.num_attention_heads * 4,
+            )?,
         })
     }
 }

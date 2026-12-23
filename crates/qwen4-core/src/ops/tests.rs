@@ -1918,3 +1918,132 @@ fn det_val(i: usize) -> f32 {
             }
         }
     }
+
+    #[test]
+    fn gpu_splitkv_quant_prefill_parity_and_bench() {
+        let rt = HipRuntime::init(0).expect("HIP runtime init failed");
+        let ops = Qwen4Kernels::load(&rt).expect("kernel load failed");
+        let stream = rt.create_stream().unwrap();
+        let (nqh, nkvh, hd) = (16usize, 2usize, 256usize);
+        let scale = 1.0f32 / (hd as f32).sqrt();
+
+            // 1. Exact parity vs non-split-KV reference for BOTH Q8 and Q4Wht (unaligned B=37, base_pos=4096)
+            for mode in [crate::KvQuantMode::Q8, crate::KvQuantMode::Q4Wht] {
+                let base_pos = 4096usize;
+                let batch = 37usize;
+                let total_kv = base_pos + batch;
+                let num_splits = 16u32;
+
+                let q_host: Vec<f32> = (0..batch * nqh * hd).map(|i| det_val(i + 17) * 0.5).collect();
+                let k_f32: Vec<f32> = (0..total_kv * nkvh * hd).map(|i| det_val(i + 31) * 0.5).collect();
+                let v_f32: Vec<f32> = (0..total_kv * nkvh * hd).map(|i| det_val(i + 53) * 0.5).collect();
+
+                let q_dev = rt.alloc_device(q_host.len() * 4).unwrap();
+                let k_in_dev = rt.alloc_device(k_f32.len() * 4).unwrap();
+                let v_in_dev = rt.alloc_device(v_f32.len() * 4).unwrap();
+                q_dev.copy_from_slice(&q_host).unwrap();
+                k_in_dev.copy_from_slice(&k_f32).unwrap();
+                v_in_dev.copy_from_slice(&v_f32).unwrap();
+
+                let data_bytes = total_kv * nkvh * mode.data_bytes_per_head(hd);
+                let scale_bytes = total_kv * nkvh * mode.scale_bytes_per_head(hd);
+                let k_data = rt.alloc_device(data_bytes).unwrap();
+                let v_data = rt.alloc_device(data_bytes).unwrap();
+                let k_scales = rt.alloc_device(scale_bytes).unwrap();
+                let v_scales = rt.alloc_device(scale_bytes).unwrap();
+                ops.kv_cache_append_quant_f32(
+                    &stream, &k_in_dev, &v_in_dev, &k_data, &k_scales, &v_data, &v_scales,
+                    None, 0, total_kv as u32, nkvh as u32, mode,
+                ).unwrap();
+
+                let out_ref_dev = rt.alloc_device(batch * nqh * hd * 4).unwrap();
+                let out_skv_dev = rt.alloc_device(batch * nqh * hd * 4).unwrap();
+                let po_dev = rt.alloc_device(batch * num_splits as usize * nqh * hd * 4).unwrap();
+                let pm_dev = rt.alloc_device(batch * num_splits as usize * nqh * 4).unwrap();
+                let pl_dev = rt.alloc_device(batch * num_splits as usize * nqh * 4).unwrap();
+
+                ops.gqa_causal_attn_batch_quant_f32(
+                    &stream, &q_dev, &k_data, &k_scales, &v_data, &v_scales, &out_ref_dev,
+                    base_pos as u32, batch as u32, nqh as u32, nkvh as u32, mode, scale,
+                ).unwrap();
+                ops.gqa_causal_attn_batch_quant_splitkv_f32(
+                    &stream, &q_dev, &k_data, &k_scales, &v_data, &v_scales,
+                    &po_dev, &pm_dev, &pl_dev, &out_skv_dev,
+                    base_pos as u32, batch as u32, nqh as u32, nkvh as u32, num_splits, mode, scale,
+                ).unwrap();
+                stream.synchronize().unwrap();
+
+                let mut out_ref = vec![0.0f32; batch * nqh * hd];
+                let mut out_skv = vec![0.0f32; batch * nqh * hd];
+                out_ref_dev.copy_to_slice(&mut out_ref).unwrap();
+                out_skv_dev.copy_to_slice(&mut out_skv).unwrap();
+                let max_err = out_ref
+                    .iter()
+                    .zip(out_skv.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                println!("[Split-KV Prefill Parity {:?}] base={base_pos} B={batch} splits={num_splits} max_err={max_err:.2e}", mode);
+                assert!(max_err < 1e-4, "Split-KV prefill {:?} max_err={max_err}", mode);
+            }
+
+            // 2. Microbenchmark at 80K context (base_pos=81920, B=32, Q8 KV)
+            let base_pos = 81920usize;
+            let batch = 32usize;
+            let total_kv = base_pos + batch;
+            let num_splits = 20u32;
+            let mode = crate::KvQuantMode::Q8;
+            let q_dev = rt.alloc_device(batch * nqh * hd * 4).unwrap();
+            let k_data = rt.alloc_device(total_kv * nkvh * hd).unwrap();
+            let v_data = rt.alloc_device(total_kv * nkvh * hd).unwrap();
+            let k_scales = rt.alloc_device(total_kv * nkvh * 8 * 2).unwrap();
+            let v_scales = rt.alloc_device(total_kv * nkvh * 8 * 2).unwrap();
+            let out_dev = rt.alloc_device(batch * nqh * hd * 4).unwrap();
+            let po_dev = rt.alloc_device(batch * num_splits as usize * nqh * hd * 4).unwrap();
+            let pm_dev = rt.alloc_device(batch * num_splits as usize * nqh * 4).unwrap();
+            let pl_dev = rt.alloc_device(batch * num_splits as usize * nqh * 4).unwrap();
+            q_dev.zero().unwrap();
+            k_data.zero().unwrap();
+            v_data.zero().unwrap();
+            k_scales.zero().unwrap();
+            v_scales.zero().unwrap();
+
+            // Warmup
+            ops.gqa_causal_attn_batch_quant_f32(
+                &stream, &q_dev, &k_data, &k_scales, &v_data, &v_scales, &out_dev,
+                base_pos as u32, batch as u32, nqh as u32, nkvh as u32, mode, scale,
+            ).unwrap();
+            ops.gqa_causal_attn_batch_quant_splitkv_f32(
+                &stream, &q_dev, &k_data, &k_scales, &v_data, &v_scales,
+                &po_dev, &pm_dev, &pl_dev, &out_dev,
+                base_pos as u32, batch as u32, nqh as u32, nkvh as u32, num_splits, mode, scale,
+            ).unwrap();
+            stream.synchronize().unwrap();
+
+            let iters = 10;
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                ops.gqa_causal_attn_batch_quant_f32(
+                    &stream, &q_dev, &k_data, &k_scales, &v_data, &v_scales, &out_dev,
+                    base_pos as u32, batch as u32, nqh as u32, nkvh as u32, mode, scale,
+                ).unwrap();
+            }
+            stream.synchronize().unwrap();
+            let ms_base = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+            let t1 = std::time::Instant::now();
+            for _ in 0..iters {
+                ops.gqa_causal_attn_batch_quant_splitkv_f32(
+                    &stream, &q_dev, &k_data, &k_scales, &v_data, &v_scales,
+                    &po_dev, &pm_dev, &pl_dev, &out_dev,
+                    base_pos as u32, batch as u32, nqh as u32, nkvh as u32, num_splits, mode, scale,
+                ).unwrap();
+            }
+            stream.synchronize().unwrap();
+            let ms_skv = t1.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+            println!(
+                "[8060S Split-KV Prefill Bench @ 80K, B=32, Q8] 1 layer: {ms_base:.2} ms -> {ms_skv:.2} ms ({:.2}x) | 10 FullAttn layers: {:.1} ms -> {:.1} ms",
+                ms_base / ms_skv,
+                ms_base * 10.0,
+                ms_skv * 10.0
+            );
+    }

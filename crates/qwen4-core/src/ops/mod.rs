@@ -185,6 +185,7 @@ pub struct Qwen4Kernels {
     fn_gqa_flash_attn_prefill_wmma: HipFunction,
     fn_gqa_flash_attn_prefill_gqa8_wmma: HipFunction,
     fn_gqa_flash_attn_prefill_gqa8_quant_wmma: HipFunction,
+    fn_gqa_flash_attn_prefill_gqa8_quant_splitkv_wmma: HipFunction,
     fn_hc_gated_mean_batch: HipFunction,
     fn_swiglu_mul_batch: HipFunction,
     fn_add_gated_residual_batch: HipFunction,
@@ -431,6 +432,8 @@ impl Qwen4Kernels {
             mod_prefill_wmma.get_function("gqa_flash_attn_prefill_gqa8_wmma_f32")?;
         let fn_gqa_flash_attn_prefill_gqa8_quant_wmma =
             mod_prefill_wmma.get_function("gqa_flash_attn_prefill_gqa8_quant_wmma_f32")?;
+        let fn_gqa_flash_attn_prefill_gqa8_quant_splitkv_wmma = mod_prefill_wmma
+            .get_function("gqa_flash_attn_prefill_gqa8_quant_splitkv_wmma_f32")?;
         let fn_hc_gated_mean_batch = mod_prefill_wmma.get_function("hc_gated_mean_batch_f32")?;
         let fn_swiglu_mul_batch = mod_prefill_wmma.get_function("swiglu_mul_batch_f32")?;
         let fn_add_gated_residual_batch =
@@ -686,6 +689,7 @@ impl Qwen4Kernels {
             fn_gqa_flash_attn_prefill_wmma,
             fn_gqa_flash_attn_prefill_gqa8_wmma,
             fn_gqa_flash_attn_prefill_gqa8_quant_wmma,
+            fn_gqa_flash_attn_prefill_gqa8_quant_splitkv_wmma,
             fn_hc_gated_mean_batch,
             fn_swiglu_mul_batch,
             fn_add_gated_residual_batch,

@@ -674,21 +674,60 @@ impl Qwen4Model {
                 hd,
                 scale,
             )?,
-            mode => self.ops.gqa_causal_attn_batch_quant_f32(
-                &self.stream,
-                q,
-                &self.kv_cache.k_caches[pool_idx],
-                &self.kv_cache.k_scales[pool_idx],
-                &self.kv_cache.v_caches[pool_idx],
-                &self.kv_cache.v_scales[pool_idx],
-                out,
-                base_pos,
-                batch,
-                nqh,
-                nkvh,
-                mode,
-                scale,
-            )?,
+            mode => {
+                // 长上下文小增量 Prefill（如 B=1..256 @ base_pos>=2K）单块 Grid 仅 2..64 个 block，
+                // 无法打满 8060S 的 40 CUs；自动切 Split-KV 并行打满 128..192 blocks！
+                let num_splits = if base_pos >= 2048
+                    && (1..=256).contains(&batch)
+                    && hd == 256
+                    && nqh == nkvh * 8
+                {
+                    let base_blocks = nkvh * batch.div_ceil(8);
+                    let target = 160u32.div_ceil(base_blocks);
+                    let max_by_buf = (weights::SPLITKV_PREFILL_MAX_TOKEN_SPLITS / batch).min(64);
+                    let max_by_kv = (base_pos + batch) / 512;
+                    target.min(max_by_buf).min(max_by_kv)
+                } else {
+                    1
+                };
+                if num_splits >= 2 {
+                    self.ops.gqa_causal_attn_batch_quant_splitkv_f32(
+                        &self.stream,
+                        q,
+                        &self.kv_cache.k_caches[pool_idx],
+                        &self.kv_cache.k_scales[pool_idx],
+                        &self.kv_cache.v_caches[pool_idx],
+                        &self.kv_cache.v_scales[pool_idx],
+                        &self.prefill_scratch.splitkv_prefill_o,
+                        &self.prefill_scratch.splitkv_prefill_m,
+                        &self.prefill_scratch.splitkv_prefill_l,
+                        out,
+                        base_pos,
+                        batch,
+                        nqh,
+                        nkvh,
+                        num_splits,
+                        mode,
+                        scale,
+                    )?;
+                } else {
+                    self.ops.gqa_causal_attn_batch_quant_f32(
+                        &self.stream,
+                        q,
+                        &self.kv_cache.k_caches[pool_idx],
+                        &self.kv_cache.k_scales[pool_idx],
+                        &self.kv_cache.v_caches[pool_idx],
+                        &self.kv_cache.v_scales[pool_idx],
+                        out,
+                        base_pos,
+                        batch,
+                        nqh,
+                        nkvh,
+                        mode,
+                        scale,
+                    )?;
+                }
+            }
         }
         Ok(())
     }

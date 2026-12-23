@@ -8,7 +8,7 @@
 mod chatml;
 mod checkpoint;
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,8 +24,9 @@ pub use checkpoint::CheckpointPool;
 pub const DEFAULT_MAX_IMAGE_PIXELS: usize = 512 * 512;
 const DEFAULT_MAX_CHECKPOINTS: usize = 16;
 const DEFAULT_MAX_CHECKPOINT_BYTES: usize = 4 * 1024 * 1024 * 1024; // 4 GB（128 GB UMA 中占比 ~3%，容纳多个 80K 长会话不互相驱逐）
-const MAX_ASSISTANT_TOKEN_CACHE: usize = 64;
-const MAX_VISION_ENCODE_CACHE: usize = 8;
+const MAX_ASSISTANT_TOKEN_CACHE: usize = 512;
+const MAX_VISION_ENCODE_CACHE: usize = 256;
+const MAX_VISION_UNPAIRABLE_CACHE: usize = 512;
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
@@ -266,9 +267,11 @@ pub struct ChatSession {
     cached_tokens: Vec<u32>,
     /// 当前驻留在 GPU 状态中的多模态步进键序列（含图片前缀的精确复用，`cached_mm_keys.len() == model.seq_pos`）。
     cached_mm_keys: Vec<u64>,
-    /// ViT 编码结果 LRU 缓存（按图片内容哈希键控，多轮带图对话免重复 27 层 ViT 编码）。
+    /// ViT 编码结果真 LRU 缓存（按图片内容哈希键控，多轮带图对话免重复 27 层 ViT 编码）。
     vision_encode_cache: VecDeque<(u64, Arc<EncodedImage>)>,
-    /// 多会话混合状态内存快照池（约 2 GB 上限）。
+    /// 记录已确认分辨率不匹配、无法配对为双帧视频的相邻图片对哈希，避免后续轮次重复 base64 解码。
+    vision_unpairable_pairs: HashSet<u64>,
+    /// 多会话混合状态内存快照池（4 GB 上限）。
     pub checkpoints: CheckpointPool,
     /// 历史助手回复原文 → 精确 token IDs 缓存，防止多轮重分词 BPE 漂移。
     assistant_token_cache: VecDeque<(String, Vec<u32>)>,
@@ -283,6 +286,7 @@ impl ChatSession {
             cached_tokens: Vec::new(),
             cached_mm_keys: Vec::new(),
             vision_encode_cache: VecDeque::with_capacity(MAX_VISION_ENCODE_CACHE),
+            vision_unpairable_pairs: HashSet::new(),
             checkpoints: CheckpointPool::new(DEFAULT_MAX_CHECKPOINTS, DEFAULT_MAX_CHECKPOINT_BYTES),
             assistant_token_cache: VecDeque::with_capacity(MAX_ASSISTANT_TOKEN_CACHE),
         }
@@ -297,6 +301,24 @@ impl ChatSession {
 
     pub fn cached_len(&self) -> usize {
         self.cached_tokens.len().max(self.cached_mm_keys.len())
+    }
+
+    fn get_cached_vision(&mut self, hash: u64) -> Option<Arc<EncodedImage>> {
+        let pos = self.vision_encode_cache.iter().rposition(|(h, _)| *h == hash)?;
+        let entry = self.vision_encode_cache.remove(pos)?;
+        let arc = Arc::clone(&entry.1);
+        self.vision_encode_cache.push_back(entry);
+        Some(arc)
+    }
+
+    fn put_cached_vision(&mut self, hash: u64, enc: Arc<EncodedImage>) {
+        if let Some(pos) = self.vision_encode_cache.iter().rposition(|(h, _)| *h == hash) {
+            self.vision_encode_cache.remove(pos);
+        }
+        while self.vision_encode_cache.len() >= MAX_VISION_ENCODE_CACHE {
+            self.vision_encode_cache.pop_front();
+        }
+        self.vision_encode_cache.push_back((hash, enc));
     }
 
     fn snapshot_live_state_if_worthwhile(&mut self) {
@@ -645,11 +667,26 @@ impl ChatSession {
                     let pair_hash = fnv1a_64(url0.as_bytes())
                         ^ fnv1a_64(url1.as_bytes()).rotate_left(17)
                         ^ 0x9E37_79B9_7F4A_7C15;
-                    if let Some((_, cached)) =
-                        self.vision_encode_cache.iter().rev().find(|(h, _)| *h == pair_hash)
-                    {
+                    if let Some(cached) = self.get_cached_vision(pair_hash) {
                         fi += 2;
-                        (pair_hash, Arc::clone(cached))
+                        (pair_hash, cached)
+                    } else if self.vision_unpairable_pairs.contains(&pair_hash) {
+                        let h0 = fnv1a_64(url0.as_bytes());
+                        let e = if let Some(cached) = self.get_cached_vision(h0) {
+                            cached
+                        } else {
+                            let f0 = RgbImage::load_from_url_or_path(url0, DEFAULT_MAX_IMAGE_PIXELS)?;
+                            let e = Arc::new(self.model.vision.as_mut().unwrap().encode_image(
+                                &self.model.rt,
+                                &self.model.stream,
+                                &self.model.ops,
+                                &f0,
+                            )?);
+                            self.put_cached_vision(h0, Arc::clone(&e));
+                            e
+                        };
+                        fi += 1;
+                        (h0, e)
                     } else {
                         let f0 = RgbImage::load_from_url_or_path(url0, DEFAULT_MAX_IMAGE_PIXELS)?;
                         let f1 = RgbImage::load_from_url_or_path(url1, DEFAULT_MAX_IMAGE_PIXELS)?;
@@ -661,18 +698,17 @@ impl ChatSession {
                                 &f0,
                                 &f1,
                             )?);
-                            if self.vision_encode_cache.len() >= MAX_VISION_ENCODE_CACHE {
-                                self.vision_encode_cache.pop_front();
-                            }
-                            self.vision_encode_cache.push_back((pair_hash, Arc::clone(&e)));
+                            self.put_cached_vision(pair_hash, Arc::clone(&e));
                             fi += 2;
                             (pair_hash, e)
                         } else {
+                            if self.vision_unpairable_pairs.len() >= MAX_VISION_UNPAIRABLE_CACHE {
+                                self.vision_unpairable_pairs.clear();
+                            }
+                            self.vision_unpairable_pairs.insert(pair_hash);
                             let h0 = fnv1a_64(url0.as_bytes());
-                            let e = if let Some((_, cached)) =
-                                self.vision_encode_cache.iter().rev().find(|(h, _)| *h == h0)
-                            {
-                                Arc::clone(cached)
+                            let e = if let Some(cached) = self.get_cached_vision(h0) {
+                                cached
                             } else {
                                 let e = Arc::new(self.model.vision.as_mut().unwrap().encode_image(
                                     &self.model.rt,
@@ -680,10 +716,7 @@ impl ChatSession {
                                     &self.model.ops,
                                     &f0,
                                 )?);
-                                if self.vision_encode_cache.len() >= MAX_VISION_ENCODE_CACHE {
-                                    self.vision_encode_cache.pop_front();
-                                }
-                                self.vision_encode_cache.push_back((h0, Arc::clone(&e)));
+                                self.put_cached_vision(h0, Arc::clone(&e));
                                 e
                             };
                             fi += 1;
@@ -692,10 +725,8 @@ impl ChatSession {
                     }
                 } else {
                     let h0 = fnv1a_64(url0.as_bytes());
-                    let e = if let Some((_, cached)) =
-                        self.vision_encode_cache.iter().rev().find(|(h, _)| *h == h0)
-                    {
-                        Arc::clone(cached)
+                    let e = if let Some(cached) = self.get_cached_vision(h0) {
+                        cached
                     } else {
                         let f0 = RgbImage::load_from_url_or_path(url0, DEFAULT_MAX_IMAGE_PIXELS)?;
                         let e = Arc::new(self.model.vision.as_mut().unwrap().encode_image(
@@ -704,10 +735,7 @@ impl ChatSession {
                             &self.model.ops,
                             &f0,
                         )?);
-                        if self.vision_encode_cache.len() >= MAX_VISION_ENCODE_CACHE {
-                            self.vision_encode_cache.pop_front();
-                        }
-                        self.vision_encode_cache.push_back((h0, Arc::clone(&e)));
+                        self.put_cached_vision(h0, Arc::clone(&e));
                         e
                     };
                     fi += 1;

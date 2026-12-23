@@ -1374,6 +1374,99 @@ impl Qwen4Kernels {
         }
     }
 
+    /// 长上下文小增量 Prefill 的 Split-KV 并行量化 WMMA FlashAttention-2（Stage 1 + Stage 2 LSE Reduce）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn gqa_causal_attn_batch_quant_splitkv_f32(
+        &self,
+        stream: &HipStream,
+        q: &DeviceBuffer,
+        k_data: &DeviceBuffer,
+        k_scales: &DeviceBuffer,
+        v_data: &DeviceBuffer,
+        v_scales: &DeviceBuffer,
+        partial_o: &DeviceBuffer,
+        partial_m: &DeviceBuffer,
+        partial_l: &DeviceBuffer,
+        out: &DeviceBuffer,
+        base_pos: u32,
+        batch: u32,
+        num_q_heads: u32,
+        num_kv_heads: u32,
+        num_splits: u32,
+        quant_mode: crate::KvQuantMode,
+        attn_scale: f32,
+    ) -> Result<()> {
+        assert!(num_kv_heads > 0 && num_q_heads == num_kv_heads * 8);
+        assert!((2..=128).contains(&num_splits));
+        let qm = quant_mode.quant_code();
+        assert!(qm == 1 || qm == 2);
+        if batch == 0 {
+            return Ok(());
+        }
+        let mut qp = q.as_ptr();
+        let mut kd = k_data.as_ptr();
+        let mut ks = k_scales.as_ptr();
+        let mut vd = v_data.as_ptr();
+        let mut vs = v_scales.as_ptr();
+        let mut pop = partial_o.as_ptr();
+        let mut pmp = partial_m.as_ptr();
+        let mut plp = partial_l.as_ptr();
+        let mut bp = base_pos;
+        let mut bb = batch;
+        let mut nqh = num_q_heads;
+        let mut nkvh = num_kv_heads;
+        let mut ns = num_splits;
+        let mut mode = qm;
+        let mut sc = attn_scale;
+        let mut params1 = [
+            &mut qp as *mut _ as *mut c_void,
+            &mut kd as *mut _ as *mut c_void,
+            &mut ks as *mut _ as *mut c_void,
+            &mut vd as *mut _ as *mut c_void,
+            &mut vs as *mut _ as *mut c_void,
+            &mut pop as *mut _ as *mut c_void,
+            &mut pmp as *mut _ as *mut c_void,
+            &mut plp as *mut _ as *mut c_void,
+            &mut bp as *mut _ as *mut c_void,
+            &mut bb as *mut _ as *mut c_void,
+            &mut nqh as *mut _ as *mut c_void,
+            &mut nkvh as *mut _ as *mut c_void,
+            &mut ns as *mut _ as *mut c_void,
+            &mut mode as *mut _ as *mut c_void,
+            &mut sc as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_gqa_flash_attn_prefill_gqa8_quant_splitkv_wmma.launch(
+                [num_kv_heads, batch.div_ceil(8), num_splits],
+                [256, 1, 1],
+                0,
+                stream,
+                &mut params1,
+            )?;
+        }
+
+        let mut op = out.as_ptr();
+        let mut apply_wht: u32 = if qm == 2 { 1 } else { 0 };
+        let mut params2 = [
+            &mut pop as *mut _ as *mut c_void,
+            &mut pmp as *mut _ as *mut c_void,
+            &mut plp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut nqh as *mut _ as *mut c_void,
+            &mut ns as *mut _ as *mut c_void,
+            &mut apply_wht as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_gqa_flash_decode_reduce.launch(
+                [num_q_heads, batch, 1],
+                [256, 1, 1],
+                0,
+                stream,
+                &mut params2,
+            )
+        }
+    }
+
     pub fn deltanet_decay_beta_batch_f32(
         &self,
         stream: &HipStream,
