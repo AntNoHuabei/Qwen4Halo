@@ -109,15 +109,7 @@ impl Qwen4Model {
             tc.rope_parameters.mrope_section[2] as u32,
             theta,
         )?;
-        self.ops.kv_cache_append_posptr_f32(
-            &self.stream,
-            &self.full_k,
-            &self.full_v,
-            &mtp.k_cache,
-            &mtp.v_cache,
-            &self.pos_dev,
-            nkvh * hd,
-        )?;
+        self.append_kv_mtp(mtp, &self.full_k, &self.full_v, Some(&self.pos_dev), 0, 1)?;
 
         if kv_only {
             return Ok(());
@@ -158,23 +150,7 @@ impl Qwen4Model {
             tc.rope_parameters.mrope_section[2] as u32,
             theta,
         )?;
-        self.ops.gqa_flash_decode_f32(
-            &self.stream,
-            &self.full_q,
-            &mtp.k_cache,
-            &mtp.v_cache,
-            &self.full_attn_out,
-            &self.flash_partial_o,
-            &self.flash_partial_m,
-            &self.flash_partial_l,
-            Some(&self.pos_dev),
-            0,
-            1,
-            nqh,
-            nkvh,
-            super::FLASH_DECODE_SPLITS,
-            1.0 / (hd as f32).sqrt(),
-        )?;
+        self.flash_decode_mtp(mtp, &self.full_q, &self.full_attn_out, &self.pos_dev)?;
         self.ops.mul_sigmoid_inplace_f32(
             &self.stream,
             &self.full_attn_out,
@@ -280,6 +256,14 @@ impl Qwen4Model {
             &self.argmax_out_dev,
             tc.vocab_size as u32,
         )?;
+        self.ops.topk_candidates_f32(
+            &self.stream,
+            &self.logits_dev,
+            &self.topk_idx_dev,
+            &self.topk_val_dev,
+            1,
+            tc.vocab_size as u32,
+        )?;
         Ok(())
     }
 
@@ -344,6 +328,76 @@ impl Qwen4Model {
         let mut logits = vec![0.0f32; self.config.text_config.vocab_size];
         self.logits_dev.copy_to_slice(&mut logits)?;
         Ok(Some(logits))
+    }
+
+    /// 复用同一个 `mtp_graph` 仅拷回 512 对 GPU Top-K 候选（4 KB），供 `temperature > 0` 极速采样。
+    pub fn mtp_draft_topk(
+        &mut self,
+        next_token_id: u32,
+        mtp_pos: usize,
+    ) -> Result<Option<Vec<(u32, f32)>>> {
+        if self.mtp.is_none() {
+            return Ok(None);
+        }
+        self.token_id_dev.copy_from_slice(&[next_token_id])?;
+        self.pos_dev.copy_from_slice(&[mtp_pos as i32])?;
+
+        if self.mtp.as_ref().unwrap().mtp_graph.is_none() {
+            self.stream.synchronize()?;
+            self.stream.begin_capture()?;
+            self.enqueue_mtp_kernels(false, false)?;
+            let g = self.stream.end_capture()?;
+            self.mtp.as_mut().unwrap().mtp_graph = Some(g);
+        }
+
+        self.mtp
+            .as_ref()
+            .unwrap()
+            .mtp_graph
+            .as_ref()
+            .unwrap()
+            .launch(&self.stream)?;
+        self.stream.synchronize()?;
+        self.mtp.as_mut().unwrap().seq_pos = mtp_pos + 1;
+
+        Ok(Some(self.read_topk_rows(1)?.pop().unwrap()))
+    }
+
+    /// 级联第 2 步 MTP 草稿（`K=2`），复用了 `mtp_chain_graph` 并仅拷回 Top-512 候选（4 KB）。
+    pub fn mtp_draft_topk_chained(
+        &mut self,
+        prev_draft: u32,
+        mtp_pos: usize,
+    ) -> Result<Option<Vec<(u32, f32)>>> {
+        if self.mtp.is_none() {
+            return Ok(None);
+        }
+        {
+            let mtp = self.mtp.as_ref().unwrap();
+            mtp.mtp_chain_in.copy_from_device(&mtp.mtp_streams)?;
+        }
+        self.token_id_dev.copy_from_slice(&[prev_draft])?;
+        self.pos_dev.copy_from_slice(&[mtp_pos as i32])?;
+
+        if self.mtp.as_ref().unwrap().mtp_chain_graph.is_none() {
+            self.stream.synchronize()?;
+            self.stream.begin_capture()?;
+            self.enqueue_mtp_kernels(false, true)?;
+            let g = self.stream.end_capture()?;
+            self.mtp.as_mut().unwrap().mtp_chain_graph = Some(g);
+        }
+
+        self.mtp
+            .as_ref()
+            .unwrap()
+            .mtp_chain_graph
+            .as_ref()
+            .unwrap()
+            .launch(&self.stream)?;
+        self.stream.synchronize()?;
+        self.mtp.as_mut().unwrap().seq_pos = mtp_pos + 1;
+
+        Ok(Some(self.read_topk_rows(1)?.pop().unwrap()))
     }
 
     /// Chained 2nd-step MTP draft: feeds the previous MTP step's 4-stream output (`mtp.mtp_streams`)
@@ -844,31 +898,21 @@ impl Qwen4Model {
                         theta,
                     )?;
 
-                    self.ops.kv_cache_append2_posptr_f32(
-                        &self.stream,
+                    self.append_kv_layer(
+                        *pool_idx,
                         &self.full_k2,
                         &self.full_v2,
-                        &self.kv_cache.k_caches[*pool_idx],
-                        &self.kv_cache.v_caches[*pool_idx],
-                        &self.pos2_dev,
-                        nkvh * hd,
-                    )?;
-                    self.ops.gqa_flash_decode_f32(
-                        &self.stream,
-                        &self.full_q2,
-                        &self.kv_cache.k_caches[*pool_idx],
-                        &self.kv_cache.v_caches[*pool_idx],
-                        &self.full_attn_out2,
-                        &self.flash_partial_o,
-                        &self.flash_partial_m,
-                        &self.flash_partial_l,
                         Some(&self.pos2_dev),
                         0,
                         2,
-                        nqh,
-                        nkvh,
-                        super::FLASH_DECODE_SPLITS,
-                        1.0 / (hd as f32).sqrt(),
+                    )?;
+                    self.flash_decode_layer(
+                        *pool_idx,
+                        &self.full_q2,
+                        &self.full_attn_out2,
+                        Some(&self.pos2_dev),
+                        0,
+                        2,
                     )?;
                     self.ops.mul_sigmoid_inplace_f32(
                         &self.stream,
@@ -966,6 +1010,14 @@ impl Qwen4Model {
             &self.argmax2_out_dev,
             tc.vocab_size as u32,
         )?;
+        self.ops.topk_candidates_f32(
+            &self.stream,
+            &self.logits2_dev,
+            &self.topk_idx_dev,
+            &self.topk_val_dev,
+            2,
+            tc.vocab_size as u32,
+        )?;
         Ok(())
     }
 
@@ -1040,6 +1092,45 @@ impl Qwen4Model {
         self.logits2_dev.copy_to_slice(&mut both)?;
         let logits1 = both.split_off(vocab);
         Ok((both, logits1))
+    }
+
+    /// 复用同一个 Batch-2 `verify2_graph`，仅拷回 2×512 对 GPU Top-K 候选（8 KB），消除 2 MB 拷回与 CPU 排序。
+    #[allow(clippy::type_complexity)]
+    pub fn forward_verify2_topk(
+        &mut self,
+        tok0: u32,
+        draft: u32,
+    ) -> Result<(Vec<(u32, f32)>, Vec<(u32, f32)>)> {
+        let heads_per_ngram = self.config.text_config.heads_per_ngram;
+        let mut has_ple_layer: Option<usize> = None;
+        for (li, layer) in self.layers.iter_mut().enumerate() {
+            if let Some(ref mut ple) = layer.ple {
+                let ple_vec2 = ple.lookup_embedding2_f32(tok0, draft, heads_per_ngram);
+                self.ple_embed2.copy_from_slice(&ple_vec2)?;
+                has_ple_layer = Some(li);
+                break;
+            }
+        }
+        self.token_ids2_dev.copy_from_slice(&[tok0, draft])?;
+        let p = self.seq_pos as i32;
+        let rp = p + self.rope_pos_delta;
+        self.pos2_dev.copy_from_slice(&[p, p + 1])?;
+        self.rope_pos2_dev.copy_from_slice(&[rp, rp + 1])?;
+
+        if self.verify2_graph.is_none() {
+            self.stream.synchronize()?;
+            self.stream.begin_capture()?;
+            self.enqueue_verify2_kernels(has_ple_layer)?;
+            self.verify2_graph = Some(self.stream.end_capture()?);
+        }
+
+        self.verify2_graph.as_ref().unwrap().launch(&self.stream)?;
+        self.stream.synchronize()?;
+
+        let mut rows = self.read_topk_rows(2)?;
+        let r1 = rows.pop().unwrap();
+        let r0 = rows.pop().unwrap();
+        Ok((r0, r1))
     }
 
     /// Commit or rollback states after `forward_verify2_greedy(tok0, draft)`.
@@ -1223,28 +1314,21 @@ impl Qwen4Model {
                         tc.rope_parameters.mrope_section[2] as u32,
                         theta,
                     )?;
-                    self.ops.kv_cache_append3_posptr_f32(
-                        &self.stream, &ps.full_k, &ps.full_v,
-                        &self.kv_cache.k_caches[*pool_idx],
-                        &self.kv_cache.v_caches[*pool_idx],
-                        &self.pos3_dev, nkvh * hd,
-                    )?;
-                    self.ops.gqa_flash_decode_f32(
-                        &self.stream,
-                        &ps.full_q,
-                        &self.kv_cache.k_caches[*pool_idx],
-                        &self.kv_cache.v_caches[*pool_idx],
-                        &ps.full_attn_out,
-                        &self.flash_partial_o,
-                        &self.flash_partial_m,
-                        &self.flash_partial_l,
+                    self.append_kv_layer(
+                        *pool_idx,
+                        &ps.full_k,
+                        &ps.full_v,
                         Some(&self.pos3_dev),
                         0,
                         3,
-                        nqh,
-                        nkvh,
-                        super::FLASH_DECODE_SPLITS,
-                        1.0 / (hd as f32).sqrt(),
+                    )?;
+                    self.flash_decode_layer(
+                        *pool_idx,
+                        &ps.full_q,
+                        &ps.full_attn_out,
+                        Some(&self.pos3_dev),
+                        0,
+                        3,
                     )?;
                     self.ops.mul_sigmoid_inplace_f32(
                         &self.stream, &ps.full_attn_out, &ps.full_gate, batch * nqh * hd,
@@ -1315,6 +1399,14 @@ impl Qwen4Model {
         self.ops.argmax3_f32(
             &self.stream, &self.logits3_dev, &self.argmax3_out_dev, tc.vocab_size as u32,
         )?;
+        self.ops.topk_candidates_f32(
+            &self.stream,
+            &self.logits3_dev,
+            &self.topk_idx_dev,
+            &self.topk_val_dev,
+            3,
+            tc.vocab_size as u32,
+        )?;
         Ok(())
     }
 
@@ -1350,6 +1442,47 @@ impl Qwen4Model {
         let mut out = [0u32; 3];
         self.argmax3_out_dev.copy_to_slice(&mut out)?;
         Ok((out[0], out[1], out[2]))
+    }
+
+    /// 复用同一个 Batch-3 `verify3_graph`，返回 3 组 GPU Top-512 候选（12 KB），供 `temperature > 0` 自适应 `K=2` 拒绝采样。
+    #[allow(clippy::type_complexity)]
+    pub fn forward_verify3_topk(
+        &mut self,
+        tok0: u32,
+        d1: u32,
+        d2: u32,
+    ) -> Result<(Vec<(u32, f32)>, Vec<(u32, f32)>, Vec<(u32, f32)>)> {
+        let heads_per_ngram = self.config.text_config.heads_per_ngram;
+        let mut has_ple_layer: Option<usize> = None;
+        for (li, layer) in self.layers.iter_mut().enumerate() {
+            if let Some(ref mut ple) = layer.ple {
+                let ple_vec3 = ple.lookup_embedding3_f32(tok0, d1, d2, heads_per_ngram);
+                self.prefill_scratch.ple_embed.copy_from_slice(&ple_vec3)?;
+                has_ple_layer = Some(li);
+                break;
+            }
+        }
+        self.prefill_scratch.token_ids.copy_from_slice(&[tok0, d1, d2])?;
+        let p = self.seq_pos as i32;
+        let rp = p + self.rope_pos_delta;
+        self.pos3_dev.copy_from_slice(&[p, p + 1, p + 2])?;
+        self.prefill_scratch.pos_t.copy_from_slice(&[rp, rp + 1, rp + 2])?;
+
+        if self.verify3_graph.is_none() {
+            self.stream.synchronize()?;
+            self.stream.begin_capture()?;
+            self.enqueue_verify3_kernels(has_ple_layer)?;
+            self.verify3_graph = Some(self.stream.end_capture()?);
+        }
+
+        self.verify3_graph.as_ref().unwrap().launch(&self.stream)?;
+        self.stream.synchronize()?;
+
+        let mut rows = self.read_topk_rows(3)?;
+        let r2 = rows.pop().unwrap();
+        let r1 = rows.pop().unwrap();
+        let r0 = rows.pop().unwrap();
+        Ok((r0, r1, r2))
     }
 
     /// Commit or 2-level rollback after `forward_verify3_greedy(tok0, d1, d2)`.

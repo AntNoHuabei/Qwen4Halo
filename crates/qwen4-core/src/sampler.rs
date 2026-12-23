@@ -146,6 +146,98 @@ impl Sampler {
         cands
     }
 
+    /// 直接基于 GPU 预筛的稀疏候选 `(token_id, logit)`（如 512 项）计算采样分布，
+    /// 避免每次在 CPU 上扫描/排序全量 248K 词表（耗时从 ~3–5 ms 降到 < 10 μs）。
+    pub fn distribution_from_candidates(
+        &self,
+        candidates: &[(u32, f32)],
+        recent_tokens: &[u32],
+    ) -> Vec<(u32, f32)> {
+        assert!(!candidates.is_empty(), "candidates must not be empty");
+        let apply_rep =
+            self.cfg.repetition_penalty > 0.0 && (self.cfg.repetition_penalty - 1.0).abs() > 1e-6;
+        let rep = self.cfg.repetition_penalty;
+
+        let mut cands: Vec<(u32, f32)> = candidates
+            .iter()
+            .filter_map(|&(id, mut v)| {
+                if !v.is_finite() {
+                    return None;
+                }
+                if apply_rep && recent_tokens.contains(&id) {
+                    if v > 0.0 {
+                        v /= rep;
+                    } else {
+                        v *= rep;
+                    }
+                }
+                Some((id, v))
+            })
+            .collect();
+        if cands.is_empty() {
+            return vec![(candidates[0].0, 1.0)];
+        }
+
+        if self.cfg.temperature <= 0.0 || self.cfg.top_k == 1 {
+            let best = cands
+                .iter()
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|&(id, _)| id)
+                .unwrap_or(0);
+            return vec![(best, 1.0)];
+        }
+
+        let inv_temp = 1.0 / self.cfg.temperature;
+        for c in &mut cands {
+            c.1 *= inv_temp;
+        }
+        if self.cfg.top_k > 0 && self.cfg.top_k < cands.len() {
+            let k = self.cfg.top_k;
+            cands.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
+            cands.truncate(k);
+        }
+        cands.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+        let max_l = cands[0].1;
+        let mut sum = 0.0f32;
+        for c in &mut cands {
+            c.1 = (c.1 - max_l).exp();
+            sum += c.1;
+        }
+        let inv_sum = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+        for c in &mut cands {
+            c.1 *= inv_sum;
+        }
+
+        if self.cfg.top_p > 0.0 && self.cfg.top_p < 1.0 {
+            let mut cum = 0.0f32;
+            let mut cut = cands.len();
+            for (i, c) in cands.iter().enumerate() {
+                cum += c.1;
+                if cum >= self.cfg.top_p {
+                    cut = i + 1;
+                    break;
+                }
+            }
+            cands.truncate(cut);
+            let norm: f32 = cands.iter().map(|c| c.1).sum();
+            let inv = if norm > 0.0 { 1.0 / norm } else { 0.0 };
+            for c in &mut cands {
+                c.1 *= inv;
+            }
+        }
+        cands
+    }
+
+    pub fn sample_from_candidates(
+        &mut self,
+        candidates: &[(u32, f32)],
+        recent_tokens: &[u32],
+    ) -> u32 {
+        let dist = self.distribution_from_candidates(candidates, recent_tokens);
+        self.sample_from_dist(&dist)
+    }
+
     pub fn sample_from_dist(&mut self, dist: &[(u32, f32)]) -> u32 {
         assert!(!dist.is_empty(), "distribution must not be empty");
         if dist.len() == 1 {

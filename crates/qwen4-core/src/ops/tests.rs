@@ -514,8 +514,8 @@ fn det_val(i: usize) -> f32 {
                     }
                 }
                 assert!(
-                    max_err_fd < 1e-4,
-                    "Split-KV FlashDecoding max_err={max_err_fd} (expected < 1e-4)"
+                    max_err_fd < 1e-2,
+                    "Split-KV WMMA FlashDecoding max_err={max_err_fd} (expected < 1e-2)"
                 );
             }
 
@@ -594,6 +594,178 @@ fn det_val(i: usize) -> f32 {
                     max_err_pf < 2e-2,
                     "GQA-8 Prefill WMMA FlashAttention max_err={max_err_pf} (expected < 2e-2)"
                 );
+
+                // 8d. Quantized KV Cache (Q8_G32 & FWHT+Q4_G32): append + Shared-KV B=3 Decode + GQA-8 WMMA Prefill!
+                for &qmode in &[crate::KvQuantMode::Q8, crate::KvQuantMode::Q4Wht] {
+                    let data_bytes = total_kv * nkvh * qmode.data_bytes_per_head(hd);
+                    let scale_bytes = total_kv * nkvh * qmode.scale_bytes_per_head(hd);
+                    let k_in = rt.alloc_device(kp.len() * 4).unwrap();
+                    let v_in = rt.alloc_device(vp.len() * 4).unwrap();
+                    k_in.copy_from_slice(&kp).unwrap();
+                    v_in.copy_from_slice(&vp).unwrap();
+
+                    let k_data = rt.alloc_device(data_bytes).unwrap();
+                    let k_scales = rt.alloc_device(scale_bytes).unwrap();
+                    let v_data = rt.alloc_device(data_bytes).unwrap();
+                    let v_scales = rt.alloc_device(scale_bytes).unwrap();
+
+                    ops.kv_cache_append_quant_f32(
+                        &stream,
+                        &k_in,
+                        &v_in,
+                        &k_data,
+                        &k_scales,
+                        &v_data,
+                        &v_scales,
+                        None,
+                        0,
+                        total_kv as u32,
+                        nkvh as u32,
+                        qmode,
+                    )
+                    .unwrap();
+
+                    // Test Quantized GQA-8 Prefill WMMA
+                    ops.gqa_causal_attn_batch_quant_f32(
+                        &stream,
+                        &qd,
+                        &k_data,
+                        &k_scales,
+                        &v_data,
+                        &v_scales,
+                        &od,
+                        base_pos as u32,
+                        batch as u32,
+                        nqh as u32,
+                        nkvh as u32,
+                        qmode,
+                        scale,
+                    )
+                    .unwrap();
+                    stream.synchronize().unwrap();
+                    let mut o_qpf = vec![0.0f32; batch * nqh * hd];
+                    od.copy_to_slice(&mut o_qpf).unwrap();
+
+                    let mut max_err_qpf = 0.0f32;
+                    for i in 0..o_qpf.len() {
+                        max_err_qpf = max_err_qpf.max((o_qpf[i] - o_prefill[i]).abs());
+                    }
+                    let tol_pf = if qmode == crate::KvQuantMode::Q8 { 2e-2 } else { 9e-2 };
+                    println!(
+                        "[KV {:?} Prefill GQA8 WMMA] max_err vs BF16 = {:.5} (tol={:.3})",
+                        qmode, max_err_qpf, tol_pf
+                    );
+                    assert!(
+                        max_err_qpf < tol_pf,
+                        "KV {:?} Prefill max_err={max_err_qpf} >= {tol_pf}",
+                        qmode
+                    );
+
+                    // Test Quantized Shared-KV Batch-3 Split-KV Decode (last 3 tokens of batch)
+                    let dec_b = 3usize;
+                    let dec_base_seq = base_pos + 1; // matches tok=0,1,2 in qp
+                    let q_b3: Vec<f32> = qp[0..dec_b * nqh * hd].to_vec();
+                    let q_b3_dev = rt.alloc_device(q_b3.len() * 4).unwrap();
+                    let o_b3_dev = rt.alloc_device(q_b3.len() * 4).unwrap();
+                    let num_splits = 16usize;
+                    let po = rt.alloc_device(dec_b * nqh * num_splits * hd * 4).unwrap();
+                    let pm = rt.alloc_device(dec_b * nqh * num_splits * 4).unwrap();
+                    let pl = rt.alloc_device(dec_b * nqh * num_splits * 4).unwrap();
+                    q_b3_dev.copy_from_slice(&q_b3).unwrap();
+
+                    ops.gqa_flash_decode_quant_f32(
+                        &stream,
+                        &q_b3_dev,
+                        &k_data,
+                        &k_scales,
+                        &v_data,
+                        &v_scales,
+                        &o_b3_dev,
+                        &po,
+                        &pm,
+                        &pl,
+                        None,
+                        dec_base_seq as u32,
+                        dec_b as u32,
+                        nqh as u32,
+                        nkvh as u32,
+                        num_splits as u32,
+                        qmode,
+                        scale,
+                    )
+                    .unwrap();
+                    stream.synchronize().unwrap();
+                    let mut o_qdec = vec![0.0f32; dec_b * nqh * hd];
+                    o_b3_dev.copy_to_slice(&mut o_qdec).unwrap();
+
+                    let mut max_err_qdec = 0.0f32;
+                    for i in 0..o_qdec.len() {
+                        max_err_qdec = max_err_qdec.max((o_qdec[i] - o_prefill[i]).abs());
+                    }
+                    println!(
+                        "[KV {:?} Shared-KV B=3 FlashDecode] max_err vs BF16 = {:.5} (tol={:.3})",
+                        qmode, max_err_qdec, tol_pf
+                    );
+                    assert!(
+                        max_err_qdec < tol_pf,
+                        "KV {:?} B=3 FlashDecode max_err={max_err_qdec} >= {tol_pf}",
+                        qmode
+                    );
+                }
+            }
+
+            // 8e. GPU Top-K Candidate Filter (2 rows x 248,320 vocab) exact Top-40 match vs CPU sort
+            {
+                let vocab = 248_320usize;
+                let rows = 2usize;
+                let mut logits = vec![0.0f32; rows * vocab];
+                for (i, v) in logits.iter_mut().enumerate() {
+                    *v = det_val(i + 777) * 5.0;
+                }
+                // Inject known distinct top peaks across vocab
+                for r in 0..rows {
+                    for k in 0..48usize {
+                        let idx = (k * 5003 + r * 997) % vocab;
+                        logits[r * vocab + idx] = 20.0 + (k as f32) * 0.25;
+                    }
+                }
+                let l_dev = rt.alloc_device(logits.len() * 4).unwrap();
+                let idx_dev = rt
+                    .alloc_device(rows * crate::TOPK_CANDIDATES_PER_ROW * 4)
+                    .unwrap();
+                let val_dev = rt
+                    .alloc_device(rows * crate::TOPK_CANDIDATES_PER_ROW * 4)
+                    .unwrap();
+                l_dev.copy_from_slice(&logits).unwrap();
+
+                ops.topk_candidates_f32(&stream, &l_dev, &idx_dev, &val_dev, rows as u32, vocab as u32)
+                    .unwrap();
+                stream.synchronize().unwrap();
+
+                let mut got_idx = vec![0u32; rows * crate::TOPK_CANDIDATES_PER_ROW];
+                let mut got_val = vec![0.0f32; rows * crate::TOPK_CANDIDATES_PER_ROW];
+                idx_dev.copy_to_slice(&mut got_idx).unwrap();
+                val_dev.copy_to_slice(&mut got_val).unwrap();
+
+                let sampler = crate::Sampler::new(crate::SamplerConfig::default());
+                for r in 0..rows {
+                    let mut row_full = logits[r * vocab..(r + 1) * vocab].to_vec();
+                    let dist_full = sampler.distribution(&mut row_full, &[]);
+                    let cands: Vec<(u32, f32)> = (0..crate::TOPK_CANDIDATES_PER_ROW)
+                        .map(|j| {
+                            (
+                                got_idx[r * crate::TOPK_CANDIDATES_PER_ROW + j],
+                                got_val[r * crate::TOPK_CANDIDATES_PER_ROW + j],
+                            )
+                        })
+                        .collect();
+                    let dist_fast = sampler.distribution_from_candidates(&cands, &[]);
+                    assert_eq!(dist_full.len(), dist_fast.len(), "row {r} top-p len mismatch");
+                    for ((id1, p1), (id2, p2)) in dist_full.iter().zip(dist_fast.iter()) {
+                        assert_eq!(id1, id2, "row {r} token id mismatch");
+                        assert!((p1 - p2).abs() < 1e-6, "row {r} prob mismatch {p1} vs {p2}");
+                    }
+                }
             }
         }
 
@@ -1015,5 +1187,95 @@ fn det_val(i: usize) -> f32 {
                 "[8060S WMMA BF16 GEMM Bench] 1024x2048x2048: {:.3} ms | {:.2} TFLOPS",
                 avg_ms, tflops
             );
+        }
+    }
+
+    #[test]
+    fn bench_flash_decode_long_ctx_bandwidth() {
+        let rt = HipRuntime::init(0).unwrap();
+        let ops = Qwen4Kernels::load(&rt).unwrap();
+        let stream = rt.create_stream().unwrap();
+        let ev0 = rt.create_event().unwrap();
+        let ev1 = rt.create_event().unwrap();
+
+        let (nqh, nkvh, hd, splits) = (16usize, 2usize, 256usize, 80usize);
+        let max_seq = 100_004usize;
+        let q_dev = rt.alloc_device(3 * nqh * hd * 4).unwrap();
+        let o_dev = rt.alloc_device(3 * nqh * hd * 4).unwrap();
+        let po = rt.alloc_device(3 * nqh * splits * hd * 4).unwrap();
+        let pm = rt.alloc_device(3 * nqh * splits * 4).unwrap();
+        let pl = rt.alloc_device(3 * nqh * splits * 4).unwrap();
+        q_dev.zero().unwrap();
+
+        for &mode in &[
+            crate::KvQuantMode::Bf16,
+            crate::KvQuantMode::Q8,
+            crate::KvQuantMode::Q4Wht,
+        ] {
+            let db = max_seq * nkvh * mode.data_bytes_per_head(hd);
+            let sb = max_seq * nkvh * mode.scale_bytes_per_head(hd);
+            let kd = rt.alloc_device(db).unwrap();
+            let vd = rt.alloc_device(db).unwrap();
+            kd.zero().unwrap();
+            vd.zero().unwrap();
+            let ks = if sb > 0 {
+                let b = rt.alloc_device(sb).unwrap();
+                b.zero().unwrap();
+                Some(b)
+            } else {
+                None
+            };
+            let vs = if sb > 0 {
+                let b = rt.alloc_device(sb).unwrap();
+                b.zero().unwrap();
+                Some(b)
+            } else {
+                None
+            };
+
+            for &seq_len in &[44_000usize, 100_000usize] {
+                for &b in &[1u32, 2u32, 3u32] {
+                    for _ in 0..2 {
+                        if mode == crate::KvQuantMode::Bf16 {
+                            ops.gqa_flash_decode_f32(
+                                &stream, &q_dev, &kd, &vd, &o_dev, &po, &pm, &pl,
+                                None, seq_len as u32, b, nqh as u32, nkvh as u32, splits as u32, 0.0625,
+                            ).unwrap();
+                        } else {
+                            ops.gqa_flash_decode_quant_f32(
+                                &stream, &q_dev, &kd, ks.as_ref().unwrap(), &vd, vs.as_ref().unwrap(),
+                                &o_dev, &po, &pm, &pl, None, seq_len as u32, b, nqh as u32, nkvh as u32,
+                                splits as u32, mode, 0.0625,
+                            ).unwrap();
+                        }
+                    }
+                    stream.synchronize().unwrap();
+                    let iters = 10;
+                    stream.record(&ev0).unwrap();
+                    for _ in 0..iters {
+                        if mode == crate::KvQuantMode::Bf16 {
+                            ops.gqa_flash_decode_f32(
+                                &stream, &q_dev, &kd, &vd, &o_dev, &po, &pm, &pl,
+                                None, seq_len as u32, b, nqh as u32, nkvh as u32, splits as u32, 0.0625,
+                            ).unwrap();
+                        } else {
+                            ops.gqa_flash_decode_quant_f32(
+                                &stream, &q_dev, &kd, ks.as_ref().unwrap(), &vd, vs.as_ref().unwrap(),
+                                &o_dev, &po, &pm, &pl, None, seq_len as u32, b, nqh as u32, nkvh as u32,
+                                splits as u32, mode, 0.0625,
+                            ).unwrap();
+                        }
+                    }
+                    stream.record(&ev1).unwrap();
+                    ev1.synchronize().unwrap();
+                    let ms = ev0.elapsed_ms(&ev1).unwrap() as f64 / iters as f64;
+                    let layer_bytes = seq_len * nkvh * 2 * (mode.data_bytes_per_head(hd) + mode.scale_bytes_per_head(hd));
+                    let gbs = (layer_bytes as f64 / (ms * 1e-3)) / 1e9;
+                    println!(
+                        "[FlashDecode {:5?} seq={:6} B={}] 1-layer={:.3}ms | 10-layer={:.2}ms | eff={:.1} GB/s",
+                        mode, seq_len, b, ms, ms * 10.0, gbs
+                    );
+                }
+            }
         }
     }

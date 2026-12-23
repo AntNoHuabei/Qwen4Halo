@@ -128,6 +128,7 @@ struct PrefillOutcome {
     checkpoint_restored: bool,
     checkpoint_restore_ms: f64,
     first_greedy_tok: Option<u32>,
+    first_topk_cands: Option<Vec<(u32, f32)>>,
     logits: Vec<f32>,
 }
 
@@ -317,9 +318,10 @@ impl ChatSession {
         let max_gen = params.max_tokens.min(available_ctx);
 
         let mut logits = prefill.logits;
-        let first_tok = match prefill.first_greedy_tok {
-            Some(t) => t,
-            None => sampler.sample(&mut logits, &[]),
+        let first_tok = match (prefill.first_greedy_tok, prefill.first_topk_cands.as_deref()) {
+            (Some(t), _) => t,
+            (None, Some(cands)) => sampler.sample_from_candidates(cands, &[]),
+            (None, None) => sampler.sample(&mut logits, &[]),
         };
 
         let mut emitter = DecodeEmitter::new(&self.tokenizer, params, max_gen, on_chunk);
@@ -342,6 +344,7 @@ impl ChatSession {
                     first_tok,
                     max_gen,
                     max_seq,
+                    params.mtp_steps,
                     &mut sampler,
                     &mut emitter,
                 )?
@@ -487,12 +490,13 @@ impl ChatSession {
         }
 
         let mut first_greedy_tok = None;
-        let mut logits = Vec::new();
+        let mut first_topk_cands = None;
+        let logits = Vec::new();
         if let Some(&last_tok) = prompt_ids.last() {
             if params.temperature <= 0.0 {
                 first_greedy_tok = Some(self.model.forward_token_greedy(last_tok)?);
-            } else if let Some(l) = self.model.forward_token(last_tok, true)? {
-                logits = l;
+            } else {
+                first_topk_cands = Some(self.model.forward_token_topk(last_tok)?);
             }
             self.cached_tokens.push(last_tok);
         }
@@ -503,6 +507,7 @@ impl ChatSession {
             checkpoint_restored,
             checkpoint_restore_ms,
             first_greedy_tok,
+            first_topk_cands,
             logits,
         }))
     }
@@ -727,6 +732,7 @@ impl ChatSession {
             checkpoint_restored: false,
             checkpoint_restore_ms: 0.0,
             first_greedy_tok,
+            first_topk_cands: None,
             logits,
         })
     }
@@ -866,18 +872,26 @@ fn decode_mtp_adaptive<F: FnMut(&str) -> Result<bool>>(
     Ok((mtp_hits, mtp_total, k1_steps, k2_steps))
 }
 
-/// 非零温度无损 1-Layer MTP 推测采样循环（Leviathan et al. 2023 拒绝采样）：
-/// 让 Chatbox 等默认 `temperature > 0` 客户端无损享受 Batch-2 MTP 1.6×–1.9× 加速。
+/// 非零温度无损自适应 1-Layer MTP 推测采样循环（GPU Top-512 预筛 + Leviathan et al. 2023 多步拒绝采样）：
+/// - 全程仅拷回 4~12 KB GPU 候选（零 248K CPU 排序开销）
+/// - 支持 `mtp_steps == 0` 滑动窗口自适应 `K=1 <-> K=2`（Batch-2 / Batch-3 共享 KV 验证），
+///   让 Chatbox 等 `temperature > 0` 客户端无损享受与 Greedy 同级的 2×–2.5× 加速！
+#[allow(clippy::too_many_arguments)]
 fn decode_mtp_stochastic<F: FnMut(&str) -> Result<bool>>(
     model: &mut Qwen4Model,
     cached_tokens: &mut Vec<u32>,
     mut next_tok: u32,
     max_gen: usize,
     max_seq: usize,
+    mtp_steps: usize,
     sampler: &mut Sampler,
     emitter: &mut DecodeEmitter<'_, F>,
 ) -> Result<(usize, usize, usize, usize)> {
-    let (mut mtp_hits, mut mtp_total, mut k1_steps) = (0usize, 0usize, 0usize);
+    let adaptive = mtp_steps == 0;
+    let mut active_k: usize = if mtp_steps >= 2 { 2 } else { 1 };
+    let mut recent_d1: VecDeque<bool> = VecDeque::with_capacity(8);
+    let mut recent_d2: VecDeque<bool> = VecDeque::with_capacity(8);
+    let (mut mtp_hits, mut mtp_total, mut k1_steps, mut k2_steps) = (0usize, 0usize, 0usize, 0usize);
 
     while emitter.generated_ids.len() < max_gen {
         next_tok = emitter.apply_thinking_budget(next_tok);
@@ -889,21 +903,109 @@ fn decode_mtp_stochastic<F: FnMut(&str) -> Result<bool>>(
             break;
         }
 
-        if emitter.generated_ids.len() + 1 == max_gen || model.seq_pos + 2 >= max_seq {
-            let mut logits = model.forward_token(next_tok, true)?.unwrap();
+        let try_k2 = active_k == 2
+            && emitter.generated_ids.len() + 2 < max_gen
+            && model.seq_pos + 3 < max_seq;
+
+        if try_k2 {
+            let mtp_pos = model.seq_pos - 1;
+            let d1_cands = model.mtp_draft_topk(next_tok, mtp_pos)?.unwrap();
+            let p1 = sampler.distribution_from_candidates(&d1_cands, &emitter.generated_ids);
+            let d1 = sampler.sample_from_dist(&p1);
+
+            let d2_cands = model.mtp_draft_topk_chained(d1, mtp_pos + 1)?.unwrap();
+            let p2 = sampler.distribution_from_candidates(&d2_cands, &emitter.generated_ids);
+            let d2 = sampler.sample_from_dist(&p2);
+
+            let (q0_cands, q1_cands, q2_cands) = model.forward_verify3_topk(next_tok, d1, d2)?;
+            let q0 = sampler.distribution_from_candidates(&q0_cands, &emitter.generated_ids);
+
+            mtp_total += 1;
+            k2_steps += 1;
             cached_tokens.push(next_tok);
-            next_tok = sampler.sample(&mut logits, &emitter.generated_ids);
+
+            match sampler.verify_speculative(d1, &p1, &q0) {
+                Ok(acc1) => {
+                    let q1 =
+                        sampler.distribution_from_candidates(&q1_cands, &emitter.generated_ids);
+                    match sampler.verify_speculative(d2, &p2, &q1) {
+                        Ok(acc2) => {
+                            model.commit_verify3_step(2, acc1, acc2)?;
+                            mtp_hits += 2;
+                            if adaptive {
+                                push_window(&mut recent_d2, true);
+                            }
+                            cached_tokens.push(acc1);
+                            if emitter.is_eos(acc1) {
+                                emitter.finish_reason = "stop".to_string();
+                                break;
+                            }
+                            if !emitter.emit(acc1)? {
+                                break;
+                            }
+                            cached_tokens.push(acc2);
+                            if emitter.is_eos(acc2) {
+                                emitter.finish_reason = "stop".to_string();
+                                break;
+                            }
+                            if !emitter.emit(acc2)? {
+                                break;
+                            }
+                            next_tok =
+                                sampler.sample_from_candidates(&q2_cands, &emitter.generated_ids);
+                        }
+                        Err(corr1) => {
+                            model.commit_verify3_step(1, acc1, d2)?;
+                            mtp_hits += 1;
+                            if adaptive {
+                                push_window(&mut recent_d2, false);
+                                if recent_d2.len() >= 6 && win_rate(&recent_d2) < 0.45 {
+                                    active_k = 1;
+                                    recent_d1.clear();
+                                }
+                            }
+                            cached_tokens.push(acc1);
+                            if emitter.is_eos(acc1) {
+                                emitter.finish_reason = "stop".to_string();
+                                break;
+                            }
+                            if !emitter.emit(acc1)? {
+                                break;
+                            }
+                            next_tok = corr1;
+                        }
+                    }
+                }
+                Err(corr0) => {
+                    model.commit_verify3_step(0, d1, d2)?;
+                    if adaptive {
+                        push_window(&mut recent_d2, false);
+                        if recent_d2.len() >= 6 && win_rate(&recent_d2) < 0.45 {
+                            active_k = 1;
+                            recent_d1.clear();
+                        }
+                    }
+                    next_tok = corr0;
+                }
+            }
+            continue;
+        }
+
+        if emitter.generated_ids.len() + 1 == max_gen || model.seq_pos + 2 >= max_seq {
+            let cands = model.forward_token_topk(next_tok)?;
+            cached_tokens.push(next_tok);
+            next_tok = sampler.sample_from_candidates(&cands, &emitter.generated_ids);
             continue;
         }
 
         let mtp_pos = model.seq_pos - 1;
-        let mut draft_logits = model.mtp_draft_logits(next_tok, mtp_pos)?.unwrap();
-        let draft_dist = sampler.distribution(&mut draft_logits, &emitter.generated_ids);
+        let draft_cands = model.mtp_draft_topk(next_tok, mtp_pos)?.unwrap();
+        let draft_dist = sampler.distribution_from_candidates(&draft_cands, &emitter.generated_ids);
         let draft_tok = sampler.sample_from_dist(&draft_dist);
 
-        let (mut target_logits0, mut target_logits1) =
-            model.forward_verify2_logits(next_tok, draft_tok)?;
-        let target_dist0 = sampler.distribution(&mut target_logits0, &emitter.generated_ids);
+        let (target_cands0, target_cands1) = model.forward_verify2_topk(next_tok, draft_tok)?;
+        let target_dist0 =
+            sampler.distribution_from_candidates(&target_cands0, &emitter.generated_ids);
 
         mtp_total += 1;
         k1_steps += 1;
@@ -914,6 +1016,13 @@ fn decode_mtp_stochastic<F: FnMut(&str) -> Result<bool>>(
                 model.commit_verify2_step(true, accepted_tok)?;
                 cached_tokens.push(accepted_tok);
                 mtp_hits += 1;
+                if adaptive {
+                    push_window(&mut recent_d1, true);
+                    if recent_d1.len() >= 6 && win_rate(&recent_d1) >= 0.78 {
+                        active_k = 2;
+                        recent_d2.clear();
+                    }
+                }
                 if emitter.is_eos(accepted_tok) {
                     emitter.finish_reason = "stop".to_string();
                     break;
@@ -921,15 +1030,18 @@ fn decode_mtp_stochastic<F: FnMut(&str) -> Result<bool>>(
                 if !emitter.emit(accepted_tok)? {
                     break;
                 }
-                next_tok = sampler.sample(&mut target_logits1, &emitter.generated_ids);
+                next_tok = sampler.sample_from_candidates(&target_cands1, &emitter.generated_ids);
             }
             Err(corrected_tok) => {
                 model.commit_verify2_step(false, draft_tok)?;
+                if adaptive {
+                    push_window(&mut recent_d1, false);
+                }
                 next_tok = corrected_tok;
             }
         }
     }
-    Ok((mtp_hits, mtp_total, k1_steps, 0))
+    Ok((mtp_hits, mtp_total, k1_steps, k2_steps))
 }
 
 /// 标准逐 token 解码循环（禁用 MTP 时）。

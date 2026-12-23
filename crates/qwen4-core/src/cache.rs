@@ -1,17 +1,82 @@
 use qwen4_hip::{DeviceBuffer, HipRuntime, Result};
 
+/// KV Cache 量化格式（专为 `head_dim = 256`、`gfx1151` 打造）：
+/// - `Bf16`：原始无损 BF16（20 KB/tok @ 10 Full-Attn 层）
+/// - `Q8`：分组对称 INT8 `Q8_G32`（10.625 KB/tok，1.88× 显存与带宽压缩，几乎零损失）
+/// - `Q4Wht`：8 级 Wave32 Walsh-Hadamard 正交旋转 + `Q4_G32`（5.625 KB/tok，3.56× 压缩，1M 仅 ~6.2 GB KV）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KvQuantMode {
+    Bf16,
+    Q8,
+    Q4Wht,
+}
+
+impl KvQuantMode {
+    #[inline]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16",
+            Self::Q8 => "q8",
+            Self::Q4Wht => "q4wht",
+        }
+    }
+
+    pub fn parse(s: &str) -> std::result::Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "bf16" | "fp16" | "none" => Ok(Self::Bf16),
+            "q8" | "int8" | "q8_0" | "q8_g32" => Ok(Self::Q8),
+            "q4wht" | "q4" | "wht" | "hadamard" | "q4_g32" => Ok(Self::Q4Wht),
+            other => Err(format!(
+                "unsupported --kv-quant `{other}` (expected one of: bf16, q8, q4wht)"
+            )),
+        }
+    }
+
+    /// 供 HIP 核函数区分的量化模式编码：`0 = BF16`, `1 = Q8_G32`, `2 = Q4WHT`。
+    #[inline]
+    pub fn quant_code(self) -> u32 {
+        match self {
+            Self::Bf16 => 0,
+            Self::Q8 => 1,
+            Self::Q4Wht => 2,
+        }
+    }
+
+    /// 单个 `(token, kv_head)` 在主数据缓冲区占用的字节数。
+    #[inline]
+    pub fn data_bytes_per_head(self, head_dim: usize) -> usize {
+        match self {
+            Self::Bf16 => head_dim * 2,
+            Self::Q8 => head_dim,
+            Self::Q4Wht => head_dim / 2,
+        }
+    }
+
+    /// 单个 `(token, kv_head)` 在 BF16 scale 缓冲区占用的字节数（每 32 维 1 个 BF16 scale）。
+    #[inline]
+    pub fn scale_bytes_per_head(self, head_dim: usize) -> usize {
+        match self {
+            Self::Bf16 => 0,
+            Self::Q8 | Self::Q4Wht => (head_dim / 32) * 2,
+        }
+    }
+}
+
 /// GPU KV Cache for the 10 `full_attention` layers of Qwen4-35B-A3B.
 ///
 /// Only 10 out of 40 layers require KV Cache (with GQA `num_kv_heads = 2`, `head_dim = 256`),
-/// making even 128K context very compact (~2.5 GB in FP32, ~1.25 GB in FP16, ~0.64 GB in Q8).
+/// supporting BF16 (`20 KB/tok`), Q8_G32 (`10.625 KB/tok`), and FWHT+Q4_G32 (`5.625 KB/tok`).
 pub struct FullAttentionKvCache {
     pub num_full_layers: usize,
     pub max_seq_len: usize,
     pub num_kv_heads: usize,
     pub head_dim: usize,
+    pub quant_mode: KvQuantMode,
     pub seq_len: usize,
     pub k_caches: Vec<DeviceBuffer>,
     pub v_caches: Vec<DeviceBuffer>,
+    pub k_scales: Vec<DeviceBuffer>,
+    pub v_scales: Vec<DeviceBuffer>,
 }
 
 impl FullAttentionKvCache {
@@ -22,21 +87,49 @@ impl FullAttentionKvCache {
         num_kv_heads: usize,
         head_dim: usize,
     ) -> Result<Self> {
-        let per_layer_bytes = max_seq_len * num_kv_heads * head_dim * std::mem::size_of::<u16>();
+        Self::allocate_with_quant(
+            rt,
+            num_full_layers,
+            max_seq_len,
+            num_kv_heads,
+            head_dim,
+            KvQuantMode::Bf16,
+        )
+    }
+
+    pub fn allocate_with_quant(
+        rt: &HipRuntime,
+        num_full_layers: usize,
+        max_seq_len: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        quant_mode: KvQuantMode,
+    ) -> Result<Self> {
+        let data_bytes = max_seq_len * num_kv_heads * quant_mode.data_bytes_per_head(head_dim);
+        let scale_bytes = max_seq_len * num_kv_heads * quant_mode.scale_bytes_per_head(head_dim);
         let mut k_caches = Vec::with_capacity(num_full_layers);
         let mut v_caches = Vec::with_capacity(num_full_layers);
+        let mut k_scales = Vec::with_capacity(num_full_layers);
+        let mut v_scales = Vec::with_capacity(num_full_layers);
         for _ in 0..num_full_layers {
-            k_caches.push(rt.alloc_device(per_layer_bytes)?);
-            v_caches.push(rt.alloc_device(per_layer_bytes)?);
+            k_caches.push(rt.alloc_device(data_bytes)?);
+            v_caches.push(rt.alloc_device(data_bytes)?);
+            if scale_bytes > 0 {
+                k_scales.push(rt.alloc_device(scale_bytes)?);
+                v_scales.push(rt.alloc_device(scale_bytes)?);
+            }
         }
         Ok(Self {
             num_full_layers,
             max_seq_len,
             num_kv_heads,
             head_dim,
+            quant_mode,
             seq_len: 0,
             k_caches,
             v_caches,
+            k_scales,
+            v_scales,
         })
     }
 
@@ -47,6 +140,8 @@ impl FullAttentionKvCache {
     pub fn total_bytes(&self) -> usize {
         self.k_caches.iter().map(|b| b.len()).sum::<usize>()
             + self.v_caches.iter().map(|b| b.len()).sum::<usize>()
+            + self.k_scales.iter().map(|b| b.len()).sum::<usize>()
+            + self.v_scales.iter().map(|b| b.len()).sum::<usize>()
     }
 }
 

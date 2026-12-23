@@ -126,6 +126,8 @@ fn handle_health(
         &json!({
             "status": "ok",
             "model": MODEL_ID,
+            "kv_quant": session.model.kv_cache.quant_mode.as_str(),
+            "kv_cache_bytes": session.model.kv_cache.total_bytes(),
             "mtp_available": has_mtp,
             "mtp_enabled": cfg.mtp && has_mtp,
             "mtp_steps": cfg.mtp_steps,
@@ -507,6 +509,12 @@ pub fn run_openai_server(
     println!("=== Qwen4Halo OpenAI-Compatible API Server ===");
     println!("Listening on:   http://{addr}");
     println!("Model ID:       {MODEL_ID}");
+    println!(
+        "KV Cache:       {} ({:.2} GB @ ctx={})",
+        session.model.kv_cache.quant_mode.as_str(),
+        session.model.kv_cache.total_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+        session.model.kv_cache.max_seq_len
+    );
     println!(
         "MTP SpecDecode: {}",
         if mtp_ready {

@@ -9,7 +9,7 @@ use std::time::Instant;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use diagnostics::{cmd_bench, cmd_bench_npu, cmd_eval, cmd_info, cmd_inspect, cmd_tokenize};
-use qwen4_core::{Qwen4Tokenizer, Sampler, SamplerConfig};
+use qwen4_core::{KvQuantMode, Qwen4Tokenizer, Sampler, SamplerConfig};
 use qwen4_model::Qwen4Model;
 use qwen4_weights::{PackProfile, pack_safetensors_to_q4halo};
 use session::{ChatMessage, ChatSession, GenerationParams};
@@ -145,6 +145,9 @@ enum Commands {
         /// Number of chained MTP draft tokens per verify step (0 = Adaptive K=1/K=2, 1 = Batch-2, 2 = Batch-3)
         #[arg(long, default_value_t = 0)]
         mtp_steps: usize,
+        /// KV Cache quantization mode: bf16 | q8 | q4wht (Hadamard-rotated Q4_G32, 3.56x smaller & faster)
+        #[arg(long, default_value = "q4wht")]
+        kv_quant: String,
     },
     /// Start an OpenAI-compatible HTTP/SSE API server (`/v1/chat/completions`, `/v1/models`, `/health`)
     Serve {
@@ -163,6 +166,9 @@ enum Commands {
         /// Max context length for KV cache allocation
         #[arg(long, default_value_t = 8192)]
         max_seq_len: usize,
+        /// KV Cache quantization mode: bf16 | q8 | q4wht (Hadamard-rotated Q4_G32, 3.56x smaller & faster)
+        #[arg(long, default_value = "q4wht")]
+        kv_quant: String,
         /// Enable chain-of-thought `<think>` output by default
         #[arg(long)]
         thinking: bool,
@@ -595,16 +601,21 @@ fn main() -> Result<()> {
             thinking,
             no_mtp,
             mtp_steps,
+            kv_quant,
         } => {
+            let kv_mode = KvQuantMode::parse(&kv_quant).map_err(anyhow::Error::msg)?;
             let t_load = Instant::now();
             let tokenizer = Qwen4Tokenizer::from_model_dir(&model_dir)?;
-            let model = Qwen4Model::load_q4halo(&q4halo, &model_dir, max_seq_len)?;
-            let use_mtp = !no_mtp && temperature <= 0.0 && model.mtp.is_some();
+            let model =
+                Qwen4Model::load_q4halo_with_kv_quant(&q4halo, &model_dir, max_seq_len, kv_mode)?;
+            let use_mtp = !no_mtp && model.mtp.is_some();
             println!(
-                "Loaded Qwen4-35B-A3B ({}) in {:.2}s | ctx={} | MTP={}",
+                "Loaded Qwen4-35B-A3B ({}) in {:.2}s | ctx={} | kv={} ({:.2} GB) | MTP={}",
                 q4halo.display(),
                 t_load.elapsed().as_secs_f64(),
                 max_seq_len,
+                kv_mode.as_str(),
+                model.kv_cache.total_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
                 if use_mtp {
                     match mtp_steps {
                         0 => "ON (Adaptive K=1/K=2)",
@@ -706,20 +717,25 @@ fn main() -> Result<()> {
             host,
             port,
             max_seq_len,
+            kv_quant,
             thinking,
             no_mtp,
             mtp_steps,
             asr_dir,
             asr_npu,
         } => {
+            let kv_mode = KvQuantMode::parse(&kv_quant).map_err(anyhow::Error::msg)?;
             let t_load = Instant::now();
             let tokenizer = Qwen4Tokenizer::from_model_dir(&model_dir)?;
-            let model = Qwen4Model::load_q4halo(&q4halo, &model_dir, max_seq_len)?;
+            let model =
+                Qwen4Model::load_q4halo_with_kv_quant(&q4halo, &model_dir, max_seq_len, kv_mode)?;
             println!(
-                "Loaded Qwen4-35B-A3B ({}) in {:.2}s | ctx={}",
+                "Loaded Qwen4-35B-A3B ({}) in {:.2}s | ctx={} | kv={} ({:.2} GB)",
                 q4halo.display(),
                 t_load.elapsed().as_secs_f64(),
-                max_seq_len
+                max_seq_len,
+                kv_mode.as_str(),
+                model.kv_cache.total_bytes() as f64 / (1024.0 * 1024.0 * 1024.0)
             );
             let asr = if asr_dir.join("model.int8.onnx").exists() || asr_dir.join("model.onnx").exists() {
                 match qwen4_npu::NpuRuntime::init()

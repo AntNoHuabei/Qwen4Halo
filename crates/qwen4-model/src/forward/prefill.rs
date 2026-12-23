@@ -502,19 +502,20 @@ impl Qwen4Model {
                         tc.rope_parameters.mrope_section[2] as u32,
                         theta,
                     )?;
-                    self.ops.kv_cache_append_batch_f32(
-                        &self.stream, &ps.full_k, &ps.full_v,
-                        &self.kv_cache.k_caches[*pool_idx],
-                        &self.kv_cache.v_caches[*pool_idx],
-                        base_kv_pos, batch, nkvh * hd,
+                    self.append_kv_layer(
+                        *pool_idx,
+                        &ps.full_k,
+                        &ps.full_v,
+                        None,
+                        base_kv_pos,
+                        batch,
                     )?;
-                    self.ops.gqa_causal_attn_batch_f32(
-                        &self.stream, &ps.full_q,
-                        &self.kv_cache.k_caches[*pool_idx],
-                        &self.kv_cache.v_caches[*pool_idx],
+                    self.prefill_attn_layer(
+                        *pool_idx,
+                        &ps.full_q,
                         &ps.full_attn_out,
-                        base_kv_pos, batch, nqh, nkvh, hd,
-                        1.0 / (hd as f32).sqrt(),
+                        base_kv_pos,
+                        batch,
                     )?;
                     self.ops.mul_sigmoid_inplace_f32(
                         &self.stream, &ps.full_attn_out, &ps.full_gate, batch * nqh * hd,
@@ -809,16 +810,7 @@ impl Qwen4Model {
             tc.rope_parameters.mrope_section[2] as u32,
             theta,
         )?;
-        self.ops.kv_cache_append_batch_f32(
-            &self.stream,
-            &ps.full_k,
-            &ps.full_v,
-            &mtp.k_cache,
-            &mtp.v_cache,
-            base_pos as u32,
-            batch,
-            nkvh * hd,
-        )?;
+        self.append_kv_mtp(mtp, &ps.full_k, &ps.full_v, None, base_pos as u32, batch)?;
         self.mtp.as_mut().unwrap().seq_pos = base_pos + b;
         Ok(())
     }

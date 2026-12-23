@@ -15,7 +15,10 @@ pub mod weights;
 use std::path::Path;
 
 use anyhow::Result;
-use qwen4_core::{FullAttentionKvCache, LinearAttentionStatePool, Qwen4Kernels};
+use qwen4_core::{
+    FullAttentionKvCache, KvQuantMode, LinearAttentionStatePool, Qwen4Kernels,
+    TOPK_CANDIDATES_PER_ROW,
+};
 use qwen4_hip::{DeviceBuffer, HipGraphExec, HipRuntime, HipStream};
 use qwen4_weights::{LayerType, Q4HaloFile, Qwen4Config};
 
@@ -24,7 +27,7 @@ pub use checkpoint::ModelStateCheckpoint;
 pub use decode::DecodeProfile;
 pub use weights::*;
 
-pub const FLASH_DECODE_SPLITS: u32 = 64;
+pub const FLASH_DECODE_SPLITS: u32 = 80;
 
 /// Complete GPU-resident Qwen4-35B-A3B inference engine.
 pub struct Qwen4Model {
@@ -151,6 +154,8 @@ pub struct Qwen4Model {
     pub(super) logits3_dev: DeviceBuffer,
     pub(super) argmax3_out_dev: DeviceBuffer,
     pub(super) pos3_dev: DeviceBuffer,
+    pub(super) topk_idx_dev: DeviceBuffer, // [3, 512] u32
+    pub(super) topk_val_dev: DeviceBuffer, // [3, 512] f32
     prefill_scratch: PrefillBatchScratch,
     pub seq_pos: usize,
     /// M-RoPE position offset (`next_3d_pos - seq_pos`) accumulated after multimodal vision tokens.
@@ -162,6 +167,15 @@ impl Qwen4Model {
         q4halo_path: impl AsRef<Path>,
         model_dir: impl AsRef<Path>,
         max_seq_len: usize,
+    ) -> Result<Self> {
+        Self::load_q4halo_with_kv_quant(q4halo_path, model_dir, max_seq_len, KvQuantMode::Bf16)
+    }
+
+    pub fn load_q4halo_with_kv_quant(
+        q4halo_path: impl AsRef<Path>,
+        model_dir: impl AsRef<Path>,
+        max_seq_len: usize,
+        kv_quant: KvQuantMode,
     ) -> Result<Self> {
         let model_dir = model_dir.as_ref();
         let config = Qwen4Config::from_model_dir(model_dir)?;
@@ -177,7 +191,7 @@ impl Qwen4Model {
         let final_hc_mixer =
             GpuHyperConnection::load(&rt, &file, "model.language_model.hyper_connection_mixer", false)?;
         let lm_head = GpuLinear::load_from_q4halo(&rt, &file, "lm_head.weight")?;
-        let mtp = GpuMtpHead::try_load(&rt, &file, &config, max_seq_len)?;
+        let mtp = GpuMtpHead::try_load(&rt, &file, &config, max_seq_len, kv_quant)?;
 
         let mut layers = Vec::with_capacity(tc.num_hidden_layers);
         let mut linear_idx = 0usize;
@@ -306,12 +320,13 @@ impl Qwen4Model {
             });
         }
 
-        let kv_cache = FullAttentionKvCache::allocate(
+        let kv_cache = FullAttentionKvCache::allocate_with_quant(
             &rt,
             full_idx,
             max_seq_len,
             tc.num_key_value_heads,
             tc.head_dim,
+            kv_quant,
         )?;
         let conv_channels = tc.linear_num_key_heads * tc.linear_key_head_dim * 2
             + tc.linear_num_value_heads * tc.linear_value_head_dim;
@@ -458,6 +473,8 @@ impl Qwen4Model {
             logits3_dev: rt.alloc_device(3 * vocab_size * 4)?,
             argmax3_out_dev: rt.alloc_device(3 * 4)?,
             pos3_dev: rt.alloc_device(3 * 4)?,
+            topk_idx_dev: rt.alloc_device(3 * TOPK_CANDIDATES_PER_ROW * 4)?,
+            topk_val_dev: rt.alloc_device(3 * TOPK_CANDIDATES_PER_ROW * 4)?,
             prefill_scratch,
             seq_pos: 0,
             rope_pos_delta: 0,
@@ -493,5 +510,302 @@ impl Qwen4Model {
         Ok(())
     }
 
+    // ==================== 统一 KV 量化派发辅助（支持 BF16 / Q8 / Q4WHT）====================
 
+    pub(super) fn append_kv_layer(
+        &self,
+        pool_idx: usize,
+        k_new: &DeviceBuffer,
+        v_new: &DeviceBuffer,
+        pos_dev: Option<&DeviceBuffer>,
+        fixed_base_pos: u32,
+        batch: u32,
+    ) -> Result<()> {
+        let nkvh = self.config.text_config.num_key_value_heads as u32;
+        let hd = self.config.text_config.head_dim as u32;
+        match self.kv_cache.quant_mode {
+            KvQuantMode::Bf16 => match (pos_dev, batch) {
+                (Some(p), 1) => self.ops.kv_cache_append_posptr_f32(
+                    &self.stream,
+                    k_new,
+                    v_new,
+                    &self.kv_cache.k_caches[pool_idx],
+                    &self.kv_cache.v_caches[pool_idx],
+                    p,
+                    nkvh * hd,
+                )?,
+                (Some(p), 2) => self.ops.kv_cache_append2_posptr_f32(
+                    &self.stream,
+                    k_new,
+                    v_new,
+                    &self.kv_cache.k_caches[pool_idx],
+                    &self.kv_cache.v_caches[pool_idx],
+                    p,
+                    nkvh * hd,
+                )?,
+                (Some(p), 3) => self.ops.kv_cache_append3_posptr_f32(
+                    &self.stream,
+                    k_new,
+                    v_new,
+                    &self.kv_cache.k_caches[pool_idx],
+                    &self.kv_cache.v_caches[pool_idx],
+                    p,
+                    nkvh * hd,
+                )?,
+                (None, 1) => self.ops.kv_cache_append_f32(
+                    &self.stream,
+                    k_new,
+                    v_new,
+                    &self.kv_cache.k_caches[pool_idx],
+                    &self.kv_cache.v_caches[pool_idx],
+                    fixed_base_pos,
+                    nkvh * hd,
+                )?,
+                _ => self.ops.kv_cache_append_batch_f32(
+                    &self.stream,
+                    k_new,
+                    v_new,
+                    &self.kv_cache.k_caches[pool_idx],
+                    &self.kv_cache.v_caches[pool_idx],
+                    fixed_base_pos,
+                    batch,
+                    nkvh * hd,
+                )?,
+            },
+            mode => self.ops.kv_cache_append_quant_f32(
+                &self.stream,
+                k_new,
+                v_new,
+                &self.kv_cache.k_caches[pool_idx],
+                &self.kv_cache.k_scales[pool_idx],
+                &self.kv_cache.v_caches[pool_idx],
+                &self.kv_cache.v_scales[pool_idx],
+                pos_dev,
+                fixed_base_pos,
+                batch,
+                nkvh,
+                mode,
+            )?,
+        }
+        Ok(())
+    }
+
+    pub(super) fn flash_decode_layer(
+        &self,
+        pool_idx: usize,
+        q: &DeviceBuffer,
+        out: &DeviceBuffer,
+        pos_dev: Option<&DeviceBuffer>,
+        fixed_seq_len: u32,
+        batch_tokens: u32,
+    ) -> Result<()> {
+        let tc = &self.config.text_config;
+        let nqh = tc.num_attention_heads as u32;
+        let nkvh = tc.num_key_value_heads as u32;
+        let scale = 1.0 / (tc.head_dim as f32).sqrt();
+        match self.kv_cache.quant_mode {
+            KvQuantMode::Bf16 => self.ops.gqa_flash_decode_f32(
+                &self.stream,
+                q,
+                &self.kv_cache.k_caches[pool_idx],
+                &self.kv_cache.v_caches[pool_idx],
+                out,
+                &self.flash_partial_o,
+                &self.flash_partial_m,
+                &self.flash_partial_l,
+                pos_dev,
+                fixed_seq_len,
+                batch_tokens,
+                nqh,
+                nkvh,
+                FLASH_DECODE_SPLITS,
+                scale,
+            )?,
+            mode => self.ops.gqa_flash_decode_quant_f32(
+                &self.stream,
+                q,
+                &self.kv_cache.k_caches[pool_idx],
+                &self.kv_cache.k_scales[pool_idx],
+                &self.kv_cache.v_caches[pool_idx],
+                &self.kv_cache.v_scales[pool_idx],
+                out,
+                &self.flash_partial_o,
+                &self.flash_partial_m,
+                &self.flash_partial_l,
+                pos_dev,
+                fixed_seq_len,
+                batch_tokens,
+                nqh,
+                nkvh,
+                FLASH_DECODE_SPLITS,
+                mode,
+                scale,
+            )?,
+        }
+        Ok(())
+    }
+
+    pub(super) fn prefill_attn_layer(
+        &self,
+        pool_idx: usize,
+        q: &DeviceBuffer,
+        out: &DeviceBuffer,
+        base_pos: u32,
+        batch: u32,
+    ) -> Result<()> {
+        let tc = &self.config.text_config;
+        let nqh = tc.num_attention_heads as u32;
+        let nkvh = tc.num_key_value_heads as u32;
+        let hd = tc.head_dim as u32;
+        let scale = 1.0 / (hd as f32).sqrt();
+        match self.kv_cache.quant_mode {
+            KvQuantMode::Bf16 => self.ops.gqa_causal_attn_batch_f32(
+                &self.stream,
+                q,
+                &self.kv_cache.k_caches[pool_idx],
+                &self.kv_cache.v_caches[pool_idx],
+                out,
+                base_pos,
+                batch,
+                nqh,
+                nkvh,
+                hd,
+                scale,
+            )?,
+            mode => self.ops.gqa_causal_attn_batch_quant_f32(
+                &self.stream,
+                q,
+                &self.kv_cache.k_caches[pool_idx],
+                &self.kv_cache.k_scales[pool_idx],
+                &self.kv_cache.v_caches[pool_idx],
+                &self.kv_cache.v_scales[pool_idx],
+                out,
+                base_pos,
+                batch,
+                nqh,
+                nkvh,
+                mode,
+                scale,
+            )?,
+        }
+        Ok(())
+    }
+
+    pub(super) fn append_kv_mtp(
+        &self,
+        mtp: &GpuMtpHead,
+        k_new: &DeviceBuffer,
+        v_new: &DeviceBuffer,
+        pos_dev: Option<&DeviceBuffer>,
+        fixed_base_pos: u32,
+        batch: u32,
+    ) -> Result<()> {
+        let nkvh = self.config.text_config.num_key_value_heads as u32;
+        let hd = self.config.text_config.head_dim as u32;
+        match mtp.quant_mode {
+            KvQuantMode::Bf16 => match pos_dev {
+                Some(p) => self.ops.kv_cache_append_posptr_f32(
+                    &self.stream,
+                    k_new,
+                    v_new,
+                    &mtp.k_cache,
+                    &mtp.v_cache,
+                    p,
+                    nkvh * hd,
+                )?,
+                None => self.ops.kv_cache_append_batch_f32(
+                    &self.stream,
+                    k_new,
+                    v_new,
+                    &mtp.k_cache,
+                    &mtp.v_cache,
+                    fixed_base_pos,
+                    batch,
+                    nkvh * hd,
+                )?,
+            },
+            mode => self.ops.kv_cache_append_quant_f32(
+                &self.stream,
+                k_new,
+                v_new,
+                &mtp.k_cache,
+                mtp.k_scales.as_ref().unwrap(),
+                &mtp.v_cache,
+                mtp.v_scales.as_ref().unwrap(),
+                pos_dev,
+                fixed_base_pos,
+                batch,
+                nkvh,
+                mode,
+            )?,
+        }
+        Ok(())
+    }
+
+    pub(super) fn flash_decode_mtp(
+        &self,
+        mtp: &GpuMtpHead,
+        q: &DeviceBuffer,
+        out: &DeviceBuffer,
+        pos_dev: &DeviceBuffer,
+    ) -> Result<()> {
+        let tc = &self.config.text_config;
+        let nqh = tc.num_attention_heads as u32;
+        let nkvh = tc.num_key_value_heads as u32;
+        let scale = 1.0 / (tc.head_dim as f32).sqrt();
+        match mtp.quant_mode {
+            KvQuantMode::Bf16 => self.ops.gqa_flash_decode_f32(
+                &self.stream,
+                q,
+                &mtp.k_cache,
+                &mtp.v_cache,
+                out,
+                &self.flash_partial_o,
+                &self.flash_partial_m,
+                &self.flash_partial_l,
+                Some(pos_dev),
+                0,
+                1,
+                nqh,
+                nkvh,
+                FLASH_DECODE_SPLITS,
+                scale,
+            )?,
+            mode => self.ops.gqa_flash_decode_quant_f32(
+                &self.stream,
+                q,
+                &mtp.k_cache,
+                mtp.k_scales.as_ref().unwrap(),
+                &mtp.v_cache,
+                mtp.v_scales.as_ref().unwrap(),
+                out,
+                &self.flash_partial_o,
+                &self.flash_partial_m,
+                &self.flash_partial_l,
+                Some(pos_dev),
+                0,
+                1,
+                nqh,
+                nkvh,
+                FLASH_DECODE_SPLITS,
+                mode,
+                scale,
+            )?,
+        }
+        Ok(())
+    }
+
+    pub(super) fn read_topk_rows(&self, rows: usize) -> Result<Vec<Vec<(u32, f32)>>> {
+        let k = TOPK_CANDIDATES_PER_ROW;
+        let mut idx = vec![0u32; rows * k];
+        let mut val = vec![0.0f32; rows * k];
+        self.topk_idx_dev.copy_to_slice(&mut idx)?;
+        self.topk_val_dev.copy_to_slice(&mut val)?;
+        Ok((0..rows)
+            .map(|r| {
+                let off = r * k;
+                (0..k).map(|j| (idx[off + j], val[off + j])).collect()
+            })
+            .collect())
+    }
 }

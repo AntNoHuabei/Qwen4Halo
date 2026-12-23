@@ -117,6 +117,8 @@ mod tests {
             rope_pos_delta: 0,
             kv_k: vec![vec![0u8; payload_bytes]],
             kv_v: vec![],
+            kv_k_scales: vec![],
+            kv_v_scales: vec![],
             ssm_states: vec![],
             conv_states: vec![],
             ple_states: vec![],

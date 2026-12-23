@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use qwen4_core::Qwen4Kernels;
+use qwen4_core::{KvQuantMode, Qwen4Kernels};
 use qwen4_hip::{DeviceBuffer, HipGraphExec, HipRuntime, HipStream};
 use qwen4_weights::{Q4HaloFile, QuantFormat, Qwen4Config, SafetensorsIndex};
 
@@ -512,6 +512,9 @@ pub struct GpuMtpHead {
     pub final_hc_mixer: GpuHyperConnection,
     pub k_cache: DeviceBuffer,
     pub v_cache: DeviceBuffer,
+    pub k_scales: Option<DeviceBuffer>,
+    pub v_scales: Option<DeviceBuffer>,
+    pub quant_mode: KvQuantMode,
     pub embed_norm_buf: DeviceBuffer,     // [2048]
     pub embed_proj_buf: DeviceBuffer,     // [2048]
     pub hidden_norm_buf: DeviceBuffer,    // [8192]
@@ -529,12 +532,14 @@ impl GpuMtpHead {
         file: &Q4HaloFile,
         cfg: &Qwen4Config,
         max_seq_len: usize,
+        quant_mode: KvQuantMode,
     ) -> Result<Option<Self>> {
         if file.entry("mtp.fc_embedding.weight").is_none() {
             return Ok(None);
         }
         let tc = &cfg.text_config;
-        let kv_bytes = max_seq_len * tc.num_key_value_heads * tc.head_dim * 2;
+        let kv_bytes = max_seq_len * tc.num_key_value_heads * quant_mode.data_bytes_per_head(tc.head_dim);
+        let scale_bytes = max_seq_len * tc.num_key_value_heads * quant_mode.scale_bytes_per_head(tc.head_dim);
         let hc_hidden = tc.hc_count * tc.hidden_size;
 
         let lp = "mtp.layers.0";
@@ -588,6 +593,9 @@ impl GpuMtpHead {
             final_hc_mixer: GpuHyperConnection::load(rt, file, "mtp.hyper_connection_mixer", false)?,
             k_cache: rt.alloc_device(kv_bytes)?,
             v_cache: rt.alloc_device(kv_bytes)?,
+            k_scales: if scale_bytes > 0 { Some(rt.alloc_device(scale_bytes)?) } else { None },
+            v_scales: if scale_bytes > 0 { Some(rt.alloc_device(scale_bytes)?) } else { None },
+            quant_mode,
             embed_norm_buf: rt.alloc_device(tc.hidden_size * 4)?,
             embed_proj_buf: rt.alloc_device(tc.hidden_size * 4)?,
             hidden_norm_buf: rt.alloc_device(hc_hidden * 4)?,

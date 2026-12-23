@@ -23,6 +23,9 @@ use qwen4_hip::{
     WMMA_GEMM_BF16_HSACO,
 };
 
+/// GPU Top-K 预筛每行输出的候选对数量（32 Blocks × 16 = 512）。
+pub const TOPK_CANDIDATES_PER_ROW: usize = 512;
+
 /// Loaded `gfx1151` custom kernel library for Qwen4-35B-A3B inference.
 pub struct Qwen4Kernels {
     _mod_elem: HipModule,
@@ -62,6 +65,7 @@ pub struct Qwen4Kernels {
     fn_ple_gated_value: HipFunction,
     fn_dilated_conv1d_step: HipFunction,
     fn_argmax: HipFunction,
+    fn_topk_candidates: HipFunction,
     fn_gemv_bf16: HipFunction,
     fn_gemv_q8g32: HipFunction,
     fn_gemv_q4g64: HipFunction,
@@ -82,7 +86,16 @@ pub struct Qwen4Kernels {
     fn_gated_deltanet_step: HipFunction,
     fn_gqa_decode_attn: HipFunction,
     fn_gqa_decode_attn_posptr: HipFunction,
-    fn_gqa_flash_decode_splitkv: HipFunction,
+    fn_kv_append_quant: HipFunction,
+    fn_gqa_flash_decode_splitkv_b1: HipFunction,
+    fn_gqa_flash_decode_splitkv_b2: HipFunction,
+    fn_gqa_flash_decode_splitkv_b3: HipFunction,
+    fn_gqa_flash_decode_splitkv_q8_b1: HipFunction,
+    fn_gqa_flash_decode_splitkv_q8_b2: HipFunction,
+    fn_gqa_flash_decode_splitkv_q8_b3: HipFunction,
+    fn_gqa_flash_decode_splitkv_q4wht_b1: HipFunction,
+    fn_gqa_flash_decode_splitkv_q4wht_b2: HipFunction,
+    fn_gqa_flash_decode_splitkv_q4wht_b3: HipFunction,
     fn_gqa_flash_decode_reduce: HipFunction,
     // Batch-2 speculative decode kernels
     fn_gemv2_q4g64: HipFunction,
@@ -165,6 +178,7 @@ pub struct Qwen4Kernels {
     fn_gated_deltanet_chunk32_wmma: HipFunction,
     fn_gqa_flash_attn_prefill_wmma: HipFunction,
     fn_gqa_flash_attn_prefill_gqa8_wmma: HipFunction,
+    fn_gqa_flash_attn_prefill_gqa8_quant_wmma: HipFunction,
     fn_hc_gated_mean_batch: HipFunction,
     fn_swiglu_mul_batch: HipFunction,
     fn_add_gated_residual_batch: HipFunction,
@@ -220,6 +234,7 @@ impl Qwen4Kernels {
         let fn_ple_gated_value = mod_hc_misc.get_function("ple_gated_value_f32")?;
         let fn_dilated_conv1d_step = mod_hc_misc.get_function("dilated_conv1d_step_f32_bf16w")?;
         let fn_argmax = mod_hc_misc.get_function("argmax_f32")?;
+        let fn_topk_candidates = mod_hc_misc.get_function("topk_candidates_f32")?;
         let fn_gemv_bf16 = mod_gemv.get_function("gemv_bf16_f32")?;
         let fn_gemv_q8g32 = mod_gemv_quant.get_function("gemv_q8g32_f32")?;
         let fn_gemv_q4g64 = mod_gemv_quant.get_function("gemv_q4g64_f32")?;
@@ -249,8 +264,25 @@ impl Qwen4Kernels {
         let fn_gqa_decode_attn = mod_full_attn.get_function("gqa_decode_attn_f32")?;
         let fn_gqa_decode_attn_posptr =
             mod_full_attn.get_function("gqa_decode_attn_posptr_f32")?;
-        let fn_gqa_flash_decode_splitkv =
-            mod_full_attn.get_function("gqa_flash_decode_splitkv_f32")?;
+        let fn_kv_append_quant = mod_full_attn.get_function("kv_cache_append_quant_f32")?;
+        let fn_gqa_flash_decode_splitkv_b1 =
+            mod_full_attn.get_function("gqa_flash_decode_splitkv_b1_f32")?;
+        let fn_gqa_flash_decode_splitkv_b2 =
+            mod_full_attn.get_function("gqa_flash_decode_splitkv_b2_f32")?;
+        let fn_gqa_flash_decode_splitkv_b3 =
+            mod_full_attn.get_function("gqa_flash_decode_splitkv_b3_f32")?;
+        let fn_gqa_flash_decode_splitkv_q8_b1 =
+            mod_full_attn.get_function("gqa_flash_decode_splitkv_q8_b1_f32")?;
+        let fn_gqa_flash_decode_splitkv_q8_b2 =
+            mod_full_attn.get_function("gqa_flash_decode_splitkv_q8_b2_f32")?;
+        let fn_gqa_flash_decode_splitkv_q8_b3 =
+            mod_full_attn.get_function("gqa_flash_decode_splitkv_q8_b3_f32")?;
+        let fn_gqa_flash_decode_splitkv_q4wht_b1 =
+            mod_full_attn.get_function("gqa_flash_decode_splitkv_q4wht_b1_f32")?;
+        let fn_gqa_flash_decode_splitkv_q4wht_b2 =
+            mod_full_attn.get_function("gqa_flash_decode_splitkv_q4wht_b2_f32")?;
+        let fn_gqa_flash_decode_splitkv_q4wht_b3 =
+            mod_full_attn.get_function("gqa_flash_decode_splitkv_q4wht_b3_f32")?;
         let fn_gqa_flash_decode_reduce =
             mod_full_attn.get_function("gqa_flash_decode_reduce_f32")?;
 
@@ -356,6 +388,8 @@ impl Qwen4Kernels {
             mod_prefill_wmma.get_function("gqa_flash_attn_prefill_wmma_f32")?;
         let fn_gqa_flash_attn_prefill_gqa8_wmma =
             mod_prefill_wmma.get_function("gqa_flash_attn_prefill_gqa8_wmma_f32")?;
+        let fn_gqa_flash_attn_prefill_gqa8_quant_wmma =
+            mod_prefill_wmma.get_function("gqa_flash_attn_prefill_gqa8_quant_wmma_f32")?;
         let fn_hc_gated_mean_batch = mod_prefill_wmma.get_function("hc_gated_mean_batch_f32")?;
         let fn_swiglu_mul_batch = mod_prefill_wmma.get_function("swiglu_mul_batch_f32")?;
         let fn_add_gated_residual_batch =
@@ -435,6 +469,7 @@ impl Qwen4Kernels {
             fn_ple_gated_value,
             fn_dilated_conv1d_step,
             fn_argmax,
+            fn_topk_candidates,
             fn_gemv_bf16,
             fn_gemv_q8g32,
             fn_gemv_q4g64,
@@ -455,7 +490,16 @@ impl Qwen4Kernels {
             fn_gated_deltanet_step,
             fn_gqa_decode_attn,
             fn_gqa_decode_attn_posptr,
-            fn_gqa_flash_decode_splitkv,
+            fn_kv_append_quant,
+            fn_gqa_flash_decode_splitkv_b1,
+            fn_gqa_flash_decode_splitkv_b2,
+            fn_gqa_flash_decode_splitkv_b3,
+            fn_gqa_flash_decode_splitkv_q8_b1,
+            fn_gqa_flash_decode_splitkv_q8_b2,
+            fn_gqa_flash_decode_splitkv_q8_b3,
+            fn_gqa_flash_decode_splitkv_q4wht_b1,
+            fn_gqa_flash_decode_splitkv_q4wht_b2,
+            fn_gqa_flash_decode_splitkv_q4wht_b3,
             fn_gqa_flash_decode_reduce,
             fn_gemv2_q4g64,
             fn_gemv2_q8g32,
@@ -532,6 +576,7 @@ impl Qwen4Kernels {
             fn_gated_deltanet_chunk32_wmma,
             fn_gqa_flash_attn_prefill_wmma,
             fn_gqa_flash_attn_prefill_gqa8_wmma,
+            fn_gqa_flash_attn_prefill_gqa8_quant_wmma,
             fn_hc_gated_mean_batch,
             fn_swiglu_mul_batch,
             fn_add_gated_residual_batch,

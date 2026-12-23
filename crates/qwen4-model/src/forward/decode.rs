@@ -465,32 +465,22 @@ impl Qwen4Model {
                         theta,
                     )?;
 
-                    // HIP-Graph friendly posptr KV append & GQA attention
-                    self.ops.kv_cache_append_posptr_f32(
-                        &self.stream,
+                    // HIP-Graph friendly posptr KV append & GQA attention (BF16 / Q8 / Q4WHT)
+                    self.append_kv_layer(
+                        *pool_idx,
                         &self.full_k,
                         &self.full_v,
-                        &self.kv_cache.k_caches[*pool_idx],
-                        &self.kv_cache.v_caches[*pool_idx],
-                        &self.pos_dev,
-                        nkvh * hd,
-                    )?;
-                    self.ops.gqa_flash_decode_f32(
-                        &self.stream,
-                        &self.full_q,
-                        &self.kv_cache.k_caches[*pool_idx],
-                        &self.kv_cache.v_caches[*pool_idx],
-                        &self.full_attn_out,
-                        &self.flash_partial_o,
-                        &self.flash_partial_m,
-                        &self.flash_partial_l,
                         Some(&self.pos_dev),
                         0,
                         1,
-                        nqh,
-                        nkvh,
-                        super::FLASH_DECODE_SPLITS,
-                        1.0 / (hd as f32).sqrt(),
+                    )?;
+                    self.flash_decode_layer(
+                        *pool_idx,
+                        &self.full_q,
+                        &self.full_attn_out,
+                        Some(&self.pos_dev),
+                        0,
+                        1,
                     )?;
                     self.ops.mul_sigmoid_inplace_f32(
                         &self.stream,
@@ -645,6 +635,24 @@ impl Qwen4Model {
         let mut logits = vec![0.0f32; self.config.text_config.vocab_size];
         self.logits_dev.copy_to_slice(&mut logits)?;
         Ok(Some(logits))
+    }
+
+    /// 单步前向并在 GPU 上预筛 Top-512 候选对（仅拷回 4 KB，供 `temperature > 0` 快速采样）。
+    pub fn forward_token_topk(&mut self, token_id: u32) -> Result<Vec<(u32, f32)>> {
+        let has_ple_layer = self.upload_step_inputs(token_id)?;
+        self.enqueue_forward_kernels(has_ple_layer, true, false, true)?;
+        self.ops.topk_candidates_f32(
+            &self.stream,
+            &self.logits_dev,
+            &self.topk_idx_dev,
+            &self.topk_val_dev,
+            1,
+            self.config.text_config.vocab_size as u32,
+        )?;
+        self.seq_pos += 1;
+        self.kv_cache.seq_len = self.seq_pos;
+        self.stream.synchronize()?;
+        Ok(self.read_topk_rows(1)?.pop().unwrap())
     }
 
     /// Phase 2 Multimodal forward step: injects a precomputed visual embedding `[hidden_size]`
@@ -984,31 +992,21 @@ impl Qwen4Model {
                             tc.rope_parameters.mrope_section[2] as u32,
                             theta,
                         )?;
-                        self.ops.kv_cache_append_f32(
-                            &self.stream,
+                        self.append_kv_layer(
+                            *pool_idx,
                             &self.full_k,
                             &self.full_v,
-                            &self.kv_cache.k_caches[*pool_idx],
-                            &self.kv_cache.v_caches[*pool_idx],
+                            None,
                             self.seq_pos as u32,
-                            nkvh * hd,
+                            1,
                         )?;
-                        self.ops.gqa_flash_decode_f32(
-                            &self.stream,
+                        self.flash_decode_layer(
+                            *pool_idx,
                             &self.full_q,
-                            &self.kv_cache.k_caches[*pool_idx],
-                            &self.kv_cache.v_caches[*pool_idx],
                             &self.full_attn_out,
-                            &self.flash_partial_o,
-                            &self.flash_partial_m,
-                            &self.flash_partial_l,
                             None,
                             (self.seq_pos + 1) as u32,
                             1,
-                            nqh,
-                            nkvh,
-                            super::FLASH_DECODE_SPLITS,
-                            1.0 / (hd as f32).sqrt(),
                         )?;
                         self.ops.mul_sigmoid_inplace_f32(
                             &self.stream,
