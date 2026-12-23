@@ -494,6 +494,7 @@ impl Qwen4Model {
     }
 
     pub fn reset(&mut self) -> Result<()> {
+        self.stream.synchronize()?;
         self.kv_cache.reset();
         self.linear_states.reset()?;
         self.hc_streams.zero()?;

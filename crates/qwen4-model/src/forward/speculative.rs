@@ -460,6 +460,8 @@ impl Qwen4Model {
             .as_ref()
             .unwrap()
             .launch(&self.stream)?;
+        // 同步等待图执行完成，防止紧随其后的 stream-0 D2D 拷贝覆写 hc_streams / token_id_dev / pos_dev
+        self.stream.synchronize()?;
         self.mtp.as_mut().unwrap().seq_pos = mtp_pos + 1;
         Ok(())
     }

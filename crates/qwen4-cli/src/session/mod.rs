@@ -267,8 +267,9 @@ impl ChatSession {
         {
             return;
         }
-        if let Ok(ckpt) = self.model.capture_checkpoint() {
-            self.checkpoints.insert(self.cached_tokens.clone(), ckpt);
+        match self.model.capture_checkpoint() {
+            Ok(ckpt) => self.checkpoints.insert(self.cached_tokens.clone(), ckpt),
+            Err(e) => eprintln!("  [checkpoint-warn] capture_checkpoint failed: {e}"),
         }
     }
 

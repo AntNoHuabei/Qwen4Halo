@@ -284,7 +284,7 @@ fn handle_chat_completions(
         let mut parser =
             StreamingOutputParser::new(tools_enabled, parsed.tools.as_deref(), enable_thinking);
         let mut reasoning_accum = String::new();
-        let (_, stats) = session.generate_messages(&messages, &params, |piece| {
+        let (_, stats) = match session.generate_messages(&messages, &params, |piece| {
             for ev in parser.push(piece) {
                 for delta in delta_to_json_list(ev, &mut reasoning_accum) {
                     let chunk = SseChunk {
@@ -307,7 +307,30 @@ fn handle_chat_completions(
                 }
             }
             Ok(true)
-        })?;
+        }) {
+            Ok(res) => res,
+            Err(e) => {
+                eprintln!("[server error] stream generation failed: {e}");
+                let err_chunk = SseChunk {
+                    id: &req_id,
+                    object: "chat.completion.chunk",
+                    created,
+                    model: &model_name,
+                    system_fingerprint: SYSTEM_FINGERPRINT,
+                    choices: vec![SseChoice {
+                        index: 0,
+                        delta: json!({"content": format!("\n\n[Qwen4Halo Server Error: {e}]")}),
+                        finish_reason: Some("stop"),
+                    }],
+                    usage: None,
+                    timings: None,
+                };
+                let _ = send_chunk(stream, &err_chunk);
+                let _ = writeln!(stream, "data: [DONE]\n");
+                let _ = stream.flush();
+                return Ok(());
+            }
+        };
 
         for ev in parser.flush() {
             for delta in delta_to_json_list(ev, &mut reasoning_accum) {
