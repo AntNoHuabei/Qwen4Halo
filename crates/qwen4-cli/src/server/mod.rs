@@ -472,6 +472,77 @@ fn handle_chat_completions(
     )
 }
 
+fn build_model_object(session: &ChatSession, cfg: &ServerDefaults) -> Value {
+    let max_seq = session.model.kv_cache.max_seq_len;
+    let has_mtp = session.model.mtp.is_some();
+    json!({
+        "id": MODEL_ID,
+        "object": "model",
+        "created": unix_timestamp(),
+        "owned_by": "qwen4halo",
+        "root": MODEL_ID,
+        "parent": Value::Null,
+        "max_model_len": max_seq,
+        "context_length": max_seq,
+        "meta": {
+            "vocab_size": session.model.config.text_config.vocab_size,
+            "n_ctx_train": max_seq,
+            "kv_quant": session.model.kv_cache.quant_mode.as_str(),
+            "mtp_enabled": cfg.mtp && has_mtp
+        }
+    })
+}
+
+fn handle_list_models(
+    stream: &mut TcpStream,
+    session: &ChatSession,
+    cfg: &ServerDefaults,
+) -> Result<()> {
+    write_json_response(
+        stream,
+        "200 OK",
+        &json!({
+            "object": "list",
+            "data": [build_model_object(session, cfg)]
+        }),
+    )
+}
+
+fn handle_get_model(
+    stream: &mut TcpStream,
+    model_id: &str,
+    session: &ChatSession,
+    cfg: &ServerDefaults,
+) -> Result<()> {
+    if model_id == MODEL_ID {
+        write_json_response(stream, "200 OK", &build_model_object(session, cfg))
+    } else {
+        write_json_response(
+            stream,
+            "404 Not Found",
+            &json!({
+                "error": {
+                    "message": format!("The model '{model_id}' does not exist"),
+                    "type": "invalid_request_error",
+                    "param": "model",
+                    "code": "model_not_found"
+                }
+            }),
+        )
+    }
+}
+
+fn normalize_path(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() { "/" } else { trimmed }
+}
+
+fn extract_model_id(path: &str) -> Option<&str> {
+    path.strip_prefix("/v1/models/")
+        .or_else(|| path.strip_prefix("/models/"))
+        .filter(|id| !id.is_empty() && !id.contains('/'))
+}
+
 fn handle_client(
     mut stream: TcpStream,
     session: &mut ChatSession,
@@ -485,29 +556,29 @@ fn handle_client(
         return write_cors_preflight(&mut stream);
     }
 
-    match (req.method.as_str(), req.path.as_str()) {
+    let path = normalize_path(&req.path);
+    match (req.method.as_str(), path) {
         ("GET", "/") | ("GET", "/index.html") => write_html_response(&mut stream, CONSOLE_HTML),
-        ("GET", "/health") => handle_health(&mut stream, session, asr, cfg),
-        ("GET", "/v1/models") => write_json_response(
-            &mut stream,
-            "200 OK",
-            &json!({
-                "object": "list",
-                "data": [{
-                    "id": MODEL_ID,
-                    "object": "model",
-                    "created": unix_timestamp(),
-                    "owned_by": "qwen4halo"
-                }]
-            }),
-        ),
-        ("POST", "/v1/audio/transcriptions") => handle_audio_transcriptions(&mut stream, &req, asr),
-        ("POST", "/v1/chat/completions") => handle_chat_completions(&mut stream, &req, session, cfg),
-        _ => write_json_response(
-            &mut stream,
-            "404 Not Found",
-            &json!({"error": {"message": format!("Unknown endpoint {} {}", req.method, req.path), "type": "not_found"}}),
-        ),
+        ("GET", "/health") | ("GET", "/v1/health") => handle_health(&mut stream, session, asr, cfg),
+        ("GET", "/models") | ("GET", "/v1/models") => handle_list_models(&mut stream, session, cfg),
+        ("GET", p) if extract_model_id(p).is_some() => {
+            let model_id = extract_model_id(p).unwrap();
+            handle_get_model(&mut stream, model_id, session, cfg)
+        }
+        ("POST", "/v1/audio/transcriptions") | ("POST", "/audio/transcriptions") => {
+            handle_audio_transcriptions(&mut stream, &req, asr)
+        }
+        ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") => {
+            handle_chat_completions(&mut stream, &req, session, cfg)
+        }
+        _ => {
+            eprintln!("[server 404] {} {}", req.method, req.path);
+            write_json_response(
+                &mut stream,
+                "404 Not Found",
+                &json!({"error": {"message": format!("Unknown endpoint {} {}", req.method, req.path), "type": "not_found"}}),
+            )
+        }
     }
 }
 
@@ -559,7 +630,7 @@ pub fn run_openai_server(
     println!("Endpoints:");
     println!("  GET  http://{addr}/                         (Multimodal Voice + Live Video Console)");
     println!("  GET  http://{addr}/health");
-    println!("  GET  http://{addr}/v1/models");
+    println!("  GET  http://{addr}/v1/models                (also /models, /v1/models/{{id}})");
     println!("  POST http://{addr}/v1/chat/completions      (stream, vision, video-pairs, tools, reasoning)");
     println!("  POST http://{addr}/v1/audio/transcriptions  (Whisper-compatible SenseVoice ASR)");
     println!("Press Ctrl+C to stop.\n");
@@ -575,4 +646,23 @@ pub fn run_openai_server(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_path_normalization_and_model_id_extraction() {
+        assert_eq!(normalize_path("/"), "/");
+        assert_eq!(normalize_path("/models/"), "/models");
+        assert_eq!(normalize_path("/v1/models/"), "/v1/models");
+        assert_eq!(normalize_path("/v1/models/qwen4-35b-a3b/"), "/v1/models/qwen4-35b-a3b");
+
+        assert_eq!(extract_model_id("/v1/models/qwen4-35b-a3b"), Some("qwen4-35b-a3b"));
+        assert_eq!(extract_model_id("/models/qwen4-35b-a3b"), Some("qwen4-35b-a3b"));
+        assert_eq!(extract_model_id("/v1/models"), None);
+        assert_eq!(extract_model_id("/models"), None);
+        assert_eq!(extract_model_id("/v1/models/a/b"), None);
+    }
 }
