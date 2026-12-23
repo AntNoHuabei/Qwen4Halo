@@ -238,6 +238,18 @@ impl DeviceBuffer {
         }
     }
 
+    pub fn zero_on(&self, stream: &HipStream) -> Result<()> {
+        if self.len == 0 {
+            return Ok(());
+        }
+        unsafe {
+            self.api.check(
+                "hipMemsetAsync",
+                (self.api.hipMemsetAsync)(self.ptr, 0, self.len, stream.raw()),
+            )
+        }
+    }
+
     pub fn copy_from_host_bytes(&self, src: &[u8]) -> Result<()> {
         if src.is_empty() {
             return Ok(());
@@ -259,6 +271,33 @@ impl DeviceBuffer {
                 ),
             )
         }
+    }
+
+    /// Stream-ordered H2D copy on `stream` (never touches legacy stream 0).
+    /// Synchronizes `stream` after queueing so temporary Rust stack/heap slices stay valid.
+    pub fn copy_from_host_bytes_on(&self, stream: &HipStream, src: &[u8]) -> Result<()> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        assert!(
+            src.len() <= self.len,
+            "copy_from_host_bytes_on: src len {} > device buf len {}",
+            src.len(),
+            self.len
+        );
+        unsafe {
+            self.api.check(
+                "hipMemcpyAsync(H2D)",
+                (self.api.hipMemcpyAsync)(
+                    self.ptr,
+                    src.as_ptr() as *const c_void,
+                    src.len(),
+                    HIP_MEMCPY_HOST_TO_DEVICE,
+                    stream.raw(),
+                ),
+            )?;
+        }
+        stream.synchronize()
     }
 
     pub fn copy_to_host_bytes(&self, dst: &mut [u8]) -> Result<()> {
@@ -284,11 +323,44 @@ impl DeviceBuffer {
         }
     }
 
+    /// Stream-ordered D2H copy on `stream` followed by `stream.synchronize()` (never touches legacy stream 0).
+    pub fn copy_to_host_bytes_on(&self, stream: &HipStream, dst: &mut [u8]) -> Result<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        assert!(
+            dst.len() <= self.len,
+            "copy_to_host_bytes_on: dst len {} > device buf len {}",
+            dst.len(),
+            self.len
+        );
+        unsafe {
+            self.api.check(
+                "hipMemcpyAsync(D2H)",
+                (self.api.hipMemcpyAsync)(
+                    dst.as_mut_ptr() as *mut c_void,
+                    self.ptr as *const c_void,
+                    dst.len(),
+                    HIP_MEMCPY_DEVICE_TO_HOST,
+                    stream.raw(),
+                ),
+            )?;
+        }
+        stream.synchronize()
+    }
+
     pub fn copy_from_slice<T: Copy>(&self, src: &[T]) -> Result<()> {
         let bytes = unsafe {
             std::slice::from_raw_parts(src.as_ptr() as *const u8, std::mem::size_of_val(src))
         };
         self.copy_from_host_bytes(bytes)
+    }
+
+    pub fn copy_from_slice_on<T: Copy>(&self, stream: &HipStream, src: &[T]) -> Result<()> {
+        let bytes = unsafe {
+            std::slice::from_raw_parts(src.as_ptr() as *const u8, std::mem::size_of_val(src))
+        };
+        self.copy_from_host_bytes_on(stream, bytes)
     }
 
     pub fn copy_to_slice<T: Copy>(&self, dst: &mut [T]) -> Result<()> {
@@ -301,8 +373,22 @@ impl DeviceBuffer {
         self.copy_to_host_bytes(bytes)
     }
 
+    pub fn copy_to_slice_on<T: Copy>(&self, stream: &HipStream, dst: &mut [T]) -> Result<()> {
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                dst.as_mut_ptr() as *mut u8,
+                std::mem::size_of_val(dst),
+            )
+        };
+        self.copy_to_host_bytes_on(stream, bytes)
+    }
+
     pub fn copy_from_device(&self, src: &DeviceBuffer) -> Result<()> {
         self.copy_from_device_region(0, src, 0, src.len)
+    }
+
+    pub fn copy_from_device_on(&self, stream: &HipStream, src: &DeviceBuffer) -> Result<()> {
+        self.copy_from_device_region_on(stream, 0, src, 0, src.len)
     }
 
     pub fn copy_from_device_region(
@@ -335,6 +421,48 @@ impl DeviceBuffer {
             self.api.check(
                 "hipMemcpy(D2D)",
                 (self.api.hipMemcpy)(dst_p, src_p, bytes, HIP_MEMCPY_DEVICE_TO_DEVICE),
+            )
+        }
+    }
+
+    /// Stream-ordered async D2D copy on `stream` (zero cross-stream sync hazards with HIP Graphs).
+    pub fn copy_from_device_region_on(
+        &self,
+        stream: &HipStream,
+        dst_offset: usize,
+        src: &DeviceBuffer,
+        src_offset: usize,
+        bytes: usize,
+    ) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        assert!(
+            dst_offset + bytes <= self.len,
+            "copy_from_device_region_on: dst range {}..{} > {}",
+            dst_offset,
+            dst_offset + bytes,
+            self.len
+        );
+        assert!(
+            src_offset + bytes <= src.len,
+            "copy_from_device_region_on: src range {}..{} > {}",
+            src_offset,
+            src_offset + bytes,
+            src.len
+        );
+        unsafe {
+            let dst_p = (self.ptr as *mut u8).add(dst_offset) as *mut c_void;
+            let src_p = (src.ptr as *const u8).add(src_offset) as *const c_void;
+            self.api.check(
+                "hipMemcpyAsync(D2D)",
+                (self.api.hipMemcpyAsync)(
+                    dst_p,
+                    src_p,
+                    bytes,
+                    HIP_MEMCPY_DEVICE_TO_DEVICE,
+                    stream.raw(),
+                ),
             )
         }
     }

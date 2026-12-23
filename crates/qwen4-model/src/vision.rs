@@ -556,11 +556,11 @@ impl Qwen4VisionEncoder {
             )?);
         }
         let sc = self.scratch.as_ref().unwrap();
-        sc.patches_dev.copy_from_slice(&patches)?;
-        sc.idx_dev.copy_from_slice(&interp_idx)?;
-        sc.w_dev.copy_from_slice(&interp_w)?;
-        sc.cos_dev.copy_from_slice(&cos_table)?;
-        sc.sin_dev.copy_from_slice(&sin_table)?;
+        sc.patches_dev.copy_from_slice_on(stream, &patches)?;
+        sc.idx_dev.copy_from_slice_on(stream, &interp_idx)?;
+        sc.w_dev.copy_from_slice_on(stream, &interp_w)?;
+        sc.cos_dev.copy_from_slice_on(stream, &cos_table)?;
+        sc.sin_dev.copy_from_slice_on(stream, &sin_table)?;
 
         let sl = seq_len as u32;
         let hs = self.hidden_size as u32;
@@ -698,7 +698,7 @@ impl Qwen4VisionEncoder {
 
         stream.synchronize()?;
         let mut embeddings = vec![0.0f32; num_merged * self.out_hidden_size];
-        sc.out_dev.copy_to_slice(&mut embeddings)?;
+        sc.out_dev.copy_to_slice_on(stream, &mut embeddings)?;
 
         Ok(EncodedImage {
             embeddings,

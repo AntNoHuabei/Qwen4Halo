@@ -167,25 +167,43 @@ impl Qwen4Kernels {
         m: u32,
         k: u32,
     ) -> Result<()> {
+        // `gemm_q8g32_batch_f32` allocates `float acc[PREFILL_MAX_B=8]` on device stack;
+        // chunk larger batches into <= 8-token tiles to prevent stack buffer overflow.
         let mut qp = w_qs.as_ptr();
         let mut sp = w_scales.as_ptr();
-        let mut xp = x.as_ptr();
-        let mut yp = y.as_ptr();
-        let mut bb = batch;
         let mut mm = m;
         let mut kk = k;
-        let mut params = [
-            &mut qp as *mut _ as *mut c_void,
-            &mut sp as *mut _ as *mut c_void,
-            &mut xp as *mut _ as *mut c_void,
-            &mut yp as *mut _ as *mut c_void,
-            &mut bb as *mut _ as *mut c_void,
-            &mut mm as *mut _ as *mut c_void,
-            &mut kk as *mut _ as *mut c_void,
-        ];
-        unsafe {
-            self.fn_gemm_q8g32_batch.launch([m.div_ceil(8), 1, 1], [256, 1, 1], 0, stream, &mut params)
+        let x_base = x.as_ptr() as *const u8;
+        let y_base = y.as_ptr() as *mut u8;
+        let x_row_bytes = (k as usize) * std::mem::size_of::<f32>();
+        let y_row_bytes = (m as usize) * std::mem::size_of::<f32>();
+        let mut off = 0u32;
+        while off < batch {
+            let chunk = (batch - off).min(8);
+            let mut xp = unsafe { x_base.add((off as usize) * x_row_bytes) as *mut c_void };
+            let mut yp = unsafe { y_base.add((off as usize) * y_row_bytes) as *mut c_void };
+            let mut bb = chunk;
+            let mut params = [
+                &mut qp as *mut _ as *mut c_void,
+                &mut sp as *mut _ as *mut c_void,
+                &mut xp as *mut _ as *mut c_void,
+                &mut yp as *mut _ as *mut c_void,
+                &mut bb as *mut _ as *mut c_void,
+                &mut mm as *mut _ as *mut c_void,
+                &mut kk as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                self.fn_gemm_q8g32_batch.launch(
+                    [m.div_ceil(8), 1, 1],
+                    [256, 1, 1],
+                    0,
+                    stream,
+                    &mut params,
+                )?;
+            }
+            off += chunk;
         }
+        Ok(())
     }
 
     pub fn hc_down_inject_batch_q4g64_f32(

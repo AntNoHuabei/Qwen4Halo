@@ -70,8 +70,8 @@ impl Qwen4Model {
             let mut kb = vec![0u8; active_kv_bytes];
             let mut vb = vec![0u8; active_kv_bytes];
             if active_kv_bytes > 0 {
-                kc.copy_to_host_bytes(&mut kb)?;
-                vc.copy_to_host_bytes(&mut vb)?;
+                kc.copy_to_host_bytes_on(&self.stream, &mut kb)?;
+                vc.copy_to_host_bytes_on(&self.stream, &mut vb)?;
             }
             kv_k.push(kb);
             kv_v.push(vb);
@@ -83,8 +83,8 @@ impl Qwen4Model {
             let mut ksb = vec![0u8; active_scale_bytes];
             let mut vsb = vec![0u8; active_scale_bytes];
             if active_scale_bytes > 0 {
-                ks.copy_to_host_bytes(&mut ksb)?;
-                vs.copy_to_host_bytes(&mut vsb)?;
+                ks.copy_to_host_bytes_on(&self.stream, &mut ksb)?;
+                vs.copy_to_host_bytes_on(&self.stream, &mut vsb)?;
             }
             kv_k_scales.push(ksb);
             kv_v_scales.push(vsb);
@@ -100,8 +100,8 @@ impl Qwen4Model {
         {
             let mut sb = vec![0u8; ssm.len()];
             let mut cb = vec![0u8; conv.len()];
-            ssm.copy_to_host_bytes(&mut sb)?;
-            conv.copy_to_host_bytes(&mut cb)?;
+            ssm.copy_to_host_bytes_on(&self.stream, &mut sb)?;
+            conv.copy_to_host_bytes_on(&self.stream, &mut cb)?;
             ssm_states.push(sb);
             conv_states.push(cb);
         }
@@ -110,13 +110,13 @@ impl Qwen4Model {
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             if let Some(ref ple) = layer.ple {
                 let mut cb = vec![0u8; ple.conv_state.len()];
-                ple.conv_state.copy_to_host_bytes(&mut cb)?;
+                ple.conv_state.copy_to_host_bytes_on(&self.stream, &mut cb)?;
                 ple_states.push((layer_idx, cb, ple.token_history));
             }
         }
 
         let mut hc_streams = vec![0u8; self.hc_streams.len()];
-        self.hc_streams.copy_to_host_bytes(&mut hc_streams)?;
+        self.hc_streams.copy_to_host_bytes_on(&self.stream, &mut hc_streams)?;
 
         let mtp_state = if let Some(ref mtp) = self.mtp {
             let mtp_rows = mtp.seq_pos.max(self.seq_pos).min(self.kv_cache.max_seq_len);
@@ -127,14 +127,14 @@ impl Qwen4Model {
             let mut mks = vec![0u8; mtp_sc_bytes];
             let mut mvs = vec![0u8; mtp_sc_bytes];
             if mtp_bytes > 0 {
-                mtp.k_cache.copy_to_host_bytes(&mut mk)?;
-                mtp.v_cache.copy_to_host_bytes(&mut mv)?;
+                mtp.k_cache.copy_to_host_bytes_on(&self.stream, &mut mk)?;
+                mtp.v_cache.copy_to_host_bytes_on(&self.stream, &mut mv)?;
             }
             if mtp_sc_bytes > 0
                 && let (Some(ks), Some(vs)) = (&mtp.k_scales, &mtp.v_scales)
             {
-                ks.copy_to_host_bytes(&mut mks)?;
-                vs.copy_to_host_bytes(&mut mvs)?;
+                ks.copy_to_host_bytes_on(&self.stream, &mut mks)?;
+                vs.copy_to_host_bytes_on(&self.stream, &mut mvs)?;
             }
             Some(MtpCheckpointState {
                 seq_pos: mtp.seq_pos,
@@ -188,8 +188,8 @@ impl Qwen4Model {
             .zip(ckpt.kv_k.iter().zip(ckpt.kv_v.iter()))
         {
             if !kb.is_empty() {
-                kc.copy_from_host_bytes(kb)?;
-                vc.copy_from_host_bytes(vb)?;
+                kc.copy_from_host_bytes_on(&self.stream, kb)?;
+                vc.copy_from_host_bytes_on(&self.stream, vb)?;
             }
         }
 
@@ -201,8 +201,8 @@ impl Qwen4Model {
             .zip(ckpt.kv_k_scales.iter().zip(ckpt.kv_v_scales.iter()))
         {
             if !ksb.is_empty() {
-                ks.copy_from_host_bytes(ksb)?;
-                vs.copy_from_host_bytes(vsb)?;
+                ks.copy_from_host_bytes_on(&self.stream, ksb)?;
+                vs.copy_from_host_bytes_on(&self.stream, vsb)?;
             }
         }
 
@@ -213,31 +213,31 @@ impl Qwen4Model {
             .zip(self.linear_states.conv_states.iter())
             .zip(ckpt.ssm_states.iter().zip(ckpt.conv_states.iter()))
         {
-            ssm.copy_from_host_bytes(sb)?;
-            conv.copy_from_host_bytes(cb)?;
+            ssm.copy_from_host_bytes_on(&self.stream, sb)?;
+            conv.copy_from_host_bytes_on(&self.stream, cb)?;
         }
 
         for (layer_idx, cb, hist) in &ckpt.ple_states {
             if let Some(layer) = self.layers.get_mut(*layer_idx)
                 && let Some(ref mut ple) = layer.ple
             {
-                ple.conv_state.copy_from_host_bytes(cb)?;
+                ple.conv_state.copy_from_host_bytes_on(&self.stream, cb)?;
                 ple.token_history = *hist;
             }
         }
 
-        self.hc_streams.copy_from_host_bytes(&ckpt.hc_streams)?;
+        self.hc_streams.copy_from_host_bytes_on(&self.stream, &ckpt.hc_streams)?;
 
         if let (Some(mtp), Some(ms)) = (self.mtp.as_mut(), ckpt.mtp_state.as_ref()) {
             if !ms.k_data.is_empty() {
-                mtp.k_cache.copy_from_host_bytes(&ms.k_data)?;
-                mtp.v_cache.copy_from_host_bytes(&ms.v_data)?;
+                mtp.k_cache.copy_from_host_bytes_on(&self.stream, &ms.k_data)?;
+                mtp.v_cache.copy_from_host_bytes_on(&self.stream, &ms.v_data)?;
             }
             if !ms.k_scales.is_empty()
                 && let (Some(ks), Some(vs)) = (&mtp.k_scales, &mtp.v_scales)
             {
-                ks.copy_from_host_bytes(&ms.k_scales)?;
-                vs.copy_from_host_bytes(&ms.v_scales)?;
+                ks.copy_from_host_bytes_on(&self.stream, &ms.k_scales)?;
+                vs.copy_from_host_bytes_on(&self.stream, &ms.v_scales)?;
             }
             mtp.seq_pos = ms.seq_pos;
         }

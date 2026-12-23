@@ -520,9 +520,9 @@ impl Qwen4Model {
                     self.ops.mul_sigmoid_inplace_f32(
                         &self.stream, &ps.full_attn_out, &ps.full_gate, batch * nqh * hd,
                     )?;
-                    // 32K+ 超长上下文下每完成 1 层 Full Attention 主动切分 WDDM 命令包，
-                    // 将单次 GPU 提交严格压在 <200ms 内，彻底杜绝 64K~1M Prefill 触发 2s TDR
-                    if !prof && base_kv_pos >= 32_768 {
+                    // 大分块（B>=256，40 层合包可达 1.5s）或 16K+ 长上下文下，每完成 1 层 Full Attention
+                    // 主动切分 WDDM 命令包，将单次 GPU 提交严格压在 ~150ms 内，彻底杜绝桌面共享核显触发 2s TDR
+                    if !prof && (batch >= 256 || base_kv_pos >= 16_384) {
                         self.stream.synchronize()?;
                     }
                     if let Some(t) = t1 {
@@ -725,9 +725,9 @@ impl Qwen4Model {
         let rot_dim = ((tc.head_dim as f64) * tc.partial_rotary_factor).round() as u32;
         let theta = tc.mtp.as_ref().map(|m| m.rope_theta as f32).unwrap_or(10_000_000.0);
 
-        self.prefill_scratch.token_ids.copy_from_slice(next_chunk)?;
+        self.prefill_scratch.token_ids.copy_from_slice_on(&self.stream, next_chunk)?;
         let mtp_pos: Vec<i32> = (0..b).map(|i| (base_pos + i) as i32).collect();
-        self.prefill_scratch.pos_t.copy_from_slice(&mtp_pos)?;
+        self.prefill_scratch.pos_t.copy_from_slice_on(&self.stream, &mtp_pos)?;
 
         let mtp = self.mtp.as_ref().unwrap();
         let ps = &self.prefill_scratch;
@@ -842,19 +842,19 @@ impl Qwen4Model {
                     for &tok in chunk {
                         ple_flat.extend_from_slice(&ple.lookup_embedding_f32(tok, heads_per_ngram));
                     }
-                    self.prefill_scratch.ple_embed.copy_from_slice(&ple_flat)?;
+                    self.prefill_scratch.ple_embed.copy_from_slice_on(&self.stream, &ple_flat)?;
                     has_ple_layer = Some(li);
                     break;
                 }
             }
 
-            self.prefill_scratch.token_ids.copy_from_slice(chunk)?;
+            self.prefill_scratch.token_ids.copy_from_slice_on(&self.stream, chunk)?;
             let rpos: Vec<i32> = (0..b)
                 .map(|i| (base_pos + i) as i32 + self.rope_pos_delta)
                 .collect();
-            self.prefill_scratch.pos_t.copy_from_slice(&rpos)?;
-            self.prefill_scratch.pos_h.copy_from_slice(&rpos)?;
-            self.prefill_scratch.pos_w.copy_from_slice(&rpos)?;
+            self.prefill_scratch.pos_t.copy_from_slice_on(&self.stream, &rpos)?;
+            self.prefill_scratch.pos_h.copy_from_slice_on(&self.stream, &rpos)?;
+            self.prefill_scratch.pos_w.copy_from_slice_on(&self.stream, &rpos)?;
 
             self.run_prefill_chunk_40_layers(b as u32, base_pos as u32, has_ple_layer, true)?;
             self.seq_pos += b;
@@ -906,7 +906,7 @@ impl Qwen4Model {
                     for _ in 0..b {
                         ple_flat.extend_from_slice(&ple.lookup_embedding_f32(ple_token_id, heads_per_ngram));
                     }
-                    self.prefill_scratch.ple_embed.copy_from_slice(&ple_flat)?;
+                    self.prefill_scratch.ple_embed.copy_from_slice_on(&self.stream, &ple_flat)?;
                     has_ple_layer = Some(li);
                     break;
                 }
@@ -914,10 +914,10 @@ impl Qwen4Model {
 
             self.prefill_scratch
                 .block_in
-                .copy_from_slice(&embeds_flat[offset * hidden..end * hidden])?;
-            self.prefill_scratch.pos_t.copy_from_slice(&pos_t[offset..end])?;
-            self.prefill_scratch.pos_h.copy_from_slice(&pos_h[offset..end])?;
-            self.prefill_scratch.pos_w.copy_from_slice(&pos_w[offset..end])?;
+                .copy_from_slice_on(&self.stream, &embeds_flat[offset * hidden..end * hidden])?;
+            self.prefill_scratch.pos_t.copy_from_slice_on(&self.stream, &pos_t[offset..end])?;
+            self.prefill_scratch.pos_h.copy_from_slice_on(&self.stream, &pos_h[offset..end])?;
+            self.prefill_scratch.pos_w.copy_from_slice_on(&self.stream, &pos_w[offset..end])?;
 
             self.run_prefill_chunk_40_layers(b as u32, base_pos as u32, has_ple_layer, false)?;
             self.seq_pos += b;

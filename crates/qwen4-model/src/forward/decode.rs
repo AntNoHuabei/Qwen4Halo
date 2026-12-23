@@ -607,18 +607,18 @@ impl Qwen4Model {
         for (li, layer) in self.layers.iter_mut().enumerate() {
             if let Some(ref mut ple) = layer.ple {
                 let ple_vec = ple.lookup_embedding_f32(token_id, heads_per_ngram);
-                self.ple_embed.copy_from_slice(&ple_vec)?;
+                self.ple_embed.copy_from_slice_on(&self.stream, &ple_vec)?;
                 has_ple_layer = Some(li);
                 break;
             }
         }
-        self.token_id_dev.copy_from_slice(&[token_id])?;
+        self.token_id_dev.copy_from_slice_on(&self.stream, &[token_id])?;
         let kv_pos = self.seq_pos as i32;
         let rope_pos = kv_pos + self.rope_pos_delta;
-        self.pos_dev.copy_from_slice(&[kv_pos])?;
-        self.rope_pos_t_dev.copy_from_slice(&[rope_pos])?;
-        self.rope_pos_h_dev.copy_from_slice(&[rope_pos])?;
-        self.rope_pos_w_dev.copy_from_slice(&[rope_pos])?;
+        self.pos_dev.copy_from_slice_on(&self.stream, &[kv_pos])?;
+        self.rope_pos_t_dev.copy_from_slice_on(&self.stream, &[rope_pos])?;
+        self.rope_pos_h_dev.copy_from_slice_on(&self.stream, &[rope_pos])?;
+        self.rope_pos_w_dev.copy_from_slice_on(&self.stream, &[rope_pos])?;
         Ok(has_ple_layer)
     }
 
@@ -633,7 +633,7 @@ impl Qwen4Model {
         }
         self.stream.synchronize()?;
         let mut logits = vec![0.0f32; self.config.text_config.vocab_size];
-        self.logits_dev.copy_to_slice(&mut logits)?;
+        self.logits_dev.copy_to_slice_on(&self.stream, &mut logits)?;
         Ok(Some(logits))
     }
 
@@ -671,16 +671,16 @@ impl Qwen4Model {
         for (li, layer) in self.layers.iter_mut().enumerate() {
             if let Some(ref mut ple) = layer.ple {
                 let ple_vec = ple.lookup_embedding_f32(ple_token_id, heads_per_ngram);
-                self.ple_embed.copy_from_slice(&ple_vec)?;
+                self.ple_embed.copy_from_slice_on(&self.stream, &ple_vec)?;
                 has_ple_layer = Some(li);
                 break;
             }
         }
-        self.block_in.copy_from_slice(embed_f32)?;
-        self.pos_dev.copy_from_slice(&[self.seq_pos as i32])?;
-        self.rope_pos_t_dev.copy_from_slice(&[pos_t])?;
-        self.rope_pos_h_dev.copy_from_slice(&[pos_h])?;
-        self.rope_pos_w_dev.copy_from_slice(&[pos_w])?;
+        self.block_in.copy_from_slice_on(&self.stream, embed_f32)?;
+        self.pos_dev.copy_from_slice_on(&self.stream, &[self.seq_pos as i32])?;
+        self.rope_pos_t_dev.copy_from_slice_on(&self.stream, &[pos_t])?;
+        self.rope_pos_h_dev.copy_from_slice_on(&self.stream, &[pos_h])?;
+        self.rope_pos_w_dev.copy_from_slice_on(&self.stream, &[pos_w])?;
 
         self.enqueue_forward_kernels(has_ple_layer, compute_logits, false, false)?;
         self.seq_pos += 1;
@@ -690,7 +690,7 @@ impl Qwen4Model {
         }
         self.stream.synchronize()?;
         let mut logits = vec![0.0f32; self.config.text_config.vocab_size];
-        self.logits_dev.copy_to_slice(&mut logits)?;
+        self.logits_dev.copy_to_slice_on(&self.stream, &mut logits)?;
         Ok(Some(logits))
     }
 
@@ -712,7 +712,7 @@ impl Qwen4Model {
         self.kv_cache.seq_len = self.seq_pos;
 
         let mut next = [0u32; 1];
-        self.argmax_out_dev.copy_to_slice(&mut next)?;
+        self.argmax_out_dev.copy_to_slice_on(&self.stream, &mut next)?;
         Ok(next[0])
     }
 

@@ -273,8 +273,8 @@ impl Qwen4Model {
         if self.mtp.is_none() {
             return Ok(None);
         }
-        self.token_id_dev.copy_from_slice(&[next_token_id])?;
-        self.pos_dev.copy_from_slice(&[mtp_pos as i32])?;
+        self.token_id_dev.copy_from_slice_on(&self.stream, &[next_token_id])?;
+        self.pos_dev.copy_from_slice_on(&self.stream, &[mtp_pos as i32])?;
 
         if self.mtp.as_ref().unwrap().mtp_graph.is_none() {
             self.stream.synchronize()?;
@@ -295,7 +295,7 @@ impl Qwen4Model {
         self.mtp.as_mut().unwrap().seq_pos = mtp_pos + 1;
 
         let mut draft = [0u32; 1];
-        self.argmax_out_dev.copy_to_slice(&mut draft)?;
+        self.argmax_out_dev.copy_to_slice_on(&self.stream, &mut draft)?;
         Ok(Some(draft[0]))
     }
 
@@ -304,8 +304,8 @@ impl Qwen4Model {
         if self.mtp.is_none() {
             return Ok(None);
         }
-        self.token_id_dev.copy_from_slice(&[next_token_id])?;
-        self.pos_dev.copy_from_slice(&[mtp_pos as i32])?;
+        self.token_id_dev.copy_from_slice_on(&self.stream, &[next_token_id])?;
+        self.pos_dev.copy_from_slice_on(&self.stream, &[mtp_pos as i32])?;
 
         if self.mtp.as_ref().unwrap().mtp_graph.is_none() {
             self.stream.synchronize()?;
@@ -326,7 +326,7 @@ impl Qwen4Model {
         self.mtp.as_mut().unwrap().seq_pos = mtp_pos + 1;
 
         let mut logits = vec![0.0f32; self.config.text_config.vocab_size];
-        self.logits_dev.copy_to_slice(&mut logits)?;
+        self.logits_dev.copy_to_slice_on(&self.stream, &mut logits)?;
         Ok(Some(logits))
     }
 
@@ -339,8 +339,8 @@ impl Qwen4Model {
         if self.mtp.is_none() {
             return Ok(None);
         }
-        self.token_id_dev.copy_from_slice(&[next_token_id])?;
-        self.pos_dev.copy_from_slice(&[mtp_pos as i32])?;
+        self.token_id_dev.copy_from_slice_on(&self.stream, &[next_token_id])?;
+        self.pos_dev.copy_from_slice_on(&self.stream, &[mtp_pos as i32])?;
 
         if self.mtp.as_ref().unwrap().mtp_graph.is_none() {
             self.stream.synchronize()?;
@@ -374,10 +374,10 @@ impl Qwen4Model {
         }
         {
             let mtp = self.mtp.as_ref().unwrap();
-            mtp.mtp_chain_in.copy_from_device(&mtp.mtp_streams)?;
+            mtp.mtp_chain_in.copy_from_device_on(&self.stream, &mtp.mtp_streams)?;
         }
-        self.token_id_dev.copy_from_slice(&[prev_draft])?;
-        self.pos_dev.copy_from_slice(&[mtp_pos as i32])?;
+        self.token_id_dev.copy_from_slice_on(&self.stream, &[prev_draft])?;
+        self.pos_dev.copy_from_slice_on(&self.stream, &[mtp_pos as i32])?;
 
         if self.mtp.as_ref().unwrap().mtp_chain_graph.is_none() {
             self.stream.synchronize()?;
@@ -408,10 +408,10 @@ impl Qwen4Model {
         }
         {
             let mtp = self.mtp.as_ref().unwrap();
-            mtp.mtp_chain_in.copy_from_device(&mtp.mtp_streams)?;
+            mtp.mtp_chain_in.copy_from_device_on(&self.stream, &mtp.mtp_streams)?;
         }
-        self.token_id_dev.copy_from_slice(&[prev_draft])?;
-        self.pos_dev.copy_from_slice(&[mtp_pos as i32])?;
+        self.token_id_dev.copy_from_slice_on(&self.stream, &[prev_draft])?;
+        self.pos_dev.copy_from_slice_on(&self.stream, &[mtp_pos as i32])?;
 
         if self.mtp.as_ref().unwrap().mtp_chain_graph.is_none() {
             self.stream.synchronize()?;
@@ -432,7 +432,7 @@ impl Qwen4Model {
         self.mtp.as_mut().unwrap().seq_pos = mtp_pos + 1;
 
         let mut draft = [0u32; 1];
-        self.argmax_out_dev.copy_to_slice(&mut draft)?;
+        self.argmax_out_dev.copy_to_slice_on(&self.stream, &mut draft)?;
         Ok(Some(draft[0]))
     }
 
@@ -442,8 +442,8 @@ impl Qwen4Model {
         if self.mtp.is_none() {
             return Ok(());
         }
-        self.token_id_dev.copy_from_slice(&[next_token_id])?;
-        self.pos_dev.copy_from_slice(&[mtp_pos as i32])?;
+        self.token_id_dev.copy_from_slice_on(&self.stream, &[next_token_id])?;
+        self.pos_dev.copy_from_slice_on(&self.stream, &[mtp_pos as i32])?;
 
         if self.mtp.as_ref().unwrap().mtp_kv_only_graph.is_none() {
             self.stream.synchronize()?;
@@ -460,7 +460,6 @@ impl Qwen4Model {
             .as_ref()
             .unwrap()
             .launch(&self.stream)?;
-        // 同步等待图执行完成，防止紧随其后的 stream-0 D2D 拷贝覆写 hc_streams / token_id_dev / pos_dev
         self.stream.synchronize()?;
         self.mtp.as_mut().unwrap().seq_pos = mtp_pos + 1;
         Ok(())
@@ -1035,16 +1034,16 @@ impl Qwen4Model {
         for (li, layer) in self.layers.iter_mut().enumerate() {
             if let Some(ref mut ple) = layer.ple {
                 let ple_vec2 = ple.lookup_embedding2_f32(tok0, draft, heads_per_ngram);
-                self.ple_embed2.copy_from_slice(&ple_vec2)?;
+                self.ple_embed2.copy_from_slice_on(&self.stream, &ple_vec2)?;
                 has_ple_layer = Some(li);
                 break;
             }
         }
-        self.token_ids2_dev.copy_from_slice(&[tok0, draft])?;
+        self.token_ids2_dev.copy_from_slice_on(&self.stream, &[tok0, draft])?;
         let p = self.seq_pos as i32;
         let rp = p + self.rope_pos_delta;
-        self.pos2_dev.copy_from_slice(&[p, p + 1])?;
-        self.rope_pos2_dev.copy_from_slice(&[rp, rp + 1])?;
+        self.pos2_dev.copy_from_slice_on(&self.stream, &[p, p + 1])?;
+        self.rope_pos2_dev.copy_from_slice_on(&self.stream, &[rp, rp + 1])?;
 
         if self.verify2_graph.is_none() {
             self.stream.synchronize()?;
@@ -1057,7 +1056,7 @@ impl Qwen4Model {
         self.stream.synchronize()?;
 
         let mut out = [0u32; 2];
-        self.argmax2_out_dev.copy_to_slice(&mut out)?;
+        self.argmax2_out_dev.copy_to_slice_on(&self.stream, &mut out)?;
         Ok((out[0], out[1]))
     }
 
@@ -1068,16 +1067,16 @@ impl Qwen4Model {
         for (li, layer) in self.layers.iter_mut().enumerate() {
             if let Some(ref mut ple) = layer.ple {
                 let ple_vec2 = ple.lookup_embedding2_f32(tok0, draft, heads_per_ngram);
-                self.ple_embed2.copy_from_slice(&ple_vec2)?;
+                self.ple_embed2.copy_from_slice_on(&self.stream, &ple_vec2)?;
                 has_ple_layer = Some(li);
                 break;
             }
         }
-        self.token_ids2_dev.copy_from_slice(&[tok0, draft])?;
+        self.token_ids2_dev.copy_from_slice_on(&self.stream, &[tok0, draft])?;
         let p = self.seq_pos as i32;
         let rp = p + self.rope_pos_delta;
-        self.pos2_dev.copy_from_slice(&[p, p + 1])?;
-        self.rope_pos2_dev.copy_from_slice(&[rp, rp + 1])?;
+        self.pos2_dev.copy_from_slice_on(&self.stream, &[p, p + 1])?;
+        self.rope_pos2_dev.copy_from_slice_on(&self.stream, &[rp, rp + 1])?;
 
         if self.verify2_graph.is_none() {
             self.stream.synchronize()?;
@@ -1091,7 +1090,7 @@ impl Qwen4Model {
 
         let vocab = self.config.text_config.vocab_size;
         let mut both = vec![0.0f32; 2 * vocab];
-        self.logits2_dev.copy_to_slice(&mut both)?;
+        self.logits2_dev.copy_to_slice_on(&self.stream, &mut both)?;
         let logits1 = both.split_off(vocab);
         Ok((both, logits1))
     }
@@ -1108,16 +1107,16 @@ impl Qwen4Model {
         for (li, layer) in self.layers.iter_mut().enumerate() {
             if let Some(ref mut ple) = layer.ple {
                 let ple_vec2 = ple.lookup_embedding2_f32(tok0, draft, heads_per_ngram);
-                self.ple_embed2.copy_from_slice(&ple_vec2)?;
+                self.ple_embed2.copy_from_slice_on(&self.stream, &ple_vec2)?;
                 has_ple_layer = Some(li);
                 break;
             }
         }
-        self.token_ids2_dev.copy_from_slice(&[tok0, draft])?;
+        self.token_ids2_dev.copy_from_slice_on(&self.stream, &[tok0, draft])?;
         let p = self.seq_pos as i32;
         let rp = p + self.rope_pos_delta;
-        self.pos2_dev.copy_from_slice(&[p, p + 1])?;
-        self.rope_pos2_dev.copy_from_slice(&[rp, rp + 1])?;
+        self.pos2_dev.copy_from_slice_on(&self.stream, &[p, p + 1])?;
+        self.rope_pos2_dev.copy_from_slice_on(&self.stream, &[rp, rp + 1])?;
 
         if self.verify2_graph.is_none() {
             self.stream.synchronize()?;
@@ -1143,26 +1142,41 @@ impl Qwen4Model {
         if accepted {
             // Fill skipped MTP KV slot at `self.seq_pos` using tok0's hidden state & draft_tok (~0.03 ms)
             if self.mtp.is_some() {
-                self.hc_streams
-                    .copy_from_device_region(0, &self.hc_streams2, 0, hc_bytes)?;
+                self.hc_streams.copy_from_device_region_on(
+                    &self.stream,
+                    0,
+                    &self.hc_streams2,
+                    0,
+                    hc_bytes,
+                )?;
                 self.mtp_fill_kv_only(draft_tok, self.seq_pos)?;
             }
             // Copy tok1's hidden state into `self.hc_streams` for next MTP draft
-            self.hc_streams
-                .copy_from_device_region(0, &self.hc_streams2, hc_bytes, hc_bytes)?;
+            self.hc_streams.copy_from_device_region_on(
+                &self.stream,
+                0,
+                &self.hc_streams2,
+                hc_bytes,
+                hc_bytes,
+            )?;
             self.seq_pos += 2;
             self.kv_cache.seq_len = self.seq_pos;
         } else {
-            // Losslessly restore recurrent states (30x LinearAttn + Layer-1 PLE) to after tok0
-            self.linear_states.restore_from_backup()?;
+            // Losslessly restore recurrent states (30x LinearAttn + Layer-1 PLE) on self.stream
+            self.linear_states.restore_from_backup_on(&self.stream)?;
             for layer in &mut self.layers {
                 if let Some(ref mut ple) = layer.ple {
-                    ple.restore_from_backup()?;
+                    ple.restore_from_backup_on(&self.stream)?;
                 }
             }
             // Copy tok0's hidden state into `self.hc_streams` for next MTP draft
-            self.hc_streams
-                .copy_from_device_region(0, &self.hc_streams2, 0, hc_bytes)?;
+            self.hc_streams.copy_from_device_region_on(
+                &self.stream,
+                0,
+                &self.hc_streams2,
+                0,
+                hc_bytes,
+            )?;
             self.seq_pos += 1;
             self.kv_cache.seq_len = self.seq_pos;
         }
@@ -1420,16 +1434,16 @@ impl Qwen4Model {
         for (li, layer) in self.layers.iter_mut().enumerate() {
             if let Some(ref mut ple) = layer.ple {
                 let ple_vec3 = ple.lookup_embedding3_f32(tok0, d1, d2, heads_per_ngram);
-                self.prefill_scratch.ple_embed.copy_from_slice(&ple_vec3)?;
+                self.prefill_scratch.ple_embed.copy_from_slice_on(&self.stream, &ple_vec3)?;
                 has_ple_layer = Some(li);
                 break;
             }
         }
-        self.prefill_scratch.token_ids.copy_from_slice(&[tok0, d1, d2])?;
+        self.prefill_scratch.token_ids.copy_from_slice_on(&self.stream, &[tok0, d1, d2])?;
         let p = self.seq_pos as i32;
         let rp = p + self.rope_pos_delta;
-        self.pos3_dev.copy_from_slice(&[p, p + 1, p + 2])?;
-        self.prefill_scratch.pos_t.copy_from_slice(&[rp, rp + 1, rp + 2])?;
+        self.pos3_dev.copy_from_slice_on(&self.stream, &[p, p + 1, p + 2])?;
+        self.prefill_scratch.pos_t.copy_from_slice_on(&self.stream, &[rp, rp + 1, rp + 2])?;
 
         if self.verify3_graph.is_none() {
             self.stream.synchronize()?;
@@ -1442,7 +1456,7 @@ impl Qwen4Model {
         self.stream.synchronize()?;
 
         let mut out = [0u32; 3];
-        self.argmax3_out_dev.copy_to_slice(&mut out)?;
+        self.argmax3_out_dev.copy_to_slice_on(&self.stream, &mut out)?;
         Ok((out[0], out[1], out[2]))
     }
 
@@ -1459,16 +1473,16 @@ impl Qwen4Model {
         for (li, layer) in self.layers.iter_mut().enumerate() {
             if let Some(ref mut ple) = layer.ple {
                 let ple_vec3 = ple.lookup_embedding3_f32(tok0, d1, d2, heads_per_ngram);
-                self.prefill_scratch.ple_embed.copy_from_slice(&ple_vec3)?;
+                self.prefill_scratch.ple_embed.copy_from_slice_on(&self.stream, &ple_vec3)?;
                 has_ple_layer = Some(li);
                 break;
             }
         }
-        self.prefill_scratch.token_ids.copy_from_slice(&[tok0, d1, d2])?;
+        self.prefill_scratch.token_ids.copy_from_slice_on(&self.stream, &[tok0, d1, d2])?;
         let p = self.seq_pos as i32;
         let rp = p + self.rope_pos_delta;
-        self.pos3_dev.copy_from_slice(&[p, p + 1, p + 2])?;
-        self.prefill_scratch.pos_t.copy_from_slice(&[rp, rp + 1, rp + 2])?;
+        self.pos3_dev.copy_from_slice_on(&self.stream, &[p, p + 1, p + 2])?;
+        self.prefill_scratch.pos_t.copy_from_slice_on(&self.stream, &[rp, rp + 1, rp + 2])?;
 
         if self.verify3_graph.is_none() {
             self.stream.synchronize()?;
@@ -1498,49 +1512,49 @@ impl Qwen4Model {
         match accepted_drafts {
             2 => {
                 if self.mtp.is_some() {
-                    self.hc_streams.copy_from_device_region(
-                        0, &self.prefill_scratch.hc_streams, 0, hc_bytes,
+                    self.hc_streams.copy_from_device_region_on(
+                        &self.stream, 0, &self.prefill_scratch.hc_streams, 0, hc_bytes,
                     )?;
                     self.mtp_fill_kv_only(d1, self.seq_pos)?;
-                    self.hc_streams.copy_from_device_region(
-                        0, &self.prefill_scratch.hc_streams, hc_bytes, hc_bytes,
+                    self.hc_streams.copy_from_device_region_on(
+                        &self.stream, 0, &self.prefill_scratch.hc_streams, hc_bytes, hc_bytes,
                     )?;
                     self.mtp_fill_kv_only(d2, self.seq_pos + 1)?;
                 }
-                self.hc_streams.copy_from_device_region(
-                    0, &self.prefill_scratch.hc_streams, hc_bytes * 2, hc_bytes,
+                self.hc_streams.copy_from_device_region_on(
+                    &self.stream, 0, &self.prefill_scratch.hc_streams, hc_bytes * 2, hc_bytes,
                 )?;
                 self.seq_pos += 3;
                 self.kv_cache.seq_len = self.seq_pos;
             }
             1 => {
-                self.linear_states.restore_from_backup1()?;
+                self.linear_states.restore_from_backup1_on(&self.stream)?;
                 for layer in &mut self.layers {
                     if let Some(ref mut ple) = layer.ple {
-                        ple.restore_from_backup1()?;
+                        ple.restore_from_backup1_on(&self.stream)?;
                     }
                 }
                 if self.mtp.is_some() {
-                    self.hc_streams.copy_from_device_region(
-                        0, &self.prefill_scratch.hc_streams, 0, hc_bytes,
+                    self.hc_streams.copy_from_device_region_on(
+                        &self.stream, 0, &self.prefill_scratch.hc_streams, 0, hc_bytes,
                     )?;
                     self.mtp_fill_kv_only(d1, self.seq_pos)?;
                 }
-                self.hc_streams.copy_from_device_region(
-                    0, &self.prefill_scratch.hc_streams, hc_bytes, hc_bytes,
+                self.hc_streams.copy_from_device_region_on(
+                    &self.stream, 0, &self.prefill_scratch.hc_streams, hc_bytes, hc_bytes,
                 )?;
                 self.seq_pos += 2;
                 self.kv_cache.seq_len = self.seq_pos;
             }
             _ => {
-                self.linear_states.restore_from_backup()?;
+                self.linear_states.restore_from_backup_on(&self.stream)?;
                 for layer in &mut self.layers {
                     if let Some(ref mut ple) = layer.ple {
-                        ple.restore_from_backup()?;
+                        ple.restore_from_backup_on(&self.stream)?;
                     }
                 }
-                self.hc_streams.copy_from_device_region(
-                    0, &self.prefill_scratch.hc_streams, 0, hc_bytes,
+                self.hc_streams.copy_from_device_region_on(
+                    &self.stream, 0, &self.prefill_scratch.hc_streams, 0, hc_bytes,
                 )?;
                 self.seq_pos += 1;
                 self.kv_cache.seq_len = self.seq_pos;

@@ -381,6 +381,16 @@ impl GpuPleLayer {
         })
     }
 
+    pub fn reset_on(&mut self, stream: &HipStream) -> Result<()> {
+        self.conv_state.zero_on(stream)?;
+        self.conv_backup.zero_on(stream)?;
+        self.conv_backup1.zero_on(stream)?;
+        self.token_history = [self.eos_id, self.eos_id];
+        self.backup_token_history = [self.eos_id, self.eos_id];
+        self.backup1_token_history = [self.eos_id, self.eos_id];
+        Ok(())
+    }
+
     pub fn reset(&mut self) -> Result<()> {
         self.conv_state.zero()?;
         self.conv_backup.zero()?;
@@ -421,6 +431,18 @@ impl GpuPleLayer {
         self.backup1_token_history = self.token_history;
         out.extend_from_slice(&self.lookup_embedding_f32(tok2, heads_per_ngram));
         out
+    }
+
+    pub fn restore_from_backup_on(&mut self, stream: &HipStream) -> Result<()> {
+        self.conv_state.copy_from_device_on(stream, &self.conv_backup)?;
+        self.token_history = self.backup_token_history;
+        Ok(())
+    }
+
+    pub fn restore_from_backup1_on(&mut self, stream: &HipStream) -> Result<()> {
+        self.conv_state.copy_from_device_on(stream, &self.conv_backup1)?;
+        self.token_history = self.backup1_token_history;
+        Ok(())
     }
 
     pub fn restore_from_backup(&mut self) -> Result<()> {

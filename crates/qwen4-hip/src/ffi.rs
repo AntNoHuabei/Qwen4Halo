@@ -96,7 +96,11 @@ pub struct HipApi {
         unsafe extern "C" fn(*mut *mut c_void, *mut c_void, c_uint) -> hipError_t,
     pub hipMemcpy:
         unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int) -> hipError_t,
+    pub hipMemcpyAsync:
+        unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int, hipStream_t) -> hipError_t,
     pub hipMemset: unsafe extern "C" fn(*mut c_void, c_int, usize) -> hipError_t,
+    pub hipMemsetAsync:
+        unsafe extern "C" fn(*mut c_void, c_int, usize, hipStream_t) -> hipError_t,
 
     pub hipStreamCreate: unsafe extern "C" fn(*mut hipStream_t) -> hipError_t,
     pub hipStreamDestroy: unsafe extern "C" fn(hipStream_t) -> hipError_t,
@@ -178,7 +182,9 @@ impl HipApi {
                             hipHostFree: load_sym!(lib, "hipHostFree", _),
                             hipHostGetDevicePointer: load_sym!(lib, "hipHostGetDevicePointer", _),
                             hipMemcpy: load_sym!(lib, "hipMemcpy", _),
+                            hipMemcpyAsync: load_sym!(lib, "hipMemcpyAsync", _),
                             hipMemset: load_sym!(lib, "hipMemset", _),
+                            hipMemsetAsync: load_sym!(lib, "hipMemsetAsync", _),
                             hipStreamCreate: load_sym!(lib, "hipStreamCreate", _),
                             hipStreamDestroy: load_sym!(lib, "hipStreamDestroy", _),
                             hipStreamSynchronize: load_sym!(lib, "hipStreamSynchronize", _),

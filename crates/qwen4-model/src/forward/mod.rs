@@ -496,13 +496,14 @@ impl Qwen4Model {
     pub fn reset(&mut self) -> Result<()> {
         self.stream.synchronize()?;
         self.kv_cache.reset();
-        self.linear_states.reset()?;
-        self.hc_streams.zero()?;
+        self.linear_states.reset_on(&self.stream)?;
+        self.hc_streams.zero_on(&self.stream)?;
         for layer in &mut self.layers {
             if let Some(ref mut ple) = layer.ple {
-                ple.reset()?;
+                ple.reset_on(&self.stream)?;
             }
         }
+        self.stream.synchronize()?;
         if let Some(ref mut mtp) = self.mtp {
             mtp.seq_pos = 0;
         }
@@ -800,8 +801,8 @@ impl Qwen4Model {
         let k = TOPK_CANDIDATES_PER_ROW;
         let mut idx = vec![0u32; rows * k];
         let mut val = vec![0.0f32; rows * k];
-        self.topk_idx_dev.copy_to_slice(&mut idx)?;
-        self.topk_val_dev.copy_to_slice(&mut val)?;
+        self.topk_idx_dev.copy_to_slice_on(&self.stream, &mut idx)?;
+        self.topk_val_dev.copy_to_slice_on(&self.stream, &mut val)?;
         Ok((0..rows)
             .map(|r| {
                 let off = r * k;

@@ -1,4 +1,4 @@
-use qwen4_hip::{DeviceBuffer, HipRuntime, Result};
+use qwen4_hip::{DeviceBuffer, HipRuntime, HipStream, Result};
 
 /// KV Cache 量化格式（专为 `head_dim = 256`、`gfx1151` 打造）：
 /// - `Bf16`：原始无损 BF16（20 KB/tok @ 10 Full-Attn 层）
@@ -218,6 +218,36 @@ impl LinearAttentionStatePool {
             ssm_backups1,
             conv_backups1,
         })
+    }
+
+    pub fn restore_from_backup_on(&self, stream: &HipStream) -> Result<()> {
+        for (dst, src) in self.ssm_states.iter().zip(self.ssm_backups.iter()) {
+            dst.copy_from_device_on(stream, src)?;
+        }
+        for (dst, src) in self.conv_states.iter().zip(self.conv_backups.iter()) {
+            dst.copy_from_device_on(stream, src)?;
+        }
+        Ok(())
+    }
+
+    pub fn restore_from_backup1_on(&self, stream: &HipStream) -> Result<()> {
+        for (dst, src) in self.ssm_states.iter().zip(self.ssm_backups1.iter()) {
+            dst.copy_from_device_on(stream, src)?;
+        }
+        for (dst, src) in self.conv_states.iter().zip(self.conv_backups1.iter()) {
+            dst.copy_from_device_on(stream, src)?;
+        }
+        Ok(())
+    }
+
+    pub fn reset_on(&self, stream: &HipStream) -> Result<()> {
+        for s in &self.ssm_states {
+            s.zero_on(stream)?;
+        }
+        for c in &self.conv_states {
+            c.zero_on(stream)?;
+        }
+        Ok(())
     }
 
     pub fn restore_from_backup(&self) -> Result<()> {
