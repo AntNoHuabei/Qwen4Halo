@@ -3,53 +3,83 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Qwen4Halo — Strix Halo 8060S Console</title>
+<title>Qwen4Halo — Strix Halo 3-Core Multimodal Console</title>
 <style>
-  :root { --bg:#0b0f17; --panel:#121826; --border:#1f2937; --accent:#38bdf8; --accent2:#a78bfa; --text:#e5e7eb; --muted:#94a3b8; --ok:#34d399; }
+  :root { --bg:#0b0f17; --panel:#121826; --border:#1f2937; --accent:#38bdf8; --accent2:#a78bfa; --text:#e5e7eb; --muted:#94a3b8; --ok:#34d399; --warn:#f59e0b; --danger:#f43f5e; }
   * { box-sizing:border-box; margin:0; padding:0; }
   body { background:var(--bg); color:var(--text); font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif; height:100vh; display:flex; flex-direction:column; }
-  header { background:var(--panel); border-bottom:1px solid var(--border); padding:12px 20px; display:flex; align-items:center; justify-content:space-between; gap:16px; flex-wrap:wrap; }
-  .brand { display:flex; align-items:center; gap:10px; font-weight:700; font-size:16px; }
-  .badge { font-size:11px; padding:2px 8px; border-radius:999px; background:rgba(56,189,248,.15); color:var(--accent); border:1px solid rgba(56,189,248,.35); }
-  .stats { display:flex; gap:14px; font-size:12px; color:var(--muted); flex-wrap:wrap; }
+  header { background:var(--panel); border-bottom:1px solid var(--border); padding:10px 18px; display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+  .brand { display:flex; align-items:center; gap:8px; font-weight:700; font-size:15px; }
+  .badge { font-size:11px; padding:2px 8px; border-radius:999px; background:rgba(56,189,248,.14); color:var(--accent); border:1px solid rgba(56,189,248,.32); }
+  .stats { display:flex; gap:12px; font-size:12px; color:var(--muted); flex-wrap:wrap; }
   .stats b { color:var(--ok); font-weight:600; }
-  main { flex:1; overflow-y:auto; padding:20px; max-width:960px; width:100%; margin:0 auto; display:flex; flex-direction:column; gap:14px; }
-  .msg { padding:12px 16px; border-radius:12px; line-height:1.6; white-space:pre-wrap; word-break:break-word; max-width:88%; }
+  .workspace { flex:1; display:flex; min-height:0; max-width:1180px; width:100%; margin:0 auto; gap:14px; padding:14px 18px; }
+  main { flex:1; overflow-y:auto; display:flex; flex-direction:column; gap:12px; padding-right:4px; }
+  #livePane { width:310px; background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:12px; display:none; flex-direction:column; gap:10px; align-self:flex-start; }
+  #livePane.active { display:flex; }
+  #liveVideo { width:100%; border-radius:8px; background:#000; border:1px solid var(--border); }
+  .live-meta { font-size:11px; color:var(--muted); display:flex; justify-content:space-between; }
+  .live-meta b { color:var(--accent); }
+  .msg { padding:12px 15px; border-radius:12px; line-height:1.6; white-space:pre-wrap; word-break:break-word; max-width:88%; }
   .msg.user { align-self:flex-end; background:#1e293b; border:1px solid #334155; }
   .msg.assistant { align-self:flex-start; background:var(--panel); border:1px solid var(--border); }
   .msg img { max-width:260px; max-height:180px; border-radius:8px; display:block; margin-bottom:8px; border:1px solid var(--border); }
   .meta { font-size:11px; color:var(--muted); margin-top:6px; }
-  footer { background:var(--panel); border-top:1px solid var(--border); padding:12px 20px; }
-  .composer { max-width:960px; margin:0 auto; display:flex; flex-direction:column; gap:8px; }
-  .controls { display:flex; gap:12px; align-items:center; font-size:12px; color:var(--muted); flex-wrap:wrap; }
-  .controls input[type=number] { width:72px; background:#0b0f17; border:1px solid var(--border); color:var(--text); border-radius:6px; padding:3px 6px; }
+  footer { background:var(--panel); border-top:1px solid var(--border); padding:10px 18px; }
+  .composer { max-width:1180px; margin:0 auto; display:flex; flex-direction:column; gap:8px; }
+  .controls { display:flex; gap:8px; align-items:center; font-size:12px; color:var(--muted); flex-wrap:wrap; }
+  .controls input[type=number] { width:68px; background:#0b0f17; border:1px solid var(--border); color:var(--text); border-radius:6px; padding:3px 6px; }
   .row { display:flex; gap:8px; align-items:flex-end; }
-  textarea { flex:1; background:#0b0f17; border:1px solid var(--border); color:var(--text); border-radius:10px; padding:10px 12px; font:inherit; resize:none; min-height:46px; max-height:160px; }
-  button { background:var(--accent); color:#04101d; border:none; border-radius:10px; padding:10px 16px; font-weight:700; cursor:pointer; }
-  button.sec { background:#1e293b; color:var(--text); border:1px solid #334155; font-weight:500; }
+  textarea { flex:1; background:#0b0f17; border:1px solid var(--border); color:var(--text); border-radius:10px; padding:10px 12px; font:inherit; resize:none; min-height:44px; max-height:150px; }
+  button { background:var(--accent); color:#04101d; border:none; border-radius:10px; padding:9px 14px; font-weight:700; cursor:pointer; font-size:13px; }
+  button.sec { background:#1e293b; color:var(--text); border:1px solid #334155; font-weight:500; padding:5px 10px; font-size:12px; }
+  button.rec { background:var(--danger); color:#fff; border-color:var(--danger); animation:pulse 1.2s infinite; }
+  button.live-on { background:rgba(52,211,153,.18); color:var(--ok); border-color:var(--ok); }
   button:disabled { opacity:.5; cursor:not-allowed; }
+  @keyframes pulse { 0%,100% { opacity:1; } 50% { opacity:.65; } }
   #imgPreview { display:none; align-items:center; gap:8px; font-size:12px; color:var(--accent2); }
   #imgPreview img { height:40px; border-radius:6px; }
+  #asrStatus { font-size:12px; color:var(--accent2); min-height:16px; }
 </style>
 </head>
 <body>
 <header>
-  <div class="brand">Qwen4Halo <span class="badge">Strix Halo 8060S · W4A8 WMMA · BF16 KV</span></div>
+  <div class="brand">Qwen4Halo <span class="badge">8060S W4A8 WMMA · BF16 KV · SenseVoice ASR · 2-Frame Video</span></div>
   <div class="stats" id="healthStats">连接中...</div>
 </header>
-<main id="chat"></main>
+<div class="workspace">
+  <main id="chat"></main>
+  <aside id="livePane">
+    <div style="display:flex;justify-content:space-between;align-items:center;">
+      <strong style="font-size:13px;">实时视觉流 (temporal_patch=2)</strong>
+      <button class="sec" onclick="stopLiveStream()">关闭</button>
+    </div>
+    <video id="liveVideo" autoplay muted playsinline></video>
+    <div class="live-meta">
+      <span>分辨率 <b>384×256 (96 tok/pair)</b></span>
+      <span>运动差 <b id="motionVal">0.0</b></span>
+    </div>
+    <div style="font-size:11px;color:var(--muted);line-height:1.5;">
+      开启后每秒缓存最新帧对；发送文字或语音提问时，自动将最近 2 帧打包进 Qwen4 原生 3D 时间片卷积（仅 96 视觉 Token，免子进程解码）。
+    </div>
+  </aside>
+</div>
 <footer>
   <div class="composer">
     <div id="imgPreview"><img id="thumb" /><span id="imgName"></span><button class="sec" onclick="clearImg()">移除</button></div>
+    <div id="asrStatus"></div>
     <div class="controls">
       <label>Temp <input id="temp" type="number" step="0.1" min="0" max="2" value="0.0" /></label>
-      <label>Max Tokens <input id="maxTok" type="number" min="16" max="8192" value="512" /></label>
+      <label>MaxTok <input id="maxTok" type="number" min="16" max="8192" value="512" /></label>
       <label><input id="thinking" type="checkbox" /> Thinking</label>
-      <label class="sec" style="padding:4px 10px;border-radius:8px;cursor:pointer;">上传图片<input id="fileIn" type="file" accept="image/*" style="display:none" onchange="onFile(event)" /></label>
-      <button class="sec" style="padding:4px 10px;" onclick="resetChat()">清空对话</button>
+      <label class="sec" style="padding:5px 10px;border-radius:10px;cursor:pointer;">上传图片<input id="fileIn" type="file" accept="image/*" style="display:none" onchange="onFile(event)" /></label>
+      <button class="sec" id="micBtn" onclick="toggleMic()">语音输入</button>
+      <button class="sec" id="screenBtn" onclick="startLiveStream('screen')">共享屏幕</button>
+      <button class="sec" id="camBtn" onclick="startLiveStream('camera')">开启摄像头</button>
+      <button class="sec" onclick="resetChat()">清空对话</button>
     </div>
     <div class="row">
-      <textarea id="input" rows="2" placeholder="输入问题（支持粘贴或上传图片进行多模态理解，Enter 发送，Shift+Enter 换行）..."></textarea>
+      <textarea id="input" rows="2" placeholder="输入问题、点击「语音输入」说话，或开启「共享屏幕/摄像头」实时视觉问答 (Enter 发送)..."></textarea>
       <button id="sendBtn" onclick="send()">发送</button>
     </div>
   </div>
@@ -59,13 +89,27 @@ let history = [], pendingImg = null;
 const chatEl = document.getElementById('chat');
 const inputEl = document.getElementById('input');
 const sendBtn = document.getElementById('sendBtn');
+const asrStatusEl = document.getElementById('asrStatus');
+
+// --- Live Video / Screen Stream state (384x256, temporal_patch_size=2 pair buffer) ---
+const FRAME_W = 384, FRAME_H = 256;
+let liveStream = null, liveTimer = null, frameRing = [], prevRgb = null;
+const liveCanvas = document.createElement('canvas');
+liveCanvas.width = FRAME_W; liveCanvas.height = FRAME_H;
+const liveCtx = liveCanvas.getContext('2d', { willReadFrequently: true });
+
+// --- Mic / WAV Recording state ---
+let audioCtx = null, micStream = null, micNode = null, pcmChunks = [], isRecording = false;
 
 async function pollHealth() {
   try {
     const r = await fetch('/health');
     const d = await r.json();
+    const mtpLabel = !d.mtp_enabled ? 'OFF' : (d.mtp_mode === 'adaptive' ? 'Auto K1/K2' : 'K=' + d.mtp_steps);
+    const ckptMb = ((d.checkpoint_bytes || 0) / (1024 * 1024)).toFixed(0);
+    const asrLabel = d.asr_available ? d.asr_provider : 'OFF';
     document.getElementById('healthStats').innerHTML =
-      `模型 <b>${d.model}</b> | MTP <b>${d.mtp_enabled ? 'K=' + d.mtp_steps : 'OFF'}</b> | Prefix KV Cache <b>${d.cached_prefix_tokens} tok</b>`;
+      `模型 <b>${d.model}</b> | MTP <b>${mtpLabel}</b> | Cache <b>${d.cached_prefix_tokens} tok</b> | Pool <b>${d.checkpoint_count || 0} (${ckptMb}MB)</b> | ASR <b>${asrLabel}</b>`;
   } catch { document.getElementById('healthStats').textContent = '服务未连接'; }
 }
 pollHealth(); setInterval(pollHealth, 4000);
@@ -82,7 +126,121 @@ function onFile(e) {
   rd.readAsDataURL(f);
 }
 function clearImg() { pendingImg = null; document.getElementById('imgPreview').style.display = 'none'; document.getElementById('fileIn').value = ''; }
-function resetChat() { history = []; chatEl.innerHTML = ''; clearImg(); }
+function resetChat() { history = []; chatEl.innerHTML = ''; clearImg(); asrStatusEl.textContent = ''; }
+
+function bytesToBase64(bytes) {
+  let bin = '', step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+  }
+  return btoa(bin);
+}
+
+function captureLiveFrame() {
+  const vid = document.getElementById('liveVideo');
+  if (!vid || vid.readyState < 2) return;
+  liveCtx.drawImage(vid, 0, 0, FRAME_W, FRAME_H);
+  const rgba = liveCtx.getImageData(0, 0, FRAME_W, FRAME_H).data;
+  const rgb = new Uint8Array(FRAME_W * FRAME_H * 3);
+  let diffSum = 0;
+  for (let i = 0, j = 0; i < rgba.length; i += 4, j += 3) {
+    rgb[j] = rgba[i]; rgb[j + 1] = rgba[i + 1]; rgb[j + 2] = rgba[i + 2];
+    if (prevRgb) diffSum += Math.abs(rgb[j] - prevRgb[j]) + Math.abs(rgb[j + 1] - prevRgb[j + 1]) + Math.abs(rgb[j + 2] - prevRgb[j + 2]);
+  }
+  const mad = prevRgb ? diffSum / rgb.length : 0;
+  document.getElementById('motionVal').textContent = mad.toFixed(1);
+  prevRgb = rgb;
+  const uri = `data:image/x-q4h-rgb;w=${FRAME_W};h=${FRAME_H};base64,${bytesToBase64(rgb)}`;
+  const preview = liveCanvas.toDataURL('image/jpeg', 0.65);
+  frameRing.push({ uri, preview });
+  if (frameRing.length > 2) frameRing.shift();
+}
+
+async function startLiveStream(mode) {
+  stopLiveStream();
+  try {
+    liveStream = mode === 'screen'
+      ? await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 2 }, audio: false })
+      : await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 360 }, audio: false });
+    const vid = document.getElementById('liveVideo');
+    vid.srcObject = liveStream;
+    document.getElementById('livePane').classList.add('active');
+    document.getElementById(mode === 'screen' ? 'screenBtn' : 'camBtn').classList.add('live-on');
+    liveStream.getVideoTracks()[0].onended = stopLiveStream;
+    liveTimer = setInterval(captureLiveFrame, 1000);
+    setTimeout(captureLiveFrame, 250);
+  } catch (e) { asrStatusEl.textContent = '无法开启视频流: ' + e.message; }
+}
+
+function stopLiveStream() {
+  if (liveTimer) { clearInterval(liveTimer); liveTimer = null; }
+  if (liveStream) { liveStream.getTracks().forEach(t => t.stop()); liveStream = null; }
+  frameRing = []; prevRgb = null;
+  document.getElementById('livePane').classList.remove('active');
+  document.getElementById('screenBtn').classList.remove('live-on');
+  document.getElementById('camBtn').classList.remove('live-on');
+}
+
+function encodeWav16k(chunks, srcRate) {
+  let total = 0; for (const c of chunks) total += c.length;
+  const merged = new Float32Array(total);
+  let off = 0; for (const c of chunks) { merged.set(c, off); off += c.length; }
+  const ratio = srcRate / 16000;
+  const outLen = Math.max(1, Math.round(total / ratio));
+  const buf = new ArrayBuffer(44 + outLen * 2);
+  const v = new DataView(buf);
+  const ws = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  ws(0, 'RIFF'); v.setUint32(4, 36 + outLen * 2, true); ws(8, 'WAVEfmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, 16000, true); v.setUint32(28, 32000, true);
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  ws(36, 'data'); v.setUint32(40, outLen * 2, true);
+  for (let i = 0; i < outLen; i++) {
+    const idx = Math.min(total - 1, Math.floor(i * ratio));
+    const s = Math.max(-1, Math.min(1, merged[idx]));
+    v.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+  }
+  return new Blob([buf], { type: 'audio/wav' });
+}
+
+async function toggleMic() {
+  const btn = document.getElementById('micBtn');
+  if (!isRecording) {
+    try {
+      micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      const src = audioCtx.createMediaStreamSource(micStream);
+      micNode = audioCtx.createScriptProcessor(4096, 1, 1);
+      pcmChunks = [];
+      micNode.onaudioprocess = e => pcmChunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+      src.connect(micNode); micNode.connect(audioCtx.destination);
+      isRecording = true;
+      btn.textContent = '停止并识别'; btn.classList.add('rec');
+      asrStatusEl.textContent = '正在录音... 再次点击结束并通过本地 SenseVoice 识别';
+    } catch (e) { asrStatusEl.textContent = '麦克风权限失败: ' + e.message; }
+  } else {
+    isRecording = false;
+    btn.textContent = '语音输入'; btn.classList.remove('rec');
+    const rate = audioCtx ? audioCtx.sampleRate : 16000;
+    if (micNode) micNode.disconnect();
+    if (micStream) micStream.getTracks().forEach(t => t.stop());
+    if (audioCtx) audioCtx.close();
+    const wavBlob = encodeWav16k(pcmChunks, rate);
+    asrStatusEl.textContent = 'SenseVoice 本地识别中...';
+    try {
+      const r = await fetch('/v1/audio/transcriptions', {
+        method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: wavBlob
+      });
+      const d = await r.json();
+      if (d.error) { asrStatusEl.textContent = 'ASR 错误: ' + d.error.message; return; }
+      asrStatusEl.textContent = `ASR ${d.inference_ms.toFixed(0)}ms (${d.provider} · ${d.language}/${d.emotion}): ${d.text}`;
+      if (d.text && d.text.trim()) {
+        inputEl.value = d.text.trim();
+        await send();
+      }
+    } catch (e) { asrStatusEl.textContent = 'ASR 请求失败: ' + e.message; }
+  }
+}
 
 inputEl.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } });
 document.addEventListener('paste', e => {
@@ -106,13 +264,25 @@ function appendMsg(role, text, imgUrl) {
 
 async function send() {
   const text = inputEl.value.trim();
-  if (!text && !pendingImg) return;
+  const hasLive = liveStream && frameRing.length > 0;
+  if (!text && !pendingImg && !hasLive) return;
   sendBtn.disabled = true; inputEl.value = '';
   const img = pendingImg; clearImg();
 
-  const content = img ? [{ type: 'image_url', image_url: { url: img } }, { type: 'text', text: text || '请描述这张图片。' }] : text;
+  let content = text;
+  let thumbUrl = img;
+  if (img) {
+    content = [{ type: 'image_url', image_url: { url: img } }, { type: 'text', text: text || '请描述这张图片。' }];
+  } else if (hasLive) {
+    captureLiveFrame();
+    const parts = frameRing.map(f => ({ type: 'image_url', image_url: { url: f.uri } }));
+    parts.push({ type: 'text', text: text || '请描述画面中正在发生什么。' });
+    content = parts;
+    thumbUrl = frameRing[frameRing.length - 1].preview;
+  }
+
   history.push({ role: 'user', content });
-  appendMsg('user', text || '[图片]', img);
+  appendMsg('user', text || (hasLive ? '[实时视频帧对]' : '[图片]'), thumbUrl);
 
   const bot = appendMsg('assistant', '');
   const t0 = performance.now(); let tFirst = 0, chunks = 0, full = '';

@@ -1,8 +1,11 @@
 //! AMD Strix Halo XDNA2 NPU backend (`qwen4-npu`) powered by Ryzen AI 1.7.1 ONNX Runtime
 //! (`VitisAIExecutionProvider`) for heterogeneous GPU + NPU execution.
 
+pub mod asr;
 pub mod onnx_builder;
 pub mod ort_ffi;
+
+pub use asr::{AsrTranscription, NpuAsrEngine};
 
 use anyhow::{Context, Result};
 use ort_ffi::{

@@ -3,6 +3,7 @@ use std::net::{TcpListener, TcpStream};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
+use qwen4_npu::NpuAsrEngine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -343,6 +344,7 @@ fn write_cors_preflight(stream: &mut TcpStream) -> Result<()> {
 struct HttpRequest {
     method: String,
     path: String,
+    content_type: String,
     body: Vec<u8>,
 }
 
@@ -359,16 +361,19 @@ fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>> {
     let path = raw_path.split('?').next().unwrap_or("/").to_string();
 
     let mut content_length = 0usize;
+    let mut content_type = String::new();
     loop {
         let mut line = String::new();
         let read = reader.read_line(&mut line)?;
         if read == 0 || line == "\r\n" || line == "\n" {
             break;
         }
-        if let Some((k, v)) = line.split_once(':')
-            && k.trim().eq_ignore_ascii_case("content-length")
-        {
-            content_length = v.trim().parse().unwrap_or(0);
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse().unwrap_or(0);
+            } else if k.trim().eq_ignore_ascii_case("content-type") {
+                content_type = v.trim().to_string();
+            }
         }
     }
 
@@ -377,12 +382,76 @@ fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>> {
         reader.read_exact(&mut body)?;
     }
 
-    Ok(Some(HttpRequest { method, path, body }))
+    Ok(Some(HttpRequest {
+        method,
+        path,
+        content_type,
+        body,
+    }))
+}
+
+/// Extract audio file bytes and optional `language` field from OpenAI `multipart/form-data`
+/// or raw `audio/wav` POST body for `/v1/audio/transcriptions`.
+fn extract_audio_upload(content_type: &str, body: &[u8]) -> (Vec<u8>, Option<String>) {
+    let lower = content_type.to_ascii_lowercase();
+    if let Some(pos) = lower.find("boundary=") {
+        let raw_b = content_type[pos + 9..]
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches('"');
+        let delim = format!("--{raw_b}").into_bytes();
+        let mut audio = Vec::new();
+        let mut lang = None;
+        let mut i = 0usize;
+        while let Some(rel) = find_bytes(&body[i..], &delim) {
+            let start = i + rel + delim.len();
+            if start + 2 <= body.len() && &body[start..start + 2] == b"--" {
+                break;
+            }
+            let part_start = if start + 2 <= body.len() && &body[start..start + 2] == b"\r\n" {
+                start + 2
+            } else {
+                start
+            };
+            let next_delim = find_bytes(&body[part_start..], &delim)
+                .map(|r| part_start + r)
+                .unwrap_or(body.len());
+            let part = &body[part_start..next_delim];
+            if let Some(hdr_end) = find_bytes(part, b"\r\n\r\n") {
+                let hdr = String::from_utf8_lossy(&part[..hdr_end]);
+                let mut payload = &part[hdr_end + 4..];
+                if payload.ends_with(b"\r\n") {
+                    payload = &payload[..payload.len() - 2];
+                }
+                if hdr.contains("name=\"file\"") {
+                    audio = payload.to_vec();
+                } else if hdr.contains("name=\"language\"") {
+                    let s = String::from_utf8_lossy(payload).trim().to_string();
+                    if !s.is_empty() {
+                        lang = Some(s);
+                    }
+                }
+            }
+            i = next_delim;
+        }
+        return (audio, lang);
+    }
+    (body.to_vec(), None)
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 fn handle_client(
     mut stream: TcpStream,
     session: &mut ChatSession,
+    asr: Option<&NpuAsrEngine>,
     default_mtp: bool,
     default_mtp_steps: usize,
     default_thinking: bool,
@@ -416,9 +485,59 @@ fn handle_client(
                     },
                     "cached_prefix_tokens": cached,
                     "checkpoint_count": session.checkpoints.len(),
-                    "checkpoint_bytes": session.checkpoints.total_bytes()
+                    "checkpoint_bytes": session.checkpoints.total_bytes(),
+                    "asr_available": asr.is_some(),
+                    "asr_provider": asr.map(|a| a.provider.as_str()).unwrap_or("disabled")
                 }),
             )
+        }
+        ("POST", "/v1/audio/transcriptions") => {
+            let Some(asr_engine) = asr else {
+                return write_json_response(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    &json!({"error": {"message": "ASR engine not loaded (pass --asr-dir <SenseVoice dir>)", "type": "service_unavailable"}}),
+                );
+            };
+            let (audio_bytes, language) = extract_audio_upload(&req.content_type, &req.body);
+            if audio_bytes.is_empty() {
+                return write_json_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({"error": {"message": "Empty audio payload", "type": "invalid_request_error"}}),
+                );
+            }
+            match asr_engine.transcribe_wav(&audio_bytes, language.as_deref(), true) {
+                Ok(res) => {
+                    println!(
+                        "[POST /v1/audio/transcriptions] {:.2}s audio -> {:.1}ms ({}) | lang={} emo={} | {:?}",
+                        res.audio_duration_s,
+                        res.inference_ms,
+                        res.provider,
+                        res.language,
+                        res.emotion,
+                        res.text
+                    );
+                    write_json_response(
+                        &mut stream,
+                        "200 OK",
+                        &json!({
+                            "text": res.text,
+                            "language": res.language,
+                            "emotion": res.emotion,
+                            "event": res.event,
+                            "duration": res.audio_duration_s,
+                            "inference_ms": res.inference_ms,
+                            "provider": res.provider
+                        }),
+                    )
+                }
+                Err(e) => write_json_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({"error": {"message": format!("ASR decode error: {e}"), "type": "invalid_request_error"}}),
+                ),
+            }
         }
         ("GET", "/v1/models") => {
             let now = unix_timestamp();
@@ -748,6 +867,7 @@ fn handle_client(
 
 pub fn run_openai_server(
     mut session: ChatSession,
+    asr: Option<NpuAsrEngine>,
     host: &str,
     port: u16,
     default_mtp: bool,
@@ -773,11 +893,18 @@ pub fn run_openai_server(
             "disabled"
         }
     );
+    println!(
+        "Real-Time ASR:  {}",
+        asr.as_ref()
+            .map(|a| format!("ENABLED — SenseVoice-Small INT8 on {}", a.provider))
+            .unwrap_or_else(|| "disabled (no --asr-dir model found)".to_string())
+    );
     println!("Endpoints:");
-    println!("  GET  http://{addr}/                  (Built-in Multimodal Web Console UI)");
+    println!("  GET  http://{addr}/                         (Multimodal Voice + Live Video Console)");
     println!("  GET  http://{addr}/health");
     println!("  GET  http://{addr}/v1/models");
-    println!("  POST http://{addr}/v1/chat/completions  (stream, vision, tools, json_object)");
+    println!("  POST http://{addr}/v1/chat/completions      (stream, vision, video-pairs, tools, json)");
+    println!("  POST http://{addr}/v1/audio/transcriptions  (Whisper-compatible SenseVoice ASR)");
     println!("Press Ctrl+C to stop.\n");
 
     for incoming in listener.incoming() {
@@ -786,6 +913,7 @@ pub fn run_openai_server(
                 if let Err(e) = handle_client(
                     stream,
                     &mut session,
+                    asr.as_ref(),
                     default_mtp,
                     default_mtp_steps,
                     default_thinking,

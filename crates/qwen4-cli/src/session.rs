@@ -419,14 +419,39 @@ impl ChatSession {
                     steps.push(PrefillStep::Text { tok, rope_pos: cur_rope_pos });
                     cur_rope_pos += 1;
                 }
+                // Load images; if consecutive frames have identical dimensions (e.g. live video stream),
+                // pair them natively into Qwen4's `temporal_patch_size = 2` 3D patch embedding (2x fewer tokens!).
+                let mut loaded_frames: Vec<RgbImage> = Vec::with_capacity(msg.images.len());
                 for img_url in &msg.images {
-                    let rgb = RgbImage::load_from_url_or_path(img_url, DEFAULT_MAX_IMAGE_PIXELS)?;
-                    let enc = self.model.vision.as_ref().unwrap().encode_image(
-                        &self.model.rt,
-                        &self.model.stream,
-                        &self.model.ops,
-                        &rgb,
-                    )?;
+                    loaded_frames
+                        .push(RgbImage::load_from_url_or_path(img_url, DEFAULT_MAX_IMAGE_PIXELS)?);
+                }
+                let mut fi = 0usize;
+                let mut temporal_idx = 0i32;
+                while fi < loaded_frames.len() {
+                    let enc = if fi + 1 < loaded_frames.len()
+                        && loaded_frames[fi].width == loaded_frames[fi + 1].width
+                        && loaded_frames[fi].height == loaded_frames[fi + 1].height
+                    {
+                        let e = self.model.vision.as_mut().unwrap().encode_frame_pair(
+                            &self.model.rt,
+                            &self.model.stream,
+                            &self.model.ops,
+                            &loaded_frames[fi],
+                            &loaded_frames[fi + 1],
+                        )?;
+                        fi += 2;
+                        e
+                    } else {
+                        let e = self.model.vision.as_mut().unwrap().encode_image(
+                            &self.model.rt,
+                            &self.model.stream,
+                            &self.model.ops,
+                            &loaded_frames[fi],
+                        )?;
+                        fi += 1;
+                        e
+                    };
                     let img_idx = encoded_images.len();
                     let llm_h = enc.grid_thw[1] / 2;
                     let llm_w = enc.grid_thw[2] / 2;
@@ -445,14 +470,15 @@ impl ChatSession {
                             steps.push(PrefillStep::Vision {
                                 img_idx,
                                 tok_idx,
-                                pos_t: start_pos,
+                                pos_t: start_pos + temporal_idx,
                                 pos_h: start_pos + r as i32,
                                 pos_w: start_pos + c as i32,
                             });
                             tok_idx += 1;
                         }
                     }
-                    cur_rope_pos = start_pos + (llm_h.max(llm_w) as i32);
+                    cur_rope_pos = start_pos + (llm_h.max(llm_w) as i32).max(temporal_idx + 1);
+                    temporal_idx += 1;
 
                     steps.push(PrefillStep::Text {
                         tok: vision_end_id,

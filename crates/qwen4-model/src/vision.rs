@@ -128,8 +128,38 @@ try {{
         Ok(Self { width, height, rgb })
     }
 
-    /// Decode a `data:image/...;base64,...` data URI or local file path.
+    /// Decode a `data:image/...;base64,...` data URI, fast raw RGB frame URI
+    /// (`data:image/x-q4h-rgb;w=<W>;h=<H>;base64,...` — zero-subprocess <0.3 ms ingest for live video!),
+    /// or local file path.
     pub fn load_from_url_or_path(url_or_path: &str, max_pixels: usize) -> Result<Self> {
+        if let Some(rest) = url_or_path.strip_prefix("data:image/x-q4h-rgb;") {
+            let Some((meta, b64)) = rest.split_once("base64,") else {
+                bail!("malformed x-q4h-rgb data URI");
+            };
+            let mut width = 0usize;
+            let mut height = 0usize;
+            for part in meta.split(';') {
+                if let Some(w) = part.strip_prefix("w=") {
+                    width = w.parse().unwrap_or(0);
+                } else if let Some(h) = part.strip_prefix("h=") {
+                    height = h.parse().unwrap_or(0);
+                }
+            }
+            if width == 0 || height == 0 || !width.is_multiple_of(32) || !height.is_multiple_of(32)
+            {
+                bail!("x-q4h-rgb dimensions {width}x{height} must be non-zero multiples of 32");
+            }
+            let rgb = decode_base64(b64)?;
+            if rgb.len() != width * height * 3 {
+                bail!(
+                    "x-q4h-rgb byte count {} != {}x{}x3",
+                    rgb.len(),
+                    width,
+                    height
+                );
+            }
+            return Ok(Self { width, height, rgb });
+        }
         if let Some(rest) = url_or_path.strip_prefix("data:") {
             let Some((_, b64)) = rest.split_once("base64,") else {
                 bail!("unsupported data URI (expected base64)");
@@ -149,6 +179,20 @@ try {{
             return res;
         }
         Self::load_and_smart_resize(Path::new(url_or_path), max_pixels)
+    }
+
+    /// Mean absolute pixel difference `[0.0, 255.0]` between two same-sized frames (for video motion gating).
+    pub fn mean_abs_diff(&self, other: &Self) -> f32 {
+        if self.width != other.width || self.height != other.height || self.rgb.is_empty() {
+            return 255.0;
+        }
+        let sum: u64 = self
+            .rgb
+            .iter()
+            .zip(other.rgb.iter())
+            .map(|(&a, &b)| a.abs_diff(b) as u64)
+            .sum();
+        sum as f32 / self.rgb.len() as f32
     }
 }
 
@@ -191,6 +235,58 @@ struct GpuVisionBlock {
     fc2_b: DeviceBuffer,
 }
 
+/// Reusable GPU scratchpad for zero-allocation real-time Vision / Video frame encoding.
+struct VisionScratch {
+    max_seq_len: usize,
+    patches_dev: DeviceBuffer,
+    idx_dev: DeviceBuffer,
+    w_dev: DeviceBuffer,
+    cos_dev: DeviceBuffer,
+    sin_dev: DeviceBuffer,
+    hidden_dev: DeviceBuffer,
+    norm_dev: DeviceBuffer,
+    qkv_dev: DeviceBuffer,
+    attn_out_dev: DeviceBuffer,
+    proj_out_dev: DeviceBuffer,
+    mlp_h_dev: DeviceBuffer,
+    merger_h_dev: DeviceBuffer,
+    out_dev: DeviceBuffer,
+}
+
+impl VisionScratch {
+    #[allow(clippy::too_many_arguments)]
+    fn allocate(
+        rt: &HipRuntime,
+        seq_len: usize,
+        patch_dim: usize,
+        hidden_size: usize,
+        intermediate_size: usize,
+        head_dim: usize,
+        spatial_merge_size: usize,
+        out_hidden_size: usize,
+    ) -> Result<Self> {
+        let merge2 = spatial_merge_size * spatial_merge_size;
+        let num_merged = seq_len.div_ceil(merge2);
+        let merged_dim = hidden_size * merge2;
+        Ok(Self {
+            max_seq_len: seq_len,
+            patches_dev: rt.alloc_device(seq_len * patch_dim * 4)?,
+            idx_dev: rt.alloc_device(seq_len * 4 * 4)?,
+            w_dev: rt.alloc_device(seq_len * 4 * 4)?,
+            cos_dev: rt.alloc_device(seq_len * head_dim * 4)?,
+            sin_dev: rt.alloc_device(seq_len * head_dim * 4)?,
+            hidden_dev: rt.alloc_device(seq_len * hidden_size * 4)?,
+            norm_dev: rt.alloc_device(seq_len * hidden_size * 4)?,
+            qkv_dev: rt.alloc_device(seq_len * hidden_size * 3 * 4)?,
+            attn_out_dev: rt.alloc_device(seq_len * hidden_size * 4)?,
+            proj_out_dev: rt.alloc_device(seq_len * hidden_size * 4)?,
+            mlp_h_dev: rt.alloc_device(seq_len * intermediate_size * 4)?,
+            merger_h_dev: rt.alloc_device(num_merged * merged_dim * 4)?,
+            out_dev: rt.alloc_device(num_merged * out_hidden_size * 4)?,
+        })
+    }
+}
+
 /// GPU-resident 27-layer Qwen4 Vision Tower (~0.83 GB BF16), loaded directly from official
 /// safetensors without requiring re-packing `.q4halo`.
 pub struct Qwen4VisionEncoder {
@@ -214,6 +310,7 @@ pub struct Qwen4VisionEncoder {
     merger_fc1_b: DeviceBuffer,  // [4608] BF16
     merger_fc2_w: DeviceBuffer,  // [2048, 4608] BF16
     merger_fc2_b: DeviceBuffer,  // [2048] BF16
+    scratch: Option<VisionScratch>,
 }
 
 fn upload_st_tensor(rt: &HipRuntime, index: &SafetensorsIndex, name: &str) -> Result<DeviceBuffer> {
@@ -288,18 +385,42 @@ impl Qwen4VisionEncoder {
             merger_fc1_b,
             merger_fc2_w,
             merger_fc2_b,
+            scratch: None,
         })
     }
 
-    /// Encode an `RgbImage` (width & height divisible by `patch_size * spatial_merge_size = 32`)
-    /// on the Radeon 8060S GPU into `[num_tokens, 2048]` FP32 embeddings.
+    /// Encode a single still `RgbImage` (duplicating across both `temporal_patch_size = 2` slots).
     pub fn encode_image(
-        &self,
+        &mut self,
         rt: &HipRuntime,
         stream: &HipStream,
         ops: &Qwen4Kernels,
         img: &RgbImage,
     ) -> Result<EncodedImage> {
+        self.encode_frame_pair(rt, stream, ops, img, img)
+    }
+
+    /// Encode a pair of consecutive video frames (`frame0`, `frame1`) natively into Qwen4's
+    /// `temporal_patch_size = 2` 3D patch embedding — giving 2x temporal token compression
+    /// and motion-aware visual tokens with zero per-frame GPU buffer reallocation!
+    pub fn encode_frame_pair(
+        &mut self,
+        rt: &HipRuntime,
+        stream: &HipStream,
+        ops: &Qwen4Kernels,
+        frame0: &RgbImage,
+        frame1: &RgbImage,
+    ) -> Result<EncodedImage> {
+        if frame0.width != frame1.width || frame0.height != frame1.height {
+            bail!(
+                "video frame pair dimensions mismatch: {}x{} vs {}x{}",
+                frame0.width,
+                frame0.height,
+                frame1.width,
+                frame1.height
+            );
+        }
+        let img = frame0;
         let unit = self.patch_size * self.spatial_merge_size;
         if !img.width.is_multiple_of(unit) || !img.height.is_multiple_of(unit) {
             bail!(
@@ -361,10 +482,12 @@ impl Qwen4VisionEncoder {
                             for dx in 0..self.patch_size {
                                 let pix = (row_off + x0 + dx) * 3;
                                 for c in 0..3 {
-                                    let val = (img.rgb[pix + c] as f32) * (2.0 / 255.0) - 1.0;
-                                    let base = c * self.temporal_patch_size * p2 + dy * self.patch_size + dx;
-                                    dst[base] = val;
-                                    dst[base + p2] = val; // temporal_patch_size = 2 duplicate frame
+                                    let val0 = (frame0.rgb[pix + c] as f32) * (2.0 / 255.0) - 1.0;
+                                    let val1 = (frame1.rgb[pix + c] as f32) * (2.0 / 255.0) - 1.0;
+                                    let base =
+                                        c * self.temporal_patch_size * p2 + dy * self.patch_size + dx;
+                                    dst[base] = val0;
+                                    dst[base + p2] = val1;
                                 }
                             }
                         }
@@ -414,24 +537,30 @@ impl Qwen4VisionEncoder {
             }
         }
 
-        // 2. Allocate Vision GPU workspace & upload inputs
-        let patches_dev = rt.alloc_device(patches.len() * 4)?;
-        patches_dev.copy_from_slice(&patches)?;
-        let idx_dev = rt.alloc_device(interp_idx.len() * 4)?;
-        idx_dev.copy_from_slice(&interp_idx)?;
-        let w_dev = rt.alloc_device(interp_w.len() * 4)?;
-        w_dev.copy_from_slice(&interp_w)?;
-        let cos_dev = rt.alloc_device(cos_table.len() * 4)?;
-        cos_dev.copy_from_slice(&cos_table)?;
-        let sin_dev = rt.alloc_device(sin_table.len() * 4)?;
-        sin_dev.copy_from_slice(&sin_table)?;
-
-        let hidden_dev = rt.alloc_device(seq_len * self.hidden_size * 4)?;
-        let norm_dev = rt.alloc_device(seq_len * self.hidden_size * 4)?;
-        let qkv_dev = rt.alloc_device(seq_len * self.hidden_size * 3 * 4)?;
-        let attn_out_dev = rt.alloc_device(seq_len * self.hidden_size * 4)?;
-        let proj_out_dev = rt.alloc_device(seq_len * self.hidden_size * 4)?;
-        let mlp_h_dev = rt.alloc_device(seq_len * self.intermediate_size * 4)?;
+        // 2. Ensure reusable Vision GPU workspace has enough capacity & upload inputs
+        let needs_alloc = self
+            .scratch
+            .as_ref()
+            .is_none_or(|s| s.max_seq_len < seq_len);
+        if needs_alloc {
+            let cap = seq_len.max(1024);
+            self.scratch = Some(VisionScratch::allocate(
+                rt,
+                cap,
+                patch_dim,
+                self.hidden_size,
+                self.intermediate_size,
+                self.head_dim,
+                self.spatial_merge_size,
+                self.out_hidden_size,
+            )?);
+        }
+        let sc = self.scratch.as_ref().unwrap();
+        sc.patches_dev.copy_from_slice(&patches)?;
+        sc.idx_dev.copy_from_slice(&interp_idx)?;
+        sc.w_dev.copy_from_slice(&interp_w)?;
+        sc.cos_dev.copy_from_slice(&cos_table)?;
+        sc.sin_dev.copy_from_slice(&sin_table)?;
 
         let sl = seq_len as u32;
         let hs = self.hidden_size as u32;
@@ -443,20 +572,20 @@ impl Qwen4VisionEncoder {
         // 3. Patch Embedding + Interpolated 2D Pos Embed
         ops.vision_linear_bf16_f32(
             stream,
-            &patches_dev,
+            &sc.patches_dev,
             &self.patch_embed_w,
             Some(&self.patch_embed_b),
-            &hidden_dev,
+            &sc.hidden_dev,
             sl,
             hs,
             patch_dim as u32,
         )?;
         ops.vision_add_pos_embed_f32(
             stream,
-            &hidden_dev,
+            &sc.hidden_dev,
             &self.pos_embed,
-            &idx_dev,
-            &w_dev,
+            &sc.idx_dev,
+            &sc.w_dev,
             sl,
             hs,
         )?;
@@ -465,105 +594,103 @@ impl Qwen4VisionEncoder {
         for blk in &self.blocks {
             ops.layernorm_f32_bf16wb(
                 stream,
-                &hidden_dev,
+                &sc.hidden_dev,
                 &blk.norm1_w,
                 &blk.norm1_b,
-                &norm_dev,
+                &sc.norm_dev,
                 sl,
                 hs,
                 1e-6,
             )?;
             ops.vision_linear_bf16_f32(
                 stream,
-                &norm_dev,
+                &sc.norm_dev,
                 &blk.qkv_w,
                 Some(&blk.qkv_b),
-                &qkv_dev,
+                &sc.qkv_dev,
                 sl,
                 hs * 3,
                 hs,
             )?;
-            ops.vision_rope_2d_qkv_f32(stream, &qkv_dev, &cos_dev, &sin_dev, sl, nh, hd)?;
-            ops.vision_full_attn_f32(stream, &qkv_dev, &attn_out_dev, sl, nh, hd, attn_scale)?;
+            ops.vision_rope_2d_qkv_f32(stream, &sc.qkv_dev, &sc.cos_dev, &sc.sin_dev, sl, nh, hd)?;
+            ops.vision_full_attn_f32(stream, &sc.qkv_dev, &sc.attn_out_dev, sl, nh, hd, attn_scale)?;
             ops.vision_linear_bf16_f32(
                 stream,
-                &attn_out_dev,
+                &sc.attn_out_dev,
                 &blk.proj_w,
                 Some(&blk.proj_b),
-                &proj_out_dev,
+                &sc.proj_out_dev,
                 sl,
                 hs,
                 hs,
             )?;
-            ops.vec_axpy_f32(stream, &hidden_dev, &proj_out_dev, 1.0, sl * hs)?;
+            ops.vec_axpy_f32(stream, &sc.hidden_dev, &sc.proj_out_dev, 1.0, sl * hs)?;
 
             ops.layernorm_f32_bf16wb(
                 stream,
-                &hidden_dev,
+                &sc.hidden_dev,
                 &blk.norm2_w,
                 &blk.norm2_b,
-                &norm_dev,
+                &sc.norm_dev,
                 sl,
                 hs,
                 1e-6,
             )?;
             ops.vision_linear_bf16_f32(
                 stream,
-                &norm_dev,
+                &sc.norm_dev,
                 &blk.fc1_w,
                 Some(&blk.fc1_b),
-                &mlp_h_dev,
+                &sc.mlp_h_dev,
                 sl,
                 inter,
                 hs,
             )?;
-            ops.gelu_inplace_f32(stream, &mlp_h_dev, sl * inter, true)?;
+            ops.gelu_inplace_f32(stream, &sc.mlp_h_dev, sl * inter, true)?;
             ops.vision_linear_bf16_f32(
                 stream,
-                &mlp_h_dev,
+                &sc.mlp_h_dev,
                 &blk.fc2_w,
                 Some(&blk.fc2_b),
-                &proj_out_dev,
+                &sc.proj_out_dev,
                 sl,
                 hs,
                 inter,
             )?;
-            ops.vec_axpy_f32(stream, &hidden_dev, &proj_out_dev, 1.0, sl * hs)?;
+            ops.vec_axpy_f32(stream, &sc.hidden_dev, &sc.proj_out_dev, 1.0, sl * hs)?;
         }
 
         // 5. Patch Merger (use_postshuffle_norm = false -> LayerNorm on 1152, then view as [N_merged, 4608])
         ops.layernorm_f32_bf16wb(
             stream,
-            &hidden_dev,
+            &sc.hidden_dev,
             &self.merger_norm_w,
             &self.merger_norm_b,
-            &norm_dev,
+            &sc.norm_dev,
             sl,
             hs,
             1e-6,
         )?;
         let merged_dim = (self.hidden_size * self.spatial_merge_size * self.spatial_merge_size) as u32;
         let nm = num_merged as u32;
-        let merger_h_dev = rt.alloc_device(num_merged * merged_dim as usize * 4)?;
-        let out_dev = rt.alloc_device(num_merged * self.out_hidden_size * 4)?;
 
         ops.vision_linear_bf16_f32(
             stream,
-            &norm_dev,
+            &sc.norm_dev,
             &self.merger_fc1_w,
             Some(&self.merger_fc1_b),
-            &merger_h_dev,
+            &sc.merger_h_dev,
             nm,
             merged_dim,
             merged_dim,
         )?;
-        ops.gelu_inplace_f32(stream, &merger_h_dev, nm * merged_dim, false)?;
+        ops.gelu_inplace_f32(stream, &sc.merger_h_dev, nm * merged_dim, false)?;
         ops.vision_linear_bf16_f32(
             stream,
-            &merger_h_dev,
+            &sc.merger_h_dev,
             &self.merger_fc2_w,
             Some(&self.merger_fc2_b),
-            &out_dev,
+            &sc.out_dev,
             nm,
             self.out_hidden_size as u32,
             merged_dim,
@@ -571,7 +698,7 @@ impl Qwen4VisionEncoder {
 
         stream.synchronize()?;
         let mut embeddings = vec![0.0f32; num_merged * self.out_hidden_size];
-        out_dev.copy_to_slice(&mut embeddings)?;
+        sc.out_dev.copy_to_slice(&mut embeddings)?;
 
         Ok(EncodedImage {
             embeddings,

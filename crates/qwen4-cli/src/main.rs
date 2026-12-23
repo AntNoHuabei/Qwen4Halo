@@ -173,6 +173,26 @@ enum Commands {
         /// Number of chained MTP draft tokens per verify step (0 = Adaptive K=1/K=2, 1 = Batch-2, 2 = Batch-3)
         #[arg(long, default_value_t = 0)]
         mtp_steps: usize,
+        /// Optional SenseVoice-Small INT8 ONNX directory for real-time ASR (`/v1/audio/transcriptions`)
+        #[arg(long, default_value = r"D:\models\asr\sense-voice")]
+        asr_dir: PathBuf,
+        /// Route SenseVoice ONNX through VitisAIExecutionProvider (for static-shape QDQ XDNA2 NPU graphs)
+        #[arg(long)]
+        asr_npu: bool,
+    },
+    /// Transcribe a WAV file using local SenseVoice-Small INT8 on Ryzen AI ORT (Zen 5 AVX-512 or XDNA2 NPU)
+    Asr {
+        /// Path to input WAV audio file
+        wav: PathBuf,
+        /// Path to SenseVoice-Small ONNX model directory
+        #[arg(long, default_value = r"D:\models\asr\sense-voice")]
+        asr_dir: PathBuf,
+        /// Language hint (auto | zh | en | yue | ja | ko)
+        #[arg(long, default_value = "auto")]
+        language: String,
+        /// Route through VitisAIExecutionProvider (XDNA2 NPU, for static QDQ models)
+        #[arg(long)]
+        npu: bool,
     },
 }
 
@@ -1303,6 +1323,8 @@ fn main() -> Result<()> {
             thinking,
             no_mtp,
             mtp_steps,
+            asr_dir,
+            asr_npu,
         } => {
             let t_load = Instant::now();
             let tokenizer = Qwen4Tokenizer::from_model_dir(&model_dir)?;
@@ -1313,8 +1335,48 @@ fn main() -> Result<()> {
                 t_load.elapsed().as_secs_f64(),
                 max_seq_len
             );
+            let asr = if asr_dir.join("model.int8.onnx").exists() || asr_dir.join("model.onnx").exists() {
+                match qwen4_npu::NpuRuntime::init()
+                    .and_then(|rt| qwen4_npu::NpuAsrEngine::load_with_ep(rt, &asr_dir, asr_npu))
+                {
+                    Ok(engine) => Some(engine),
+                    Err(e) => {
+                        eprintln!("[warn] failed to load SenseVoice ASR from {}: {e:#}", asr_dir.display());
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             let session = ChatSession::new(model, tokenizer, model_dir);
-            server::run_openai_server(session, &host, port, !no_mtp, mtp_steps, thinking)
+            server::run_openai_server(session, asr, &host, port, !no_mtp, mtp_steps, thinking)
+        }
+        Commands::Asr {
+            wav,
+            asr_dir,
+            language,
+            npu,
+        } => {
+            let t0 = Instant::now();
+            let rt = qwen4_npu::NpuRuntime::init()?;
+            let asr = qwen4_npu::NpuAsrEngine::load_with_ep(rt, &asr_dir, npu)?;
+            println!(
+                "Loaded SenseVoice-Small ({}) on {} in {:.2}s",
+                asr_dir.display(),
+                asr.provider,
+                t0.elapsed().as_secs_f64()
+            );
+            let wav_bytes = std::fs::read(&wav)?;
+            let res = asr.transcribe_wav(&wav_bytes, Some(&language), true)?;
+            println!("Audio:     {:.2}s", res.audio_duration_s);
+            println!(
+                "Inference: {:.1} ms (RTF = {:.4})",
+                res.inference_ms,
+                (res.inference_ms / 1000.0) / res.audio_duration_s.max(0.001)
+            );
+            println!("Meta:      lang={} emotion={} event={}", res.language, res.emotion, res.event);
+            println!("Text:      {}", res.text);
+            Ok(())
         }
     }
 }

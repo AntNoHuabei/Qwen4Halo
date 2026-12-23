@@ -78,6 +78,9 @@ const IDX_SET_GRAPH_OPT_LEVEL: usize = 23;
 const IDX_SESSION_GET_OUTPUT_NAME: usize = 37;
 const IDX_CREATE_TENSOR_WITH_DATA: usize = 49;
 const IDX_GET_TENSOR_MUTABLE_DATA: usize = 51;
+const IDX_GET_DIMENSIONS_COUNT: usize = 61;
+const IDX_GET_DIMENSIONS: usize = 62;
+const IDX_GET_TENSOR_TYPE_AND_SHAPE: usize = 65;
 const IDX_CREATE_CPU_MEMORY_INFO: usize = 69;
 const IDX_ALLOCATOR_FREE: usize = 76;
 const IDX_GET_DEFAULT_ALLOCATOR: usize = 78;
@@ -86,7 +89,11 @@ const IDX_RELEASE_STATUS: usize = 93;
 const IDX_RELEASE_MEMORY_INFO: usize = 94;
 const IDX_RELEASE_SESSION: usize = 95;
 const IDX_RELEASE_VALUE: usize = 96;
+const IDX_RELEASE_TENSOR_TYPE_AND_SHAPE_INFO: usize = 99;
 const IDX_RELEASE_SESSION_OPTIONS: usize = 100;
+const IDX_SESSION_GET_MODEL_METADATA: usize = 111;
+const IDX_MODEL_METADATA_LOOKUP_CUSTOM_MAP: usize = 116;
+const IDX_RELEASE_MODEL_METADATA: usize = 118;
 const IDX_GET_AVAILABLE_PROVIDERS: usize = 125;
 const IDX_RELEASE_AVAILABLE_PROVIDERS: usize = 126;
 const IDX_ADD_SESSION_CONFIG_ENTRY: usize = 130;
@@ -142,6 +149,23 @@ type FnCreateTensorWithData = unsafe extern "C" fn(
 ) -> *mut c_void;
 type FnGetTensorMutableData =
     unsafe extern "C" fn(value: *mut c_void, out: *mut *mut c_void) -> *mut c_void;
+type FnGetDimensionsCount =
+    unsafe extern "C" fn(info: *const c_void, out: *mut usize) -> *mut c_void;
+type FnGetDimensions = unsafe extern "C" fn(
+    info: *const c_void,
+    dim_values: *mut i64,
+    dim_values_length: usize,
+) -> *mut c_void;
+type FnGetTensorTypeAndShape =
+    unsafe extern "C" fn(value: *const c_void, out: *mut *mut c_void) -> *mut c_void;
+type FnSessionGetModelMetadata =
+    unsafe extern "C" fn(session: *const c_void, out: *mut *mut c_void) -> *mut c_void;
+type FnModelMetadataLookupCustomMap = unsafe extern "C" fn(
+    model_metadata: *const c_void,
+    allocator: *mut c_void,
+    key: *const c_char,
+    value: *mut *mut c_char,
+) -> *mut c_void;
 type FnCreateCpuMemoryInfo = unsafe extern "C" fn(
     alloc_type: OrtAllocatorType,
     mem_type: OrtMemType,
@@ -463,6 +487,78 @@ impl OrtApiTable {
         };
         self.check_status(st, "GetTensorMutableData")?;
         Ok(p)
+    }
+
+    pub fn get_tensor_shape(&self, val: *const c_void) -> Result<Vec<i64>> {
+        let mut info: *mut c_void = ptr::null_mut();
+        let st = unsafe {
+            let f: FnGetTensorTypeAndShape = self.slot(IDX_GET_TENSOR_TYPE_AND_SHAPE);
+            f(val, &mut info)
+        };
+        self.check_status(st, "GetTensorTypeAndShape")?;
+        let res = (|| -> Result<Vec<i64>> {
+            let mut rank: usize = 0;
+            let st = unsafe {
+                let f: FnGetDimensionsCount = self.slot(IDX_GET_DIMENSIONS_COUNT);
+                f(info, &mut rank)
+            };
+            self.check_status(st, "GetDimensionsCount")?;
+            let mut dims = vec![0i64; rank];
+            if rank > 0 {
+                let st = unsafe {
+                    let f: FnGetDimensions = self.slot(IDX_GET_DIMENSIONS);
+                    f(info, dims.as_mut_ptr(), rank)
+                };
+                self.check_status(st, "GetDimensions")?;
+            }
+            Ok(dims)
+        })();
+        unsafe {
+            (self.slot::<FnRelease>(IDX_RELEASE_TENSOR_TYPE_AND_SHAPE_INFO))(info);
+        }
+        res
+    }
+
+    pub fn session_get_custom_metadata(
+        &self,
+        sess: *const c_void,
+        key: &str,
+    ) -> Result<Option<String>> {
+        let mut alloc: *mut c_void = ptr::null_mut();
+        let st = unsafe {
+            let f: FnGetDefaultAllocator = self.slot(IDX_GET_DEFAULT_ALLOCATOR);
+            f(&mut alloc)
+        };
+        self.check_status(st, "GetAllocatorWithDefaultOptions")?;
+
+        let mut meta: *mut c_void = ptr::null_mut();
+        let st = unsafe {
+            let f: FnSessionGetModelMetadata = self.slot(IDX_SESSION_GET_MODEL_METADATA);
+            f(sess, &mut meta)
+        };
+        self.check_status(st, "SessionGetModelMetadata")?;
+
+        let c_key = CString::new(key)?;
+        let mut val_ptr: *mut c_char = ptr::null_mut();
+        let st = unsafe {
+            let f: FnModelMetadataLookupCustomMap =
+                self.slot(IDX_MODEL_METADATA_LOOKUP_CUSTOM_MAP);
+            f(meta, alloc, c_key.as_ptr(), &mut val_ptr)
+        };
+        unsafe {
+            (self.slot::<FnRelease>(IDX_RELEASE_MODEL_METADATA))(meta);
+        }
+        self.check_status(st, "ModelMetadataLookupCustomMetadataMap")?;
+
+        if val_ptr.is_null() {
+            return Ok(None);
+        }
+        let s = unsafe { CStr::from_ptr(val_ptr).to_string_lossy().into_owned() };
+        unsafe {
+            let free: FnAllocatorFree = self.slot(IDX_ALLOCATOR_FREE);
+            let _ = free(alloc, val_ptr as *mut c_void);
+        }
+        Ok(Some(s))
     }
 
     pub fn session_get_output_name(&self, sess: *const c_void, idx: usize) -> Result<String> {

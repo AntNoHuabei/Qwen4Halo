@@ -15,10 +15,11 @@
 ## 核心特性
 
 - **原生 `gfx1151` W4A8 INT8 WMMA Prefill**：基于 `__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32`（2× BF16 硬件算力），`K_tile=64` 1:1 对齐 `Q4_G64` 量化组，配合 SWAR 4 路并行解包、`1×` 激活量化跨投影复用、Batch-2048 `64×64×64` Grouped MoE、四合一跨层融合 Hyper-Connections、全 WMMA Chunk-32 Gated DeltaNet 与 WMMA FlashAttention-2，**纯 GPU Prefill 达 `1,418 tok/s`（单块 `1,452 tok/s`，稠密 WMMA 峰值 `32.46 TFLOPs/s`）**。
-- **全图 HIP Graph + 多步级联 MTP (`K=1 / K=2`) 无损推测解码**：手写专用低 VGPR Batch-2 / Batch-3 Verify 算子与双层无损状态快照回滚（30 层 Linear Attention SSM/Conv1D + Layer 1 PLE），贪心输出与逐 token 100% 逐字等价，**Decode 最高 `69+ tok/s`，代码场景平均 `2.74 tok/verify`**。
-- **全链路 BF16 KV Cache + 零 `__syncthreads()` Wave32 GQA Decode**：仅 10/40 层需要 KV Cache（`10K` 上下文仅占 **200 MB**），Decode 阶段 1 Wave32 负责 1 Q-head + 128-bit `uint4` 合并访存，**12K 超长上下文 Decode 稳跑 `30.00 tok/s`（较 FP32 KV 提速 3.0×）**，8K 大海捞针 100% 精准召回。
-- **Phase 2 原生多模态（Vision + 3D M-RoPE）**：27 层 ViT 全线启用硬件 BF16 WMMA，零重打包懒加载官方 BF16 `safetensors` 视觉权重，完整支持 3D Interleaved M-RoPE (`[11, 11, 10]`)、PNG/JPG/BMP/WebP 与 Base64 `image_url`。
-- **生产级 OpenAI API 服务 + 内置多模态 Web 控制台**：零外部 HTTP 框架依赖原生支持 `/v1/chat/completions`（SSE 流式、多模态、`tools` / `tool_choice` / `<tool_call>` 解析、`json_object` / `json_schema`、Prefix KV Cache 自动复用），浏览器直连 `http://127.0.0.1:8080/` 即可使用内置暗色 Web 控制台。
+- **全图 HIP Graph + 上下文自适应 MTP (`K=1 <-> K=2`) 无损推测解码**：手写专用低 VGPR Batch-2 / Batch-3 Verify 算子与双层无损状态快照回滚（30 层 Linear Attention SSM/Conv1D + Layer 1 PLE），默认 `--mtp-steps 0` 根据滑动窗口接受率自动在 `K=1`（日常对话 `45–53 tok/s`）与 `K=2`（代码 / JSON / 工具调用 **`71+ tok/s`**）之间无感切换，贪心输出 100% 逐字等价。
+- **全链路 BF16 KV Cache + 多会话混合 SSM/KV RAM Checkpoint 池**：仅 10/40 层需要 KV Cache（`10K` 上下文仅占 **200 MB**），Decode 阶段 1 Wave32 负责 1 Q-head + 128-bit `uint4` 合并访存，**12K 超长上下文 Decode 稳跑 `30.00 tok/s`（较 FP32 KV 提速 3.0×）**；依托 128 GB 统一内存维护多会话 LRU 状态快照池（30 层 Gated DeltaNet SSM/Conv1D + PLE + 10 层 BF16 KV + MTP KV），面对客户端插队生成标题、重新生成或切换会话时 **`2.7 ms` 满血无损恢复**，彻底告别前缀缓存失效。
+- **Phase 2 原生多模态 & 实时视频流（2-Frame `temporal_patch_size=2` + 3D M-RoPE）**：27 层 ViT 全线启用硬件 BF16 WMMA 与零重分配 `VisionScratch`，支持将相邻两帧原生打包进 `temporal_patch_size=2` 3D 卷积（视觉 Token 减半，仅 **96 tok/帧对**），配合免子进程 `x-q4h-rgb` 直传协议，**热态双帧视觉编码 + 40 层 Prefill 首字延迟低至 `636 ms`**。
+- **本地实时语音识别（SenseVoice-Small INT8, `POST /v1/audio/transcriptions`）**：纯 Rust 零依赖实现 80-dim Kaldi Log-Mel Fbank + LFR + CMVN + CTC 解码，依托 Ryzen AI ORT（Zen 5 AVX-512 INT8，0% 抢占 8060S GPU；支持 `--asr-npu` 对接静态 QDQ XDNA2 NPU 模型），**5.6 秒中文实测 `57.6 ms`（97× 实时）、7.2 秒英文 `76.9 ms`（93× 实时）**，原生兼容 OpenAI Whisper API。
+- **生产级 OpenAI API 服务 + 内置多模态音视频 Web 控制台**：原生支持 `/v1/chat/completions`（SSE 流式正文与 **`delta.tool_calls` 流式工具调用**、多模态图/视频帧对、`json_object` / `json_schema`）与 `/v1/audio/transcriptions`，浏览器直连 `http://127.0.0.1:8080/` 即可体验**语音输入 + 实时屏幕共享 / 摄像头视觉问答**。
 - **纯 Rust XDNA2 NPU 异构后端（`crates/qwen4-npu`）**：动态加载 Ryzen AI 1.7.1 `onnxruntime.dll` C API + `VitisAIExecutionProvider` + 零依赖内存 ONNX Protobuf 构建器，**实测与 Radeon 8060S 真并发异构重叠达 `34.13 TFLOPs/s`（`1.63×` 重叠加速比、零驱动冲突）**。
 
 ---
@@ -39,6 +40,10 @@
 | 8K 大海捞针 (`eval`) | 8,059 tok | `--mtp --mtp-steps 2` | **`1,281.48 tok/s`** (`6.29s`) | **`32.45 tok/s`** | 50% 深度口令 **100% 精准召回 (PASS)** |
 | 12K 超长上下文 | 12,137 tok | BF16 KV + MTP K=2 | **`1,135.57 tok/s`** (`10.69s`) | **`30.00 tok/s`** | 较 FP32 KV (`10.12 tok/s`) 提速 **3.0×**，`2.88 tok/verify` |
 | 多模态图文 (`test_vision.png`) | 189 tok | WMMA ViT + MTP K=2 | **`2.38s`** *(含 0.83 GB 首次懒加载)* | **`68.88 tok/s`** | 形状 / 颜色 / OCR 文本 100% 精准识别 |
+| 实时双帧视频 (`384×256` 帧对) | 122 tok | `temporal_patch=2` + `VisionScratch` | **`636.1 ms`** *(热态含 2 帧 ViT + LLM)* | **`38.9 tok/s`** | 2 帧压缩为 96 视觉 Token，免子进程 `x-q4h-rgb` |
+| 流式工具调用 (SSE Tool Call) | 164 tok | 自适应 MTP (`K1=6 → K2=21`) | **`376 ms`** | **`71.11 tok/s`** | 原生 `delta.tool_calls` + `finish_reason: tool_calls` |
+| 多会话插队恢复 (Checkpoint Pool) | 338 tok | RAM SSM+KV 快照恢复 | **`2.67 ms`** *(恢复 310 tok)* | **`48.66 tok/s`** | 插队标题请求后 100% 精准恢复对话记忆 |
+| 本地语音识别 (`SenseVoice-Small`) | 5.59s 中文 / 7.15s 英文 | RyzenAI ORT Zen5 AVX-512 INT8 | **`57.6 ms`** / **`76.9 ms`** | **`97×` / `93×` 实时** | **0% GPU 占用**，中/英/粤/日/韩 + 情感识别 |
 
 ### 2. Prefill 演进轨迹（`Qwen4-35B-A3B q4-ultra`，纯 GPU）
 
@@ -108,18 +113,22 @@ cargo build --release -p qwen4-cli
   --profile q4-ultra
 ```
 
-### 3. 启动 OpenAI 兼容 API 服务 + 内置多模态 Web 控制台
+### 3. 启动 OpenAI 兼容 API 服务 + 语音/视频多模态 Web 控制台
 ```powershell
 .\target\release\qwen4-cli.exe serve `
   --q4halo D:\models\qwen4-35b-a3b-q4ultra.q4halo `
   --model-dir D:\models\Qwen4-35B-A3B `
-  --mtp-steps 2 --max-seq-len 16384 --port 8080
+  --asr-dir D:\models\asr\sense-voice `
+  --mtp-steps 0 --max-seq-len 16384 --port 8080
 ```
-- 浏览器访问 **`http://127.0.0.1:8080/`** 打开内置多模态 Web 控制台（支持流式对话、粘贴/拖拽图片、实时 TTFT / tok/s / Prefix Cache 监控）。
-- OpenAI 客户端（Open WebUI / Cherry Studio / Cline 等）指向 `http://127.0.0.1:8080/v1`，支持 `stream`、`image_url`、`tools` / `tool_choice`、`response_format` (`json_object` / `json_schema`)。
+- 浏览器访问 **`http://127.0.0.1:8080/`** 打开内置多模态控制台（支持 **语音输入、实时屏幕共享 / 摄像头 2-Frame 视觉问答**、流式对话、实时 Adaptive MTP / Checkpoint Pool / ASR 状态监控）。
+- OpenAI 客户端（Chatbox / Open WebUI / Cherry Studio / Cline 等）指向 `http://127.0.0.1:8080/v1`，支持 `stream`、`image_url`、`tools`（含 SSE `delta.tool_calls`）、`response_format` 与 Whisper 兼容接口 `POST /v1/audio/transcriptions`。
 
-### 4. CLI 推理 / 多模态 / 评测 / 硬件压测
+### 4. CLI 推理 / 语音识别 / 多模态 / 评测 / 硬件压测
 ```powershell
+# 本地实时语音识别（中/英/粤/日/韩，0% GPU 占用）
+.\target\release\qwen4-cli.exe asr D:\models\asr\sense-voice\test_wavs\zh.wav
+
 # 单次文本生成（开启 K=2 MTP 推测解码）
 .\target\release\qwen4-cli.exe generate --q4halo D:\models\qwen4-35b-a3b-q4ultra.q4halo `
   --mtp --mtp-steps 2 --prompt "用 Rust 写一个无锁环形缓冲区" --max-tokens 256
