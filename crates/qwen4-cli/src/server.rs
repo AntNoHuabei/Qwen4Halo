@@ -30,6 +30,10 @@ struct ChatCompletionRequest {
     #[serde(default)]
     enable_thinking: Option<bool>,
     #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    chat_template_kwargs: Option<Value>,
+    #[serde(default)]
     tools: Option<Vec<Value>>,
     #[serde(default)]
     tool_choice: Option<Value>,
@@ -209,88 +213,227 @@ fn parse_single_tool_call(raw_json: &str, idx: usize) -> Option<Value> {
     }))
 }
 
+/// Split `<think>...</think>` blocks out of assistant output into standard OpenAI
+/// `(reasoning_content, clean_content)` without leaking raw `<think>` tags.
+pub fn extract_reasoning_content(text: &str) -> (Option<String>, String) {
+    let mut reasoning = String::new();
+    let mut content = String::new();
+    let mut rest = text;
+
+    while let Some(start) = rest.find("<think>") {
+        content.push_str(&rest[..start]);
+        let after = &rest[start + "<think>".len()..];
+        if let Some(end) = after.find("</think>") {
+            let chunk = after[..end].trim();
+            if !chunk.is_empty() {
+                if !reasoning.is_empty() {
+                    reasoning.push('\n');
+                }
+                reasoning.push_str(chunk);
+            }
+            rest = after[end + "</think>".len()..].trim_start_matches(['\r', '\n']);
+        } else {
+            // Unclosed `<think>` (e.g. hit max_tokens during reasoning)
+            let chunk = after.trim();
+            if !chunk.is_empty() {
+                if !reasoning.is_empty() {
+                    reasoning.push('\n');
+                }
+                reasoning.push_str(chunk);
+            }
+            rest = "";
+            break;
+        }
+    }
+    content.push_str(rest);
+
+    let r = if reasoning.is_empty() {
+        None
+    } else {
+        Some(reasoning)
+    };
+    (r, content.trim_start_matches(['\r', '\n']).to_string())
+}
+
 #[derive(Debug, PartialEq)]
 enum StreamDelta {
+    Reasoning(String),
     Content(String),
     ToolCall { index: usize, call: Value },
 }
 
-/// Incremental SSE parser that streams normal text immediately with zero latency,
-/// buffers `<tool_call>...</tool_call>` blocks cleanly across token boundaries, and
-/// emits structured OpenAI `delta.tool_calls` events.
-struct StreamingToolCallParser {
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ParseMode {
+    Normal,
+    Thinking,
+    ToolCall,
+}
+
+/// Incremental SSE parser that splits `<think>...</think>` into OpenAI `delta.reasoning_content`,
+/// `<tool_call>...</tool_call>` into OpenAI `delta.tool_calls`, and normal text into `delta.content`
+/// with zero tag leakage across arbitrary BPE token boundaries.
+struct StreamingOutputParser {
     buf: String,
-    in_tool_call: bool,
+    mode: ParseMode,
+    tools_enabled: bool,
+    trim_leading_nl: bool,
     tool_call_index: usize,
     emitted_tool_calls: bool,
 }
 
-impl StreamingToolCallParser {
-    const OPEN_TAG: &'static str = "<tool_call>";
-    const CLOSE_TAG: &'static str = "</tool_call>";
+impl StreamingOutputParser {
+    const THINK_OPEN: &'static str = "<think>";
+    const THINK_CLOSE: &'static str = "</think>";
+    const TOOL_OPEN: &'static str = "<tool_call>";
+    const TOOL_CLOSE: &'static str = "</tool_call>";
 
-    fn new() -> Self {
+    fn new(tools_enabled: bool) -> Self {
         Self {
             buf: String::new(),
-            in_tool_call: false,
+            mode: ParseMode::Normal,
+            tools_enabled,
+            trim_leading_nl: false,
             tool_call_index: 0,
             emitted_tool_calls: false,
         }
     }
 
-    fn trailing_open_tag_prefix_len(s: &str) -> usize {
-        let max_len = (Self::OPEN_TAG.len() - 1).min(s.len());
-        for len in (1..=max_len).rev() {
-            if s.is_char_boundary(s.len() - len)
-                && Self::OPEN_TAG.starts_with(&s[s.len() - len..])
-            {
-                return len;
+    fn trailing_tag_prefix_len(s: &str, tags: &[&str]) -> usize {
+        let mut best = 0usize;
+        for tag in tags {
+            let max_len = (tag.len() - 1).min(s.len());
+            for len in (best + 1..=max_len).rev() {
+                if s.is_char_boundary(s.len() - len)
+                    && tag.starts_with(&s[s.len() - len..])
+                {
+                    best = len;
+                    break;
+                }
             }
         }
-        0
+        best
     }
 
     fn push(&mut self, piece: &str) -> Vec<StreamDelta> {
         self.buf.push_str(piece);
         let mut out = Vec::new();
         loop {
-            if !self.in_tool_call {
-                if let Some(start) = self.buf.find(Self::OPEN_TAG) {
-                    if start > 0 {
-                        out.push(StreamDelta::Content(self.buf[..start].to_string()));
+            match self.mode {
+                ParseMode::Normal => {
+                    if self.trim_leading_nl {
+                        let trimmed = self.buf.trim_start_matches(['\r', '\n']);
+                        if trimmed.is_empty() {
+                            self.buf.clear();
+                            break;
+                        }
+                        let drop_n = self.buf.len() - trimmed.len();
+                        if drop_n > 0 {
+                            self.buf.drain(..drop_n);
+                        }
+                        self.trim_leading_nl = false;
                     }
-                    self.buf.drain(..start + Self::OPEN_TAG.len());
-                    self.in_tool_call = true;
-                } else {
-                    let keep = Self::trailing_open_tag_prefix_len(&self.buf);
-                    let emit_len = self.buf.len() - keep;
-                    if emit_len > 0 {
-                        out.push(StreamDelta::Content(self.buf[..emit_len].to_string()));
-                        self.buf.drain(..emit_len);
+                    let think_pos = self.buf.find(Self::THINK_OPEN);
+                    let tool_pos = if self.tools_enabled {
+                        self.buf.find(Self::TOOL_OPEN)
+                    } else {
+                        None
+                    };
+                    match (think_pos, tool_pos) {
+                        (Some(tp), Some(lp)) if lp < tp => {
+                            if lp > 0 {
+                                out.push(StreamDelta::Content(self.buf[..lp].to_string()));
+                            }
+                            self.buf.drain(..lp + Self::TOOL_OPEN.len());
+                            self.mode = ParseMode::ToolCall;
+                        }
+                        (Some(tp), _) => {
+                            if tp > 0 {
+                                out.push(StreamDelta::Content(self.buf[..tp].to_string()));
+                            }
+                            self.buf.drain(..tp + Self::THINK_OPEN.len());
+                            self.mode = ParseMode::Thinking;
+                            self.trim_leading_nl = true;
+                        }
+                        (None, Some(lp)) => {
+                            if lp > 0 {
+                                out.push(StreamDelta::Content(self.buf[..lp].to_string()));
+                            }
+                            self.buf.drain(..lp + Self::TOOL_OPEN.len());
+                            self.mode = ParseMode::ToolCall;
+                        }
+                        (None, None) => {
+                            let keep = if self.tools_enabled {
+                                Self::trailing_tag_prefix_len(
+                                    &self.buf,
+                                    &[Self::THINK_OPEN, Self::TOOL_OPEN],
+                                )
+                            } else {
+                                Self::trailing_tag_prefix_len(&self.buf, &[Self::THINK_OPEN])
+                            };
+                            let emit_len = self.buf.len() - keep;
+                            if emit_len > 0 {
+                                out.push(StreamDelta::Content(self.buf[..emit_len].to_string()));
+                                self.buf.drain(..emit_len);
+                            }
+                            break;
+                        }
                     }
-                    break;
                 }
-            } else if let Some(end) = self.buf.find(Self::CLOSE_TAG) {
-                let raw_json = self.buf[..end].to_string();
-                self.buf.drain(..end + Self::CLOSE_TAG.len());
-                self.in_tool_call = false;
-                if let Some(call) = parse_single_tool_call(&raw_json, self.tool_call_index) {
-                    out.push(StreamDelta::ToolCall {
-                        index: self.tool_call_index,
-                        call,
-                    });
-                    self.tool_call_index += 1;
-                    self.emitted_tool_calls = true;
-                } else {
-                    // Malformed tool call JSON -> pass through verbatim so nothing is lost
-                    out.push(StreamDelta::Content(format!(
-                        "{}{raw_json}{}",
-                        Self::OPEN_TAG,
-                        Self::CLOSE_TAG
-                    )));
+                ParseMode::Thinking => {
+                    if self.trim_leading_nl {
+                        let trimmed = self.buf.trim_start_matches(['\r', '\n']);
+                        if trimmed.is_empty() {
+                            self.buf.clear();
+                            break;
+                        }
+                        let drop_n = self.buf.len() - trimmed.len();
+                        if drop_n > 0 {
+                            self.buf.drain(..drop_n);
+                        }
+                        self.trim_leading_nl = false;
+                    }
+                    if let Some(end) = self.buf.find(Self::THINK_CLOSE) {
+                        let before = self.buf[..end].trim_end_matches(['\r', '\n']);
+                        if !before.is_empty() {
+                            out.push(StreamDelta::Reasoning(before.to_string()));
+                        }
+                        self.buf.drain(..end + Self::THINK_CLOSE.len());
+                        self.mode = ParseMode::Normal;
+                        self.trim_leading_nl = true;
+                    } else {
+                        let keep =
+                            Self::trailing_tag_prefix_len(&self.buf, &[Self::THINK_CLOSE]);
+                        let emit_len = self.buf.len() - keep;
+                        if emit_len > 0 {
+                            out.push(StreamDelta::Reasoning(self.buf[..emit_len].to_string()));
+                            self.buf.drain(..emit_len);
+                        }
+                        break;
+                    }
                 }
-            } else {
-                break;
+                ParseMode::ToolCall => {
+                    if let Some(end) = self.buf.find(Self::TOOL_CLOSE) {
+                        let raw_json = self.buf[..end].to_string();
+                        self.buf.drain(..end + Self::TOOL_CLOSE.len());
+                        self.mode = ParseMode::Normal;
+                        if let Some(call) = parse_single_tool_call(&raw_json, self.tool_call_index) {
+                            out.push(StreamDelta::ToolCall {
+                                index: self.tool_call_index,
+                                call,
+                            });
+                            self.tool_call_index += 1;
+                            self.emitted_tool_calls = true;
+                        } else {
+                            out.push(StreamDelta::Content(format!(
+                                "{}{raw_json}{}",
+                                Self::TOOL_OPEN,
+                                Self::TOOL_CLOSE
+                            )));
+                        }
+                    } else {
+                        break;
+                    }
+                }
             }
         }
         out
@@ -299,13 +442,22 @@ impl StreamingToolCallParser {
     fn flush(&mut self) -> Vec<StreamDelta> {
         let mut out = Vec::new();
         if !self.buf.is_empty() {
-            if self.in_tool_call {
-                out.push(StreamDelta::Content(format!("{}{}", Self::OPEN_TAG, self.buf)));
-            } else {
-                out.push(StreamDelta::Content(std::mem::take(&mut self.buf)));
+            match self.mode {
+                ParseMode::Thinking => {
+                    let s = self.buf.trim_end_matches(['\r', '\n']);
+                    if !s.is_empty() {
+                        out.push(StreamDelta::Reasoning(s.to_string()));
+                    }
+                }
+                ParseMode::ToolCall => {
+                    out.push(StreamDelta::Content(format!("{}{}", Self::TOOL_OPEN, self.buf)));
+                }
+                ParseMode::Normal => {
+                    out.push(StreamDelta::Content(std::mem::take(&mut self.buf)));
+                }
             }
             self.buf.clear();
-            self.in_tool_call = false;
+            self.mode = ParseMode::Normal;
         }
         out
     }
@@ -658,11 +810,30 @@ fn handle_client(
                 None => Vec::new(),
             };
 
+            let enable_thinking = parsed
+                .enable_thinking
+                .or_else(|| {
+                    parsed
+                        .chat_template_kwargs
+                        .as_ref()
+                        .and_then(|kw| kw.get("enable_thinking"))
+                        .and_then(|v| v.as_bool())
+                })
+                .or_else(|| {
+                    parsed.reasoning_effort.as_deref().map(|e| {
+                        !matches!(
+                            e.trim().to_ascii_lowercase().as_str(),
+                            "" | "none" | "off" | "disabled" | "false"
+                        )
+                    })
+                })
+                .unwrap_or(default_thinking);
+
             let params = GenerationParams {
                 max_tokens: parsed.max_tokens.unwrap_or(512),
                 temperature: parsed.temperature.unwrap_or(0.0),
                 top_p: parsed.top_p.unwrap_or(0.9),
-                enable_thinking: parsed.enable_thinking.unwrap_or(default_thinking),
+                enable_thinking,
                 use_mtp: default_mtp,
                 mtp_steps: default_mtp_steps,
                 stop,
@@ -700,7 +871,7 @@ fn handle_client(
                 writeln!(stream, "data: {}\n", serde_json::to_string(&init_chunk)?)?;
                 stream.flush()?;
 
-                let mut tool_parser = StreamingToolCallParser::new();
+                let mut output_parser = StreamingOutputParser::new(tools_enabled);
                 let mut send_delta = |delta: Value| -> Result<bool> {
                     let chunk = SseChunk {
                         id: &req_id,
@@ -722,38 +893,43 @@ fn handle_client(
                 };
 
                 let (_, stats) = session.generate_messages(&messages, &params, |piece| {
-                    if tools_enabled {
-                        for ev in tool_parser.push(piece) {
-                            let delta = match ev {
-                                StreamDelta::Content(c) => json!({"content": c}),
-                                StreamDelta::ToolCall { index, call } => json!({
-                                    "tool_calls": [{
-                                        "index": index,
-                                        "id": call["id"],
-                                        "type": call["type"],
-                                        "function": call["function"]
-                                    }]
-                                }),
-                            };
-                            if !send_delta(delta)? {
-                                return Ok(false);
-                            }
+                    for ev in output_parser.push(piece) {
+                        let delta = match ev {
+                            StreamDelta::Reasoning(r) => json!({"reasoning_content": r}),
+                            StreamDelta::Content(c) => json!({"content": c}),
+                            StreamDelta::ToolCall { index, call } => json!({
+                                "tool_calls": [{
+                                    "index": index,
+                                    "id": call["id"],
+                                    "type": call["type"],
+                                    "function": call["function"]
+                                }]
+                            }),
+                        };
+                        if !send_delta(delta)? {
+                            return Ok(false);
                         }
-                        Ok(true)
-                    } else {
-                        send_delta(json!({"content": piece}))
                     }
+                    Ok(true)
                 })?;
 
-                if tools_enabled {
-                    for ev in tool_parser.flush() {
-                        if let StreamDelta::Content(c) = ev {
-                            let _ = send_delta(json!({"content": c}));
-                        }
-                    }
+                for ev in output_parser.flush() {
+                    let delta = match ev {
+                        StreamDelta::Reasoning(r) => json!({"reasoning_content": r}),
+                        StreamDelta::Content(c) => json!({"content": c}),
+                        StreamDelta::ToolCall { index, call } => json!({
+                            "tool_calls": [{
+                                "index": index,
+                                "id": call["id"],
+                                "type": call["type"],
+                                "function": call["function"]
+                            }]
+                        }),
+                    };
+                    let _ = send_delta(delta);
                 }
 
-                let final_reason = if tool_parser.emitted_tool_calls {
+                let final_reason = if output_parser.emitted_tool_calls {
                     "tool_calls"
                 } else {
                     stats.finish_reason.as_str()
@@ -827,25 +1003,33 @@ fn handle_client(
                         String::new()
                     }
                 );
-                let (clean_content, tool_calls) = parse_qwen_tool_calls(&full_text);
+                let (reasoning_content, without_think) = extract_reasoning_content(&full_text);
+                let (clean_content, tool_calls) = parse_qwen_tool_calls(&without_think);
                 let has_tools = !tool_calls.is_empty();
                 let finish_reason = if has_tools {
                     "tool_calls"
                 } else {
                     stats.finish_reason.as_str()
                 };
-                let msg_json = if has_tools {
-                    json!({
-                        "role": "assistant",
-                        "content": if clean_content.is_empty() { Value::Null } else { Value::String(clean_content) },
-                        "tool_calls": tool_calls
-                    })
+                let mut msg_obj = serde_json::Map::new();
+                msg_obj.insert("role".into(), Value::String("assistant".into()));
+                if let Some(rc) = reasoning_content {
+                    msg_obj.insert("reasoning_content".into(), Value::String(rc));
+                }
+                if has_tools {
+                    msg_obj.insert(
+                        "content".into(),
+                        if clean_content.is_empty() {
+                            Value::Null
+                        } else {
+                            Value::String(clean_content)
+                        },
+                    );
+                    msg_obj.insert("tool_calls".into(), Value::Array(tool_calls));
                 } else {
-                    json!({
-                        "role": "assistant",
-                        "content": full_text
-                    })
-                };
+                    msg_obj.insert("content".into(), Value::String(without_think));
+                }
+                let msg_json = Value::Object(msg_obj);
                 write_json_response(
                     &mut stream,
                     "200 OK",
@@ -965,11 +1149,26 @@ mod tests {
     }
 
     #[test]
-    fn test_streaming_tool_call_parser_split_tokens() {
-        let mut p = StreamingToolCallParser::new();
+    fn test_extract_reasoning_content() {
+        let raw = "<think>\nFirst analyze A.\nThen check B.\n</think>\n\nFinal answer!";
+        let (rc, content) = extract_reasoning_content(raw);
+        assert_eq!(rc.as_deref(), Some("First analyze A.\nThen check B."));
+        assert_eq!(content, "Final answer!");
+
+        let (rc2, content2) = extract_reasoning_content("Plain reply");
+        assert_eq!(rc2, None);
+        assert_eq!(content2, "Plain reply");
+    }
+
+    #[test]
+    fn test_streaming_output_parser_reasoning_and_tool_calls() {
+        let mut p = StreamingOutputParser::new(true);
         let mut deltas = Vec::new();
         for tok in [
-            "Checking ",
+            "<thi",
+            "nk>\nStep 1: ",
+            "need temp.\n</th",
+            "ink>\n\nChecking ",
             "<tool",
             "_call>\n{\"name\":\"calc\",",
             "\"arguments\":{\"x\":42}}\n</tool_",
@@ -980,6 +1179,14 @@ mod tests {
         }
         deltas.extend(p.flush());
         assert!(p.emitted_tool_calls);
+        let reasoning: String = deltas
+            .iter()
+            .filter_map(|d| match d {
+                StreamDelta::Reasoning(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasoning.trim(), "Step 1: need temp.");
         let text: String = deltas
             .iter()
             .filter_map(|d| match d {

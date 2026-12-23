@@ -23,6 +23,9 @@
   .msg { padding:12px 15px; border-radius:12px; line-height:1.6; white-space:pre-wrap; word-break:break-word; max-width:88%; }
   .msg.user { align-self:flex-end; background:#1e293b; border:1px solid #334155; }
   .msg.assistant { align-self:flex-start; background:var(--panel); border:1px solid var(--border); }
+  .think-box { display:none; margin-bottom:8px; padding:8px 10px; border-radius:8px; background:rgba(167,139,250,.08); border:1px solid rgba(167,139,250,.28); font-size:12.5px; color:var(--muted); }
+  .think-box summary { cursor:pointer; color:var(--accent2); font-weight:600; user-select:none; }
+  .think-body { margin-top:6px; white-space:pre-wrap; line-height:1.55; }
   .msg img { max-width:260px; max-height:180px; border-radius:8px; display:block; margin-bottom:8px; border:1px solid var(--border); }
   .meta { font-size:11px; color:var(--muted); margin-top:6px; }
   footer { background:var(--panel); border-top:1px solid var(--border); padding:10px 18px; }
@@ -338,10 +341,23 @@ function appendMsg(role, text, imgUrl) {
   const div = document.createElement('div');
   div.className = 'msg ' + role;
   if (imgUrl) { const im = document.createElement('img'); im.src = imgUrl; div.appendChild(im); }
+  let thinkBox = null, thinkBody = null;
+  if (role === 'assistant') {
+    thinkBox = document.createElement('details');
+    thinkBox.className = 'think-box';
+    thinkBox.open = true;
+    const sum = document.createElement('summary');
+    sum.textContent = '深度思考';
+    thinkBody = document.createElement('div');
+    thinkBody.className = 'think-body';
+    thinkBox.appendChild(sum);
+    thinkBox.appendChild(thinkBody);
+    div.appendChild(thinkBox);
+  }
   const span = document.createElement('span'); span.textContent = text; div.appendChild(span);
   const meta = document.createElement('div'); meta.className = 'meta'; div.appendChild(meta);
   chatEl.appendChild(div); chatEl.scrollTop = chatEl.scrollHeight;
-  return { span, meta };
+  return { span, meta, thinkBox, thinkBody };
 }
 
 async function send() {
@@ -367,7 +383,7 @@ async function send() {
   appendMsg('user', text || (hasLive ? '[实时视频帧对]' : '[图片]'), thumbUrl);
 
   const bot = appendMsg('assistant', '');
-  const t0 = performance.now(); let tFirst = 0, chunks = 0, full = '';
+  const t0 = performance.now(); let tFirst = 0, chunks = 0, full = '', reasoning = '';
   try {
     const resp = await fetch('/v1/chat/completions', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -388,10 +404,17 @@ async function send() {
         if (payload === '[DONE]') continue;
         try {
           const j = JSON.parse(payload);
-          const delta = j.choices?.[0]?.delta?.content;
-          if (delta) {
+          const d = j.choices?.[0]?.delta;
+          if (d?.reasoning_content) {
             if (!tFirst) tFirst = performance.now();
-            chunks++; full += delta; bot.span.textContent = full;
+            chunks++; reasoning += d.reasoning_content;
+            bot.thinkBox.style.display = 'block';
+            bot.thinkBody.textContent = reasoning;
+            chatEl.scrollTop = chatEl.scrollHeight;
+          }
+          if (d?.content) {
+            if (!tFirst) tFirst = performance.now();
+            chunks++; full += d.content; bot.span.textContent = full;
             chatEl.scrollTop = chatEl.scrollHeight;
           }
         } catch {}
