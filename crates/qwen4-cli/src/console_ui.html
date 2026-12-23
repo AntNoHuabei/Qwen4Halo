@@ -383,12 +383,13 @@ async function send() {
   appendMsg('user', text || (hasLive ? '[实时视频帧对]' : '[图片]'), thumbUrl);
 
   const bot = appendMsg('assistant', '');
-  const t0 = performance.now(); let tFirst = 0, chunks = 0, full = '', reasoning = '';
+  const t0 = performance.now(); let tFirst = 0, chunks = 0, full = '', reasoning = '', usage = null, timings = null;
   try {
     const resp = await fetch('/v1/chat/completions', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         model: 'qwen4-35b-a3b', messages: history, stream: true,
+        stream_options: { include_usage: true },
         temperature: parseFloat(document.getElementById('temp').value) || 0,
         max_tokens: parseInt(document.getElementById('maxTok').value) || 512,
         enable_thinking: document.getElementById('thinking').checked
@@ -404,6 +405,8 @@ async function send() {
         if (payload === '[DONE]') continue;
         try {
           const j = JSON.parse(payload);
+          if (j.usage) usage = j.usage;
+          if (j.timings) timings = j.timings;
           const d = j.choices?.[0]?.delta;
           if (d?.reasoning_content) {
             if (!tFirst) tFirst = performance.now();
@@ -423,7 +426,14 @@ async function send() {
     }
     const dt = (performance.now() - (tFirst || t0)) / 1000;
     const ttft = ((tFirst || performance.now()) - t0) / 1000;
-    bot.meta.textContent = `TTFT ${ttft.toFixed(2)}s · ${chunks} chunks · ${(chunks / Math.max(dt, 0.01)).toFixed(1)} tok/s`;
+    if (usage) {
+      const cached = usage.prompt_tokens_details?.cached_tokens ?? 0;
+      const rtok = usage.completion_tokens_details?.reasoning_tokens ?? 0;
+      const tps = timings ? timings.decode_tokens_per_second : (usage.completion_tokens / Math.max(dt, 0.01));
+      bot.meta.textContent = `TTFT ${ttft.toFixed(2)}s · Prompt ${usage.prompt_tokens} (缓存 ${cached}) · 输出 ${usage.completion_tokens} tok${rtok ? ` (思考 ${rtok})` : ''} · ${tps.toFixed(1)} tok/s`;
+    } else {
+      bot.meta.textContent = `TTFT ${ttft.toFixed(2)}s · ${chunks} chunks · ${(chunks / Math.max(dt, 0.01)).toFixed(1)} tok/s`;
+    }
     history.push({ role: 'assistant', content: full });
     pollHealth();
   } catch (e) { bot.span.textContent = 'Error: ' + e; }

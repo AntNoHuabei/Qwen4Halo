@@ -7,10 +7,17 @@ use qwen4_npu::NpuAsrEngine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::session::{ChatMessage, ChatSession, GenerationParams};
+use crate::session::{ChatMessage, ChatSession, GenerationParams, GenerationStats};
 
 pub const MODEL_ID: &str = "qwen4-35b-a3b";
+const SYSTEM_FINGERPRINT: &str = "qwen4halo-gfx1151-q4ultra";
 const CONSOLE_HTML: &str = include_str!("console_ui.html");
+
+#[derive(Debug, Deserialize)]
+struct StreamOptions {
+    #[serde(default)]
+    include_usage: Option<bool>,
+}
 
 #[derive(Debug, Deserialize)]
 struct ChatCompletionRequest {
@@ -20,11 +27,15 @@ struct ChatCompletionRequest {
     #[serde(default)]
     max_tokens: Option<usize>,
     #[serde(default)]
+    max_completion_tokens: Option<usize>,
+    #[serde(default)]
     temperature: Option<f32>,
     #[serde(default)]
     top_p: Option<f32>,
     #[serde(default)]
     stream: bool,
+    #[serde(default)]
+    stream_options: Option<StreamOptions>,
     #[serde(default)]
     stop: Option<StopParam>,
     #[serde(default)]
@@ -63,7 +74,40 @@ struct SseChunk<'a> {
     object: &'static str,
     created: u64,
     model: &'a str,
+    system_fingerprint: &'static str,
     choices: Vec<SseChoice<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timings: Option<Value>,
+}
+
+fn build_usage_json(stats: &GenerationStats, reasoning_tokens: usize) -> Value {
+    json!({
+        "prompt_tokens": stats.prompt_tokens,
+        "completion_tokens": stats.completion_tokens,
+        "total_tokens": stats.prompt_tokens + stats.completion_tokens,
+        "prompt_tokens_details": {
+            "cached_tokens": stats.cached_prefix_tokens
+        },
+        "completion_tokens_details": {
+            "reasoning_tokens": reasoning_tokens
+        }
+    })
+}
+
+fn build_timings_json(stats: &GenerationStats) -> Value {
+    json!({
+        "prefill_ms": stats.prefill_s * 1e3,
+        "prefill_tokens_per_second": stats.prefill_tps(),
+        "decode_ms": stats.decode_s * 1e3,
+        "decode_tokens_per_second": stats.decode_tps(),
+        "mtp_accept_rate": if stats.mtp_total > 0 {
+            stats.mtp_hits as f64 / stats.mtp_total as f64
+        } else {
+            0.0
+        }
+    })
 }
 
 #[derive(Serialize)]
@@ -830,7 +874,10 @@ fn handle_client(
                 .unwrap_or(default_thinking);
 
             let params = GenerationParams {
-                max_tokens: parsed.max_tokens.unwrap_or(512),
+                max_tokens: parsed
+                    .max_completion_tokens
+                    .or(parsed.max_tokens)
+                    .unwrap_or(512),
                 temperature: parsed.temperature.unwrap_or(0.0),
                 top_p: parsed.top_p.unwrap_or(0.9),
                 enable_thinking,
@@ -841,6 +888,11 @@ fn handle_client(
 
             let created = unix_timestamp();
             let req_id = format!("chatcmpl-q4h-{created}");
+            let include_usage = parsed
+                .stream_options
+                .as_ref()
+                .and_then(|o| o.include_usage)
+                .unwrap_or(true);
 
             let tools_enabled = parsed
                 .tools
@@ -862,27 +914,34 @@ fn handle_client(
                     object: "chat.completion.chunk",
                     created,
                     model: &model_name,
+                    system_fingerprint: SYSTEM_FINGERPRINT,
                     choices: vec![SseChoice {
                         index: 0,
                         delta: json!({"role": "assistant"}),
                         finish_reason: None,
                     }],
+                    usage: None,
+                    timings: None,
                 };
                 writeln!(stream, "data: {}\n", serde_json::to_string(&init_chunk)?)?;
                 stream.flush()?;
 
                 let mut output_parser = StreamingOutputParser::new(tools_enabled);
+                let mut reasoning_accum = String::new();
                 let mut send_delta = |delta: Value| -> Result<bool> {
                     let chunk = SseChunk {
                         id: &req_id,
                         object: "chat.completion.chunk",
                         created,
                         model: &model_name,
+                        system_fingerprint: SYSTEM_FINGERPRINT,
                         choices: vec![SseChoice {
                             index: 0,
                             delta,
                             finish_reason: None,
                         }],
+                        usage: None,
+                        timings: None,
                     };
                     if writeln!(stream, "data: {}\n", serde_json::to_string(&chunk)?).is_err()
                         || stream.flush().is_err()
@@ -895,7 +954,10 @@ fn handle_client(
                 let (_, stats) = session.generate_messages(&messages, &params, |piece| {
                     for ev in output_parser.push(piece) {
                         let delta = match ev {
-                            StreamDelta::Reasoning(r) => json!({"reasoning_content": r}),
+                            StreamDelta::Reasoning(r) => {
+                                reasoning_accum.push_str(&r);
+                                json!({"reasoning_content": r})
+                            }
                             StreamDelta::Content(c) => json!({"content": c}),
                             StreamDelta::ToolCall { index, call } => json!({
                                 "tool_calls": [{
@@ -915,7 +977,10 @@ fn handle_client(
 
                 for ev in output_parser.flush() {
                     let delta = match ev {
-                        StreamDelta::Reasoning(r) => json!({"reasoning_content": r}),
+                        StreamDelta::Reasoning(r) => {
+                            reasoning_accum.push_str(&r);
+                            json!({"reasoning_content": r})
+                        }
                         StreamDelta::Content(c) => json!({"content": c}),
                         StreamDelta::ToolCall { index, call } => json!({
                             "tool_calls": [{
@@ -939,13 +1004,34 @@ fn handle_client(
                     object: "chat.completion.chunk",
                     created,
                     model: &model_name,
+                    system_fingerprint: SYSTEM_FINGERPRINT,
                     choices: vec![SseChoice {
                         index: 0,
                         delta: json!({}),
                         finish_reason: Some(final_reason),
                     }],
+                    usage: None,
+                    timings: None,
                 };
                 let _ = writeln!(stream, "data: {}\n", serde_json::to_string(&done_chunk)?);
+                if include_usage {
+                    let reasoning_tokens = if reasoning_accum.is_empty() {
+                        0
+                    } else {
+                        session.tokenizer.encode(&reasoning_accum, false).len()
+                    };
+                    let usage_chunk = SseChunk {
+                        id: &req_id,
+                        object: "chat.completion.chunk",
+                        created,
+                        model: &model_name,
+                        system_fingerprint: SYSTEM_FINGERPRINT,
+                        choices: Vec::new(),
+                        usage: Some(build_usage_json(&stats, reasoning_tokens)),
+                        timings: Some(build_timings_json(&stats)),
+                    };
+                    let _ = writeln!(stream, "data: {}\n", serde_json::to_string(&usage_chunk)?);
+                }
                 let _ = writeln!(stream, "data: [DONE]\n");
                 let _ = stream.flush();
 
@@ -1004,6 +1090,10 @@ fn handle_client(
                     }
                 );
                 let (reasoning_content, without_think) = extract_reasoning_content(&full_text);
+                let reasoning_tokens = reasoning_content
+                    .as_deref()
+                    .map(|r| session.tokenizer.encode(r, false).len())
+                    .unwrap_or(0);
                 let (clean_content, tool_calls) = parse_qwen_tool_calls(&without_think);
                 let has_tools = !tool_calls.is_empty();
                 let finish_reason = if has_tools {
@@ -1038,28 +1128,14 @@ fn handle_client(
                         "object": "chat.completion",
                         "created": created,
                         "model": model_name,
+                        "system_fingerprint": SYSTEM_FINGERPRINT,
                         "choices": [{
                             "index": 0,
                             "message": msg_json,
                             "finish_reason": finish_reason
                         }],
-                        "usage": {
-                            "prompt_tokens": stats.prompt_tokens,
-                            "completion_tokens": stats.completion_tokens,
-                            "total_tokens": stats.prompt_tokens + stats.completion_tokens,
-                            "cached_tokens": stats.cached_prefix_tokens
-                        },
-                        "timings": {
-                            "prefill_ms": stats.prefill_s * 1e3,
-                            "prefill_tokens_per_second": stats.prefill_tps(),
-                            "decode_ms": stats.decode_s * 1e3,
-                            "decode_tokens_per_second": stats.decode_tps(),
-                            "mtp_accept_rate": if stats.mtp_total > 0 {
-                                stats.mtp_hits as f64 / stats.mtp_total as f64
-                            } else {
-                                0.0
-                            }
-                        }
+                        "usage": build_usage_json(&stats, reasoning_tokens),
+                        "timings": build_timings_json(&stats)
                     }),
                 )
             }
