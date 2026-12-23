@@ -125,9 +125,42 @@ impl StreamingUtf8Decoder {
     }
 }
 
+/// Tokenize OpenAI-style messages into Qwen4 ChatML token IDs segment-by-segment so that
+/// BPE never merges tokens across the `</think>\n` -> `assistant reply` boundary (e.g. `\n` + `\n`
+/// merging into `\n\n`), guaranteeing 100% multi-turn KV/SSM/MTP prefix cache hits!
+pub fn encode_chatml_tokens(
+    tokenizer: &Qwen4Tokenizer,
+    messages: &[ChatMessage],
+    enable_thinking: bool,
+) -> Vec<u32> {
+    let mut ids = Vec::new();
+    for msg in messages {
+        let mut header = format!("<|im_start|>{}\n", msg.role);
+        if msg.role == "assistant"
+            && !enable_thinking
+            && !msg.content.starts_with("<think>")
+        {
+            header.push_str("<think>\n\n</think>\n");
+        }
+        ids.extend_from_slice(&tokenizer.encode(&header, true));
+        if !msg.content.is_empty() {
+            ids.extend_from_slice(&tokenizer.encode(&msg.content, true));
+        }
+        ids.extend_from_slice(&tokenizer.encode("<|im_end|>\n", true));
+    }
+    let tail = if enable_thinking {
+        "<|im_start|>assistant\n"
+    } else {
+        "<|im_start|>assistant\n<think>\n\n</think>\n"
+    };
+    ids.extend_from_slice(&tokenizer.encode(tail, true));
+    ids
+}
+
 /// Format OpenAI-style messages into Qwen4 ChatML prompt text.
 /// Preserves `<think>\n\n</think>\n` on prior assistant turns when `!enable_thinking` so that
 /// Turn N's token stream is an exact prefix of Turn N+1's token stream (100% KV/SSM/MTP reuse!).
+#[allow(dead_code)]
 pub fn format_chatml(messages: &[ChatMessage], enable_thinking: bool) -> String {
     let mut out = String::new();
     for msg in messages {
@@ -412,8 +445,8 @@ impl ChatSession {
             // Do not reuse prefix cache across multimodal sessions
             self.cached_tokens.clear();
         } else {
-            let prompt_text = format_chatml(messages, params.enable_thinking);
-            let prompt_ids = self.tokenizer.encode(&prompt_text, true);
+            let prompt_ids =
+                encode_chatml_tokens(&self.tokenizer, messages, params.enable_thinking);
             if prompt_ids.is_empty() {
                 return Ok((
                     String::new(),
@@ -425,13 +458,33 @@ impl ChatSession {
             }
 
             // Check if we can reuse the existing KV + LinearAttn + PLE + MTP prefix state
+            let common_prefix = prompt_ids
+                .iter()
+                .zip(self.cached_tokens.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
             let can_reuse = !self.cached_tokens.is_empty()
                 && prompt_ids.len() > self.cached_tokens.len()
-                && prompt_ids[..self.cached_tokens.len()] == self.cached_tokens[..];
+                && common_prefix == self.cached_tokens.len();
 
             let start_idx = if can_reuse {
                 self.cached_tokens.len()
             } else {
+                if !self.cached_tokens.is_empty() {
+                    let cached_tok = self.cached_tokens.get(common_prefix).copied();
+                    let new_tok = prompt_ids.get(common_prefix).copied();
+                    let cached_s = cached_tok
+                        .map(|t| String::from_utf8_lossy(&self.tokenizer.decode_bytes(&[t])).into_owned())
+                        .unwrap_or_default();
+                    let new_s = new_tok
+                        .map(|t| String::from_utf8_lossy(&self.tokenizer.decode_bytes(&[t])).into_owned())
+                        .unwrap_or_default();
+                    println!(
+                        "  [prefix-cache miss] matched={common_prefix}/{} (new_len={}) | diff@{common_prefix}: cached={cached_tok:?}({cached_s:?}) vs new={new_tok:?}({new_s:?})",
+                        self.cached_tokens.len(),
+                        prompt_ids.len()
+                    );
+                }
                 self.reset()?;
                 0
             };

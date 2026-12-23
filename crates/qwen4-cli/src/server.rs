@@ -475,9 +475,11 @@ fn handle_client(
                 let _ = stream.flush();
 
                 println!(
-                    "[POST /v1/chat/completions stream] prompt={} (cached={}) completion={} | decode={:.2} tok/s{}",
+                    "[POST /v1/chat/completions stream] prompt={} (cached={}) prefill={:.0}ms ({:.0} tok/s) | completion={} decode={:.2} tok/s{}",
                     stats.prompt_tokens,
                     stats.cached_prefix_tokens,
+                    stats.prefill_s * 1e3,
+                    stats.prefill_tps(),
                     stats.completion_tokens,
                     stats.decode_tps(),
                     if stats.mtp_total > 0 {
