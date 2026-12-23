@@ -475,16 +475,21 @@ impl Qwen4Model {
                         &self.pos_dev,
                         nkvh * hd,
                     )?;
-                    self.ops.gqa_decode_attn_posptr_f32(
+                    self.ops.gqa_flash_decode_f32(
                         &self.stream,
                         &self.full_q,
                         &self.kv_cache.k_caches[*pool_idx],
                         &self.kv_cache.v_caches[*pool_idx],
                         &self.full_attn_out,
-                        &self.pos_dev,
+                        &self.flash_partial_o,
+                        &self.flash_partial_m,
+                        &self.flash_partial_l,
+                        Some(&self.pos_dev),
+                        0,
+                        1,
                         nqh,
                         nkvh,
-                        hd,
+                        super::FLASH_DECODE_SPLITS,
                         1.0 / (hd as f32).sqrt(),
                     )?;
                     self.ops.mul_sigmoid_inplace_f32(
@@ -988,16 +993,21 @@ impl Qwen4Model {
                             self.seq_pos as u32,
                             nkvh * hd,
                         )?;
-                        self.ops.gqa_decode_attn_f32(
+                        self.ops.gqa_flash_decode_f32(
                             &self.stream,
                             &self.full_q,
                             &self.kv_cache.k_caches[*pool_idx],
                             &self.kv_cache.v_caches[*pool_idx],
                             &self.full_attn_out,
+                            &self.flash_partial_o,
+                            &self.flash_partial_m,
+                            &self.flash_partial_l,
+                            None,
                             (self.seq_pos + 1) as u32,
+                            1,
                             nqh,
                             nkvh,
-                            hd,
+                            super::FLASH_DECODE_SPLITS,
                             1.0 / (hd as f32).sqrt(),
                         )?;
                         self.ops.mul_sigmoid_inplace_f32(

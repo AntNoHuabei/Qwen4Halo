@@ -82,6 +82,8 @@ pub struct Qwen4Kernels {
     fn_gated_deltanet_step: HipFunction,
     fn_gqa_decode_attn: HipFunction,
     fn_gqa_decode_attn_posptr: HipFunction,
+    fn_gqa_flash_decode_splitkv: HipFunction,
+    fn_gqa_flash_decode_reduce: HipFunction,
     // Batch-2 speculative decode kernels
     fn_gemv2_q4g64: HipFunction,
     fn_gemv2_q8g32: HipFunction,
@@ -162,6 +164,7 @@ pub struct Qwen4Kernels {
     fn_gated_deltanet_rmsnorm_batch128: HipFunction,
     fn_gated_deltanet_chunk32_wmma: HipFunction,
     fn_gqa_flash_attn_prefill_wmma: HipFunction,
+    fn_gqa_flash_attn_prefill_gqa8_wmma: HipFunction,
     fn_hc_gated_mean_batch: HipFunction,
     fn_swiglu_mul_batch: HipFunction,
     fn_add_gated_residual_batch: HipFunction,
@@ -246,6 +249,10 @@ impl Qwen4Kernels {
         let fn_gqa_decode_attn = mod_full_attn.get_function("gqa_decode_attn_f32")?;
         let fn_gqa_decode_attn_posptr =
             mod_full_attn.get_function("gqa_decode_attn_posptr_f32")?;
+        let fn_gqa_flash_decode_splitkv =
+            mod_full_attn.get_function("gqa_flash_decode_splitkv_f32")?;
+        let fn_gqa_flash_decode_reduce =
+            mod_full_attn.get_function("gqa_flash_decode_reduce_f32")?;
 
         let fn_gemv2_q4g64 = mod_gemv_batch2.get_function("gemv2_q4g64_f32")?;
         let fn_gemv2_q8g32 = mod_gemv_batch2.get_function("gemv2_q8g32_f32")?;
@@ -347,6 +354,8 @@ impl Qwen4Kernels {
             mod_prefill_wmma.get_function("gated_deltanet_chunk32_wmma_f32")?;
         let fn_gqa_flash_attn_prefill_wmma =
             mod_prefill_wmma.get_function("gqa_flash_attn_prefill_wmma_f32")?;
+        let fn_gqa_flash_attn_prefill_gqa8_wmma =
+            mod_prefill_wmma.get_function("gqa_flash_attn_prefill_gqa8_wmma_f32")?;
         let fn_hc_gated_mean_batch = mod_prefill_wmma.get_function("hc_gated_mean_batch_f32")?;
         let fn_swiglu_mul_batch = mod_prefill_wmma.get_function("swiglu_mul_batch_f32")?;
         let fn_add_gated_residual_batch =
@@ -446,6 +455,8 @@ impl Qwen4Kernels {
             fn_gated_deltanet_step,
             fn_gqa_decode_attn,
             fn_gqa_decode_attn_posptr,
+            fn_gqa_flash_decode_splitkv,
+            fn_gqa_flash_decode_reduce,
             fn_gemv2_q4g64,
             fn_gemv2_q8g32,
             fn_gemv2_bf16,
@@ -520,6 +531,7 @@ impl Qwen4Kernels {
             fn_gated_deltanet_rmsnorm_batch128,
             fn_gated_deltanet_chunk32_wmma,
             fn_gqa_flash_attn_prefill_wmma,
+            fn_gqa_flash_attn_prefill_gqa8_wmma,
             fn_hc_gated_mean_batch,
             fn_swiglu_mul_batch,
             fn_add_gated_residual_batch,

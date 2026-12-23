@@ -24,6 +24,8 @@ pub use checkpoint::ModelStateCheckpoint;
 pub use decode::DecodeProfile;
 pub use weights::*;
 
+pub const FLASH_DECODE_SPLITS: u32 = 64;
+
 /// Complete GPU-resident Qwen4-35B-A3B inference engine.
 pub struct Qwen4Model {
     pub config: Qwen4Config,
@@ -72,6 +74,10 @@ pub struct Qwen4Model {
     pub(super) full_k: DeviceBuffer,          // [512]
     pub(super) full_v: DeviceBuffer,          // [512]
     pub(super) full_attn_out: DeviceBuffer,   // [4096]
+    // Split-KV FlashDecoding scratch (~3.02 MB, supports up to Batch-3 x 16 heads x 64 splits)
+    pub(super) flash_partial_o: DeviceBuffer, // [3, num_q_heads, FLASH_DECODE_SPLITS, 256]
+    pub(super) flash_partial_m: DeviceBuffer, // [3, num_q_heads, FLASH_DECODE_SPLITS]
+    pub(super) flash_partial_l: DeviceBuffer, // [3, num_q_heads, FLASH_DECODE_SPLITS]
     // MoE scratch
     pub(super) router_logits: DeviceBuffer,   // [256]
     pub(super) topk_indices: DeviceBuffer,    // [8] i32
@@ -332,6 +338,8 @@ impl Qwen4Model {
         let moe_inter = tc.moe_intermediate_size;
         let shared_inter = tc.shared_expert_intermediate_size;
         let ple_embed_dim = tc.ple_embed_dim;
+        let num_q_heads = tc.num_attention_heads;
+        let head_dim = tc.head_dim;
         let vocab_size = tc.vocab_size;
         let prefill_scratch = PrefillBatchScratch::allocate(&rt, &config)?;
 
@@ -376,6 +384,15 @@ impl Qwen4Model {
             full_k: rt.alloc_device(kv_dim * 4)?,
             full_v: rt.alloc_device(kv_dim * 4)?,
             full_attn_out: rt.alloc_device(q_dim * 4)?,
+            flash_partial_o: rt.alloc_device(
+                3 * num_q_heads * (FLASH_DECODE_SPLITS as usize) * head_dim * 4,
+            )?,
+            flash_partial_m: rt.alloc_device(
+                3 * num_q_heads * (FLASH_DECODE_SPLITS as usize) * 4,
+            )?,
+            flash_partial_l: rt.alloc_device(
+                3 * num_q_heads * (FLASH_DECODE_SPLITS as usize) * 4,
+            )?,
             router_logits: rt.alloc_device(num_experts * 4)?,
             topk_indices: rt.alloc_device(top_k * 4)?,
             topk_weights: rt.alloc_device(top_k * 4)?,
@@ -462,6 +479,7 @@ impl Qwen4Model {
     pub fn reset(&mut self) -> Result<()> {
         self.kv_cache.reset();
         self.linear_states.reset()?;
+        self.hc_streams.zero()?;
         for layer in &mut self.layers {
             if let Some(ref mut ple) = layer.ple {
                 ple.reset()?;

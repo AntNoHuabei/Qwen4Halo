@@ -11,6 +11,23 @@ use super::weights::{
     GpuAttnWeights, GpuHyperConnection, GpuLinear, GpuMoeExperts, PREFILL_MAX_B,
 };
 
+/// 按当前 KV 历史长度动态控制 Prefill 分块大小，确保每个 WDDM GPU 提交窗口远低于 Windows 2 秒 TDR 看门狗阈值，
+/// 彻底杜绝 40K~1M 长上下文增量 Prefill 触发 `HIP code 719`。
+#[inline]
+fn adaptive_prefill_chunk_b(base_pos: usize) -> usize {
+    if base_pos < 8_192 {
+        PREFILL_MAX_B
+    } else if base_pos < 32_768 {
+        512
+    } else if base_pos < 65_536 {
+        256
+    } else if base_pos < 262_144 {
+        128
+    } else {
+        64
+    }
+}
+
 impl Qwen4Model {
     // ==================== Batch-8 Weight-Sharing Prefill Engine ====================
 
@@ -502,6 +519,11 @@ impl Qwen4Model {
                     self.ops.mul_sigmoid_inplace_f32(
                         &self.stream, &ps.full_attn_out, &ps.full_gate, batch * nqh * hd,
                     )?;
+                    // 32K+ 超长上下文下每完成 1 层 Full Attention 主动切分 WDDM 命令包，
+                    // 将单次 GPU 提交严格压在 <200ms 内，彻底杜绝 64K~1M Prefill 触发 2s TDR
+                    if !prof && base_kv_pos >= 32_768 {
+                        self.stream.synchronize()?;
+                    }
                     if let Some(t) = t1 {
                         t_full_attn += sync_t(&self.stream)?.duration_since(t).as_secs_f64() * 1000.0;
                     }
@@ -816,9 +838,10 @@ impl Qwen4Model {
 
         let mut offset = 0usize;
         while offset < tokens.len() {
-            let chunk = &tokens[offset..(offset + PREFILL_MAX_B).min(tokens.len())];
-            let b = chunk.len();
             let base_pos = self.seq_pos;
+            let chunk_cap = adaptive_prefill_chunk_b(base_pos);
+            let chunk = &tokens[offset..(offset + chunk_cap).min(tokens.len())];
+            let b = chunk.len();
 
             let mut has_ple_layer: Option<usize> = None;
             for (li, layer) in self.layers.iter_mut().enumerate() {
@@ -852,6 +875,10 @@ impl Qwen4Model {
                 self.mtp_fill_kv_batch(next_chunk, base_pos)?;
             }
             offset += b;
+            // 长上下文或多分块时每块同步一次，强制 WDDM 及时回收命令队列，杜绝 2s TDR 超时
+            if offset < tokens.len() || base_pos >= 8_192 {
+                self.stream.synchronize()?;
+            }
         }
         Ok(())
     }
@@ -875,9 +902,10 @@ impl Qwen4Model {
 
         let mut offset = 0usize;
         while offset < n {
-            let end = (offset + PREFILL_MAX_B).min(n);
-            let b = end - offset;
             let base_pos = self.seq_pos;
+            let chunk_cap = adaptive_prefill_chunk_b(base_pos);
+            let end = (offset + chunk_cap).min(n);
+            let b = end - offset;
 
             let mut has_ple_layer: Option<usize> = None;
             for (li, layer) in self.layers.iter_mut().enumerate() {
@@ -910,6 +938,9 @@ impl Qwen4Model {
                 self.mtp_fill_kv_batch(next_chunk, base_pos)?;
             }
             offset = end;
+            if offset < n || base_pos >= 8_192 {
+                self.stream.synchronize()?;
+            }
         }
         Ok(())
     }

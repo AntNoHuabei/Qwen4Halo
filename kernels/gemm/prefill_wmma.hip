@@ -2124,6 +2124,253 @@ extern "C" __global__ void gqa_flash_attn_prefill_wmma_f32(
 }
 
 // ============================================================================
+// [9b] GQA-8 Shared-KV Hardware WMMA FlashAttention-2 for Long-Context Prefill!
+// Packs Br = 8 query tokens x 8 Q-heads sharing 1 KV head = 64 query rows per
+// block (Bc = 16 KV tokens) -> 4x LESS KV Cache DRAM traffic than single-head
+// Br=16! Fits in 62.0 KB LDS (< 64 KB) with 4x V-fragment register reuse!
+// Grid: (num_kv_heads, (batch + 7) / 8, 1), Block: (256, 1, 1) = 8 Wave32s.
+// ============================================================================
+__device__ __forceinline__ float halfwave_reduce_max(float v) {
+    v = fmaxf(v, __shfl_xor(v, 8, 32));
+    v = fmaxf(v, __shfl_xor(v, 4, 32));
+    v = fmaxf(v, __shfl_xor(v, 2, 32));
+    v = fmaxf(v, __shfl_xor(v, 1, 32));
+    return v;
+}
+
+__device__ __forceinline__ float halfwave_reduce_sum(float v) {
+    v += __shfl_xor(v, 8, 32);
+    v += __shfl_xor(v, 4, 32);
+    v += __shfl_xor(v, 2, 32);
+    v += __shfl_xor(v, 1, 32);
+    return v;
+}
+
+extern "C" __global__ void gqa_flash_attn_prefill_gqa8_wmma_f32(
+    const float* __restrict__ q,          // [B, num_q_heads, 256]
+    const uint16_t* __restrict__ k_cache, // [max_seq, num_kv_heads, 256] BF16
+    const uint16_t* __restrict__ v_cache, // [max_seq, num_kv_heads, 256] BF16
+    float* __restrict__ out,              // [B, num_q_heads, 256]
+    uint32_t base_kv_pos,
+    uint32_t batch,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    float attn_scale
+) {
+    uint32_t kvh = blockIdx.x;
+    uint32_t q_block = blockIdx.y * 8u;
+    if (kvh >= num_kv_heads || q_block >= batch || num_kv_heads == 0u) return;
+    if (num_q_heads != num_kv_heads * 8u) return;
+
+    uint32_t q_rem = batch - q_block;
+    if (q_rem > 8u) q_rem = 8u;
+
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t wave = tid >> 5;   // 0..7
+    uint32_t lane16 = lane & 15u;
+    uint32_t row_off = lane >> 4; // 0 or 1
+
+    uint64_t q_stride = (uint64_t)num_q_heads * 256u;
+    uint64_t kv_stride = (uint64_t)num_kv_heads * 256u;
+
+    // Total LDS = 63,488 B (62.0 KB <= 64 KB on gfx1151)
+    __shared__ uint16_t s_q[64][264];    // 33,792 B (row r = tok_local * 8 + q_local)
+    __shared__ uint16_t s_k[16][264];    //  8,448 B
+    __shared__ uint16_t s_vt[256][24];   // 12,288 B (V transposed: [256, 16])
+    __shared__ float    s_sc[64][20];    //  5,120 B
+    __shared__ uint16_t s_p[64][24];     //  3,072 B
+    __shared__ float    s_m[64];
+    __shared__ float    s_l[64];
+    __shared__ float    s_alpha[64];
+
+    // 1. Load Q[8 tokens x 8 Q-heads = 64 rows, 256] into s_q ONCE
+    for (uint32_t idx = tid; idx < 64u * 64u; idx += 256u) {
+        uint32_t r = idx >> 6;          // 0..63
+        uint32_t col = (idx & 63u) * 4u;
+        uint32_t tok_l = r >> 3;        // 0..7
+        uint32_t qh = kvh * 8u + (r & 7u);
+        if (tok_l < q_rem) {
+            float4 v = *reinterpret_cast<const float4*>(
+                q + (uint64_t)(q_block + tok_l) * q_stride + (uint64_t)qh * 256u + col
+            );
+            *reinterpret_cast<uint2*>(&s_q[r][col]) = make_uint2(
+                pack_bf16x2(v.x, v.y), pack_bf16x2(v.z, v.w)
+            );
+        } else {
+            *reinterpret_cast<uint2*>(&s_q[r][col]) = make_uint2(0u, 0u);
+        }
+    }
+    if (tid < 64u) {
+        s_m[tid] = -1e30f;
+        s_l[tid] = 0.0f;
+        s_alpha[tid] = 1.0f;
+    }
+    __syncthreads();
+
+    // Each of the 8 waves owns 4 row-tiles (all 64 rows) x 32 output dims (2x 16x16 WMMA cols)
+    float8 o00 = {0,0,0,0,0,0,0,0}, o01 = {0,0,0,0,0,0,0,0};
+    float8 o10 = {0,0,0,0,0,0,0,0}, o11 = {0,0,0,0,0,0,0,0};
+    float8 o20 = {0,0,0,0,0,0,0,0}, o21 = {0,0,0,0,0,0,0,0};
+    float8 o30 = {0,0,0,0,0,0,0,0}, o31 = {0,0,0,0,0,0,0,0};
+
+    union Frag16 { short16 vec; uint4 u[2]; };
+
+    uint32_t max_kv_len = base_kv_pos + q_block + q_rem;
+    for (uint32_t kv0 = 0u; kv0 < max_kv_len; kv0 += 16u) {
+        uint32_t kv_rem = max_kv_len - kv0;
+        if (kv_rem > 16u) kv_rem = 16u;
+
+        // 2a. Cooperatively load K[16, 256] & V[16, 256] ONCE for all 8 Q-heads x 8 tokens!
+        for (uint32_t idx = tid; idx < 16u * 64u; idx += 256u) {
+            uint32_t r = idx >> 6;   // 0..15
+            uint32_t col = (idx & 63u) * 4u;
+            if (r < kv_rem) {
+                uint64_t off = (uint64_t)(kv0 + r) * kv_stride + (uint64_t)kvh * 256u + col;
+                uint2 kv = *reinterpret_cast<const uint2*>(k_cache + off);
+                uint2 vv = *reinterpret_cast<const uint2*>(v_cache + off);
+                *reinterpret_cast<uint2*>(&s_k[r][col]) = kv;
+                s_vt[col + 0u][r] = (uint16_t)(vv.x & 0xFFFFu);
+                s_vt[col + 1u][r] = (uint16_t)(vv.x >> 16);
+                s_vt[col + 2u][r] = (uint16_t)(vv.y & 0xFFFFu);
+                s_vt[col + 3u][r] = (uint16_t)(vv.y >> 16);
+            } else {
+                *reinterpret_cast<uint2*>(&s_k[r][col]) = make_uint2(0u, 0u);
+                s_vt[col + 0u][r] = (uint16_t)0u;
+                s_vt[col + 1u][r] = (uint16_t)0u;
+                s_vt[col + 2u][r] = (uint16_t)0u;
+                s_vt[col + 3u][r] = (uint16_t)0u;
+            }
+        }
+        __syncthreads();
+
+        // 2b. S[64, 16] = Q[64, 256] * K[16, 256]^T via Hardware WMMA (Waves 0..3 -> 4 row tiles)
+        if (wave < 4u) {
+            uint32_t r_base = wave * 16u;
+            float8 acc = {0, 0, 0, 0, 0, 0, 0, 0};
+            #pragma unroll 4
+            for (uint32_t ks = 0u; ks < 256u; ks += 16u) {
+                Frag16 af, bf;
+                const uint4* sa = reinterpret_cast<const uint4*>(&s_q[r_base + lane16][ks]);
+                const uint4* sb = reinterpret_cast<const uint4*>(&s_k[lane16][ks]);
+                af.u[0] = sa[0]; af.u[1] = sa[1];
+                bf.u[0] = sb[0]; bf.u[1] = sb[1];
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(af.vec, bf.vec, acc);
+            }
+            #pragma unroll
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                uint32_t row = r_base + row_off + i * 2u;
+                s_sc[row][lane16] = acc[i] * attn_scale;
+            }
+        }
+        __syncthreads();
+
+        // 2c. Causal Mask + Online Softmax across all 64 rows (16 half-waves x 4 rows each!)
+        uint32_t half_id = wave * 2u + row_off; // 0..15
+        for (uint32_t r = half_id; r < 64u; r += 16u) {
+            uint32_t tok_l = r >> 3;
+            uint32_t q_pos = base_kv_pos + q_block + tok_l;
+            uint32_t k_pos = kv0 + lane16;
+            bool valid = (tok_l < q_rem) && (lane16 < kv_rem) && (k_pos <= q_pos);
+            float sc = valid ? s_sc[r][lane16] : -1e30f;
+
+            float m_blk = halfwave_reduce_max(sc);
+            float m_old = s_m[r];
+            float m_new = fmaxf(m_old, m_blk);
+            float alpha = (m_old > -1e20f) ? expf(m_old - m_new) : 0.0f;
+            float p = valid ? expf(sc - m_new) : 0.0f;
+            float l_blk = halfwave_reduce_sum(p);
+
+            s_p[r][lane16] = f32_to_bf16_rn(p);
+            if (lane16 == 0u) {
+                s_alpha[r] = alpha;
+                s_m[r] = m_new;
+                s_l[r] = s_l[r] * alpha + l_blk;
+            }
+        }
+        __syncthreads();
+
+        // 2d. Rescale O[64, 256] by alpha and accumulate P[64, 16] * V[16, 256] (ALL 8 waves, 4x V reuse!)
+        #pragma unroll
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            uint32_t r_in = row_off + i * 2u;
+            float a0 = s_alpha[r_in];
+            float a1 = s_alpha[16u + r_in];
+            float a2 = s_alpha[32u + r_in];
+            float a3 = s_alpha[48u + r_in];
+            o00[i] *= a0; o01[i] *= a0;
+            o10[i] *= a1; o11[i] *= a1;
+            o20[i] *= a2; o21[i] *= a2;
+            o30[i] *= a3; o31[i] *= a3;
+        }
+        uint32_t v_row0 = wave * 32u + lane16;
+        uint32_t v_row1 = v_row0 + 16u;
+        Frag16 vf0, vf1, pf;
+        const uint4* sv0 = reinterpret_cast<const uint4*>(&s_vt[v_row0][0]);
+        const uint4* sv1 = reinterpret_cast<const uint4*>(&s_vt[v_row1][0]);
+        vf0.u[0] = sv0[0]; vf0.u[1] = sv0[1];
+        vf1.u[0] = sv1[0]; vf1.u[1] = sv1[1];
+
+        const uint4* sp0 = reinterpret_cast<const uint4*>(&s_p[lane16][0]);
+        pf.u[0] = sp0[0]; pf.u[1] = sp0[1];
+        o00 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(pf.vec, vf0.vec, o00);
+        o01 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(pf.vec, vf1.vec, o01);
+
+        const uint4* sp1 = reinterpret_cast<const uint4*>(&s_p[16u + lane16][0]);
+        pf.u[0] = sp1[0]; pf.u[1] = sp1[1];
+        o10 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(pf.vec, vf0.vec, o10);
+        o11 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(pf.vec, vf1.vec, o11);
+
+        const uint4* sp2 = reinterpret_cast<const uint4*>(&s_p[32u + lane16][0]);
+        pf.u[0] = sp2[0]; pf.u[1] = sp2[1];
+        o20 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(pf.vec, vf0.vec, o20);
+        o21 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(pf.vec, vf1.vec, o21);
+
+        const uint4* sp3 = reinterpret_cast<const uint4*>(&s_p[48u + lane16][0]);
+        pf.u[0] = sp3[0]; pf.u[1] = sp3[1];
+        o30 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(pf.vec, vf0.vec, o30);
+        o31 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(pf.vec, vf1.vec, o31);
+
+        __syncthreads();
+    }
+
+    // 3. Finalize: O /= l and scatter back to [B, num_q_heads, 256]
+    uint32_t col0 = wave * 32u + lane16;
+    uint32_t col1 = col0 + 16u;
+    #pragma unroll
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        uint32_t r0 = row_off + i * 2u;
+        uint32_t r1 = 16u + r0;
+        uint32_t r2 = 32u + r0;
+        uint32_t r3 = 48u + r0;
+        if ((r0 >> 3) < q_rem) {
+            float inv_l = (s_l[r0] > 0.0f) ? (1.0f / s_l[r0]) : 0.0f;
+            uint64_t b0 = (uint64_t)(q_block + (r0 >> 3)) * q_stride + (uint64_t)(kvh * 8u + (r0 & 7u)) * 256u;
+            out[b0 + col0] = o00[i] * inv_l;
+            out[b0 + col1] = o01[i] * inv_l;
+        }
+        if ((r1 >> 3) < q_rem) {
+            float inv_l = (s_l[r1] > 0.0f) ? (1.0f / s_l[r1]) : 0.0f;
+            uint64_t b1 = (uint64_t)(q_block + (r1 >> 3)) * q_stride + (uint64_t)(kvh * 8u + (r1 & 7u)) * 256u;
+            out[b1 + col0] = o10[i] * inv_l;
+            out[b1 + col1] = o11[i] * inv_l;
+        }
+        if ((r2 >> 3) < q_rem) {
+            float inv_l = (s_l[r2] > 0.0f) ? (1.0f / s_l[r2]) : 0.0f;
+            uint64_t b2 = (uint64_t)(q_block + (r2 >> 3)) * q_stride + (uint64_t)(kvh * 8u + (r2 & 7u)) * 256u;
+            out[b2 + col0] = o20[i] * inv_l;
+            out[b2 + col1] = o21[i] * inv_l;
+        }
+        if ((r3 >> 3) < q_rem) {
+            float inv_l = (s_l[r3] > 0.0f) ? (1.0f / s_l[r3]) : 0.0f;
+            uint64_t b3 = (uint64_t)(q_block + (r3 >> 3)) * q_stride + (uint64_t)(kvh * 8u + (r3 & 7u)) * 256u;
+            out[b3 + col0] = o30[i] * inv_l;
+            out[b3 + col1] = o31[i] * inv_l;
+        }
+    }
+}
+
+// ============================================================================
 // [10] Fused Hyper-Connection Pre-Op: RMSNorm + INT8 Quant + Block-Inject!
 // Replaces 3 separate kernels (rmsnorm_grouped + quantize_i8 + gemv_bf16_batch)
 // and eliminates ~167 MB of redundant DRAM traffic per HC call (13.4 GB / chunk)!

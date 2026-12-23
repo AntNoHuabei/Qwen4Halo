@@ -158,16 +158,21 @@ impl Qwen4Model {
             tc.rope_parameters.mrope_section[2] as u32,
             theta,
         )?;
-        self.ops.gqa_decode_attn_posptr_f32(
+        self.ops.gqa_flash_decode_f32(
             &self.stream,
             &self.full_q,
             &mtp.k_cache,
             &mtp.v_cache,
             &self.full_attn_out,
-            &self.pos_dev,
+            &self.flash_partial_o,
+            &self.flash_partial_m,
+            &self.flash_partial_l,
+            Some(&self.pos_dev),
+            0,
+            1,
             nqh,
             nkvh,
-            hd,
+            super::FLASH_DECODE_SPLITS,
             1.0 / (hd as f32).sqrt(),
         )?;
         self.ops.mul_sigmoid_inplace_f32(
@@ -308,6 +313,37 @@ impl Qwen4Model {
         let mut draft = [0u32; 1];
         self.argmax_out_dev.copy_to_slice(&mut draft)?;
         Ok(Some(draft[0]))
+    }
+
+    /// 复用同一个 `mtp_graph` 返回完整 FP32 草稿 logits，供 `temperature > 0` 无损拒绝采样使用。
+    pub fn mtp_draft_logits(&mut self, next_token_id: u32, mtp_pos: usize) -> Result<Option<Vec<f32>>> {
+        if self.mtp.is_none() {
+            return Ok(None);
+        }
+        self.token_id_dev.copy_from_slice(&[next_token_id])?;
+        self.pos_dev.copy_from_slice(&[mtp_pos as i32])?;
+
+        if self.mtp.as_ref().unwrap().mtp_graph.is_none() {
+            self.stream.synchronize()?;
+            self.stream.begin_capture()?;
+            self.enqueue_mtp_kernels(false, false)?;
+            let g = self.stream.end_capture()?;
+            self.mtp.as_mut().unwrap().mtp_graph = Some(g);
+        }
+
+        self.mtp
+            .as_ref()
+            .unwrap()
+            .mtp_graph
+            .as_ref()
+            .unwrap()
+            .launch(&self.stream)?;
+        self.stream.synchronize()?;
+        self.mtp.as_mut().unwrap().seq_pos = mtp_pos + 1;
+
+        let mut logits = vec![0.0f32; self.config.text_config.vocab_size];
+        self.logits_dev.copy_to_slice(&mut logits)?;
+        Ok(Some(logits))
     }
 
     /// Chained 2nd-step MTP draft: feeds the previous MTP step's 4-stream output (`mtp.mtp_streams`)
@@ -817,16 +853,21 @@ impl Qwen4Model {
                         &self.pos2_dev,
                         nkvh * hd,
                     )?;
-                    self.ops.gqa_decode_attn2_posptr_f32(
+                    self.ops.gqa_flash_decode_f32(
                         &self.stream,
                         &self.full_q2,
                         &self.kv_cache.k_caches[*pool_idx],
                         &self.kv_cache.v_caches[*pool_idx],
                         &self.full_attn_out2,
-                        &self.pos2_dev,
+                        &self.flash_partial_o,
+                        &self.flash_partial_m,
+                        &self.flash_partial_l,
+                        Some(&self.pos2_dev),
+                        0,
+                        2,
                         nqh,
                         nkvh,
-                        hd,
+                        super::FLASH_DECODE_SPLITS,
                         1.0 / (hd as f32).sqrt(),
                     )?;
                     self.ops.mul_sigmoid_inplace_f32(
@@ -964,6 +1005,41 @@ impl Qwen4Model {
         let mut out = [0u32; 2];
         self.argmax2_out_dev.copy_to_slice(&mut out)?;
         Ok((out[0], out[1]))
+    }
+
+    /// 复用同一个 Batch-2 `verify2_graph` 返回 `(logits0, logits1)`，供 `temperature > 0` 无损拒绝采样使用。
+    pub fn forward_verify2_logits(&mut self, tok0: u32, draft: u32) -> Result<(Vec<f32>, Vec<f32>)> {
+        let heads_per_ngram = self.config.text_config.heads_per_ngram;
+        let mut has_ple_layer: Option<usize> = None;
+        for (li, layer) in self.layers.iter_mut().enumerate() {
+            if let Some(ref mut ple) = layer.ple {
+                let ple_vec2 = ple.lookup_embedding2_f32(tok0, draft, heads_per_ngram);
+                self.ple_embed2.copy_from_slice(&ple_vec2)?;
+                has_ple_layer = Some(li);
+                break;
+            }
+        }
+        self.token_ids2_dev.copy_from_slice(&[tok0, draft])?;
+        let p = self.seq_pos as i32;
+        let rp = p + self.rope_pos_delta;
+        self.pos2_dev.copy_from_slice(&[p, p + 1])?;
+        self.rope_pos2_dev.copy_from_slice(&[rp, rp + 1])?;
+
+        if self.verify2_graph.is_none() {
+            self.stream.synchronize()?;
+            self.stream.begin_capture()?;
+            self.enqueue_verify2_kernels(has_ple_layer)?;
+            self.verify2_graph = Some(self.stream.end_capture()?);
+        }
+
+        self.verify2_graph.as_ref().unwrap().launch(&self.stream)?;
+        self.stream.synchronize()?;
+
+        let vocab = self.config.text_config.vocab_size;
+        let mut both = vec![0.0f32; 2 * vocab];
+        self.logits2_dev.copy_to_slice(&mut both)?;
+        let logits1 = both.split_off(vocab);
+        Ok((both, logits1))
     }
 
     /// Commit or rollback states after `forward_verify2_greedy(tok0, draft)`.
@@ -1153,12 +1229,21 @@ impl Qwen4Model {
                         &self.kv_cache.v_caches[*pool_idx],
                         &self.pos3_dev, nkvh * hd,
                     )?;
-                    self.ops.gqa_decode_attn3_posptr_f32(
-                        &self.stream, &ps.full_q,
+                    self.ops.gqa_flash_decode_f32(
+                        &self.stream,
+                        &ps.full_q,
                         &self.kv_cache.k_caches[*pool_idx],
                         &self.kv_cache.v_caches[*pool_idx],
                         &ps.full_attn_out,
-                        &self.pos3_dev, nqh, nkvh, hd,
+                        &self.flash_partial_o,
+                        &self.flash_partial_m,
+                        &self.flash_partial_l,
+                        Some(&self.pos3_dev),
+                        0,
+                        3,
+                        nqh,
+                        nkvh,
+                        super::FLASH_DECODE_SPLITS,
                         1.0 / (hd as f32).sqrt(),
                     )?;
                     self.ops.mul_sigmoid_inplace_f32(

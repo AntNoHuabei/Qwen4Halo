@@ -419,6 +419,90 @@ impl Qwen4Kernels {
         }
     }
 
+    /// 两阶段 Split-KV GQA FlashDecoding（`head_dim == 256`、`gqa_ratio <= 8`、`num_splits <= 128`）：
+    /// - 阶段 1：`[num_kv_heads, num_splits, batch_tokens]` × `256` 线程，单 Block 协同加载 BT=8 KV 并同时计算整组 Q-head（8× 减少显存读取、40 CU 100% 吃满）
+    /// - 阶段 2：`[num_q_heads, batch_tokens, 1]` × `256` 线程，数值稳定 LSE 合并输出
+    /// - 完整兼容 HIP Graph（`pos_dev: Some(...)`）与 Batch-1 / Batch-2 / Batch-3 推测验证。
+    pub fn gqa_flash_decode_f32(
+        &self,
+        stream: &HipStream,
+        q: &DeviceBuffer,
+        k_cache: &DeviceBuffer,
+        v_cache: &DeviceBuffer,
+        out: &DeviceBuffer,
+        partial_o: &DeviceBuffer,
+        partial_m: &DeviceBuffer,
+        partial_l: &DeviceBuffer,
+        pos_dev: Option<&DeviceBuffer>,
+        fixed_seq_len: u32,
+        batch_tokens: u32,
+        num_q_heads: u32,
+        num_kv_heads: u32,
+        num_splits: u32,
+        attn_scale: f32,
+    ) -> Result<()> {
+        assert!(num_kv_heads > 0 && num_q_heads.is_multiple_of(num_kv_heads));
+        assert!(num_q_heads / num_kv_heads <= 8);
+        assert!(num_splits > 0 && num_splits <= 128);
+        if num_q_heads == 0 || batch_tokens == 0 {
+            return Ok(());
+        }
+        let mut qp = q.as_ptr();
+        let mut kp = k_cache.as_ptr();
+        let mut vp = v_cache.as_ptr();
+        let mut pop = partial_o.as_ptr();
+        let mut pmp = partial_m.as_ptr();
+        let mut plp = partial_l.as_ptr();
+        let mut pp: *mut c_void = pos_dev.map_or(std::ptr::null_mut(), |b| b.as_ptr());
+        let mut fsl = fixed_seq_len;
+        let mut nqh = num_q_heads;
+        let mut nkvh = num_kv_heads;
+        let mut ns = num_splits;
+        let mut sc = attn_scale;
+        let mut params1 = [
+            &mut qp as *mut _ as *mut c_void,
+            &mut kp as *mut _ as *mut c_void,
+            &mut vp as *mut _ as *mut c_void,
+            &mut pop as *mut _ as *mut c_void,
+            &mut pmp as *mut _ as *mut c_void,
+            &mut plp as *mut _ as *mut c_void,
+            &mut pp as *mut _ as *mut c_void,
+            &mut fsl as *mut _ as *mut c_void,
+            &mut nqh as *mut _ as *mut c_void,
+            &mut nkvh as *mut _ as *mut c_void,
+            &mut ns as *mut _ as *mut c_void,
+            &mut sc as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_gqa_flash_decode_splitkv.launch(
+                [num_kv_heads, num_splits, batch_tokens],
+                [256, 1, 1],
+                0,
+                stream,
+                &mut params1,
+            )?;
+        }
+
+        let mut op = out.as_ptr();
+        let mut params2 = [
+            &mut pop as *mut _ as *mut c_void,
+            &mut pmp as *mut _ as *mut c_void,
+            &mut plp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut nqh as *mut _ as *mut c_void,
+            &mut ns as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_gqa_flash_decode_reduce.launch(
+                [num_q_heads, batch_tokens, 1],
+                [256, 1, 1],
+                0,
+                stream,
+                &mut params2,
+            )
+        }
+    }
+
     pub fn gqa_decode_attn_posptr_f32(
         &self,
         stream: &HipStream,
@@ -1001,6 +1085,28 @@ impl Qwen4Kernels {
         let mut nqh = num_q_heads;
         let mut nkvh = num_kv_heads;
         let mut sc = attn_scale;
+        if batch >= 1 && head_dim == 256 && num_kv_heads > 0 && num_q_heads == num_kv_heads * 8 {
+            let mut params = [
+                &mut qp as *mut _ as *mut c_void,
+                &mut kp as *mut _ as *mut c_void,
+                &mut vp as *mut _ as *mut c_void,
+                &mut op as *mut _ as *mut c_void,
+                &mut bp as *mut _ as *mut c_void,
+                &mut bb as *mut _ as *mut c_void,
+                &mut nqh as *mut _ as *mut c_void,
+                &mut nkvh as *mut _ as *mut c_void,
+                &mut sc as *mut _ as *mut c_void,
+            ];
+            return unsafe {
+                self.fn_gqa_flash_attn_prefill_gqa8_wmma.launch(
+                    [num_kv_heads, batch.div_ceil(8), 1],
+                    [256, 1, 1],
+                    0,
+                    stream,
+                    &mut params,
+                )
+            };
+        }
         if batch >= 16 && head_dim == 256 {
             let mut params = [
                 &mut qp as *mut _ as *mut c_void,

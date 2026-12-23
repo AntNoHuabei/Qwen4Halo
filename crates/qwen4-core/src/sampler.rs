@@ -58,7 +58,8 @@ impl Sampler {
         (v as f32) / ((1u32 << 24) as f32)
     }
 
-    pub fn sample(&mut self, logits: &mut [f32], recent_tokens: &[u32]) -> u32 {
+    /// 计算经过 NaN 清洗、repetition penalty、temperature、top-k 与 top-p 截断后的稀疏概率分布。
+    pub fn distribution(&self, logits: &mut [f32], recent_tokens: &[u32]) -> Vec<(u32, f32)> {
         assert!(!logits.is_empty(), "logits must not be empty");
 
         // Sanitize NaN / non-finite logits to -inf so neither greedy nor softmax gets poisoned
@@ -94,7 +95,7 @@ impl Sampler {
                     best_id = i;
                 }
             }
-            return best_id as u32;
+            return vec![(best_id as u32, 1.0)];
         }
 
         let inv_temp = 1.0 / self.cfg.temperature;
@@ -119,7 +120,7 @@ impl Sampler {
             c.1 = (c.1 - max_l).exp();
             sum += c.1;
         }
-        let inv_sum = 1.0 / sum;
+        let inv_sum = if sum > 0.0 { 1.0 / sum } else { 0.0 };
         for c in &mut cands {
             c.1 *= inv_sum;
         }
@@ -137,21 +138,88 @@ impl Sampler {
             }
             cands.truncate(cut);
             let norm: f32 = cands.iter().map(|c| c.1).sum();
-            let inv = 1.0 / norm;
+            let inv = if norm > 0.0 { 1.0 / norm } else { 0.0 };
             for c in &mut cands {
                 c.1 *= inv;
             }
         }
+        cands
+    }
 
+    pub fn sample_from_dist(&mut self, dist: &[(u32, f32)]) -> u32 {
+        assert!(!dist.is_empty(), "distribution must not be empty");
+        if dist.len() == 1 {
+            return dist[0].0;
+        }
         let r = self.next_f32();
         let mut cdf = 0.0f32;
-        for &(id, prob) in &cands {
+        for &(id, prob) in dist {
             cdf += prob;
             if r <= cdf {
                 return id;
             }
         }
-        cands.last().unwrap().0
+        dist.last().unwrap().0
+    }
+
+    pub fn sample(&mut self, logits: &mut [f32], recent_tokens: &[u32]) -> u32 {
+        let dist = self.distribution(logits, recent_tokens);
+        self.sample_from_dist(&dist)
+    }
+
+    /// Leviathan et al. (2023) 无损推测拒绝采样：
+    /// - 以概率 `min(1, q(draft) / p(draft))` 接受草稿 token（返回 `Ok(draft)`）
+    /// - 拒绝时从精确残差分布 `norm(max(0, q(x) - p(x)))` 采样修正 token（返回 `Err(corrected)`）
+    ///
+    /// 数学上严格等价于直接从目标分布 `q` 采样，零质量损失！
+    pub fn verify_speculative(
+        &mut self,
+        draft_tok: u32,
+        draft_dist: &[(u32, f32)],
+        target_dist: &[(u32, f32)],
+    ) -> Result<u32, u32> {
+        let p = draft_dist
+            .iter()
+            .find(|&&(id, _)| id == draft_tok)
+            .map(|&(_, pr)| pr)
+            .unwrap_or(0.0);
+        let q = target_dist
+            .iter()
+            .find(|&&(id, _)| id == draft_tok)
+            .map(|&(_, pr)| pr)
+            .unwrap_or(0.0);
+
+        if q >= p && q > 0.0 {
+            return Ok(draft_tok);
+        }
+        if p > 0.0 && self.next_f32() * p <= q {
+            return Ok(draft_tok);
+        }
+
+        // 构造残差分布 max(0, q(x) - p(x))
+        let mut residual: Vec<(u32, f32)> = Vec::with_capacity(target_dist.len());
+        let mut sum = 0.0f32;
+        for &(id, qx) in target_dist {
+            let px = draft_dist
+                .iter()
+                .find(|&&(did, _)| did == id)
+                .map(|&(_, pr)| pr)
+                .unwrap_or(0.0);
+            let diff = (qx - px).max(0.0);
+            if diff > 0.0 {
+                residual.push((id, diff));
+                sum += diff;
+            }
+        }
+        if sum > 0.0 {
+            let inv = 1.0 / sum;
+            for item in &mut residual {
+                item.1 *= inv;
+            }
+            Err(self.sample_from_dist(&residual))
+        } else {
+            Err(self.sample_from_dist(target_dist))
+        }
     }
 }
 

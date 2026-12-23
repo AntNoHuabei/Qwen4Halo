@@ -430,6 +430,171 @@ fn det_val(i: usize) -> f32 {
                 }
             }
             assert!(max_err < 1e-2, "GQA Decode Attn max_err={max_err}");
+
+            // 8b. Split-KV FlashDecoding (B=1, B=2, B=3 & long seq_len=531) vs reference
+            {
+                let seq_long = 531usize;
+                let batch = 3usize;
+                let splits = 64u32;
+                let ql: Vec<f32> = (0..batch * nqh * hd).map(|i| det_val(i + 131)).collect();
+                let kl: Vec<f32> = (0..(seq_long + batch) * nkvh * hd)
+                    .map(|i| det_val(i + 242))
+                    .collect();
+                let vl: Vec<f32> = (0..(seq_long + batch) * nkvh * hd)
+                    .map(|i| det_val(i + 353))
+                    .collect();
+                let kl_bf16: Vec<u16> = kl.iter().map(|&v| f32_to_bf16(v)).collect();
+                let vl_bf16: Vec<u16> = vl.iter().map(|&v| f32_to_bf16(v)).collect();
+
+                let qd = rt.alloc_device(ql.len() * 4).unwrap();
+                let kd = rt.alloc_device(kl_bf16.len() * 2).unwrap();
+                let vd = rt.alloc_device(vl_bf16.len() * 2).unwrap();
+                let od = rt.alloc_device(ql.len() * 4).unwrap();
+                let po = rt
+                    .alloc_device(batch * nqh * (splits as usize) * hd * 4)
+                    .unwrap();
+                let pm = rt.alloc_device(batch * nqh * (splits as usize) * 4).unwrap();
+                let pl = rt.alloc_device(batch * nqh * (splits as usize) * 4).unwrap();
+                let pos_d = rt.alloc_device(4).unwrap();
+                qd.copy_from_slice(&ql).unwrap();
+                kd.copy_from_slice(&kl_bf16).unwrap();
+                vd.copy_from_slice(&vl_bf16).unwrap();
+                pos_d.copy_from_slice(&[(seq_long - 1) as i32]).unwrap();
+
+                ops.gqa_flash_decode_f32(
+                    &stream,
+                    &qd,
+                    &kd,
+                    &vd,
+                    &od,
+                    &po,
+                    &pm,
+                    &pl,
+                    Some(&pos_d),
+                    0,
+                    batch as u32,
+                    nqh as u32,
+                    nkvh as u32,
+                    splits,
+                    scale,
+                )
+                .unwrap();
+                stream.synchronize().unwrap();
+
+                let mut o_flash = vec![0.0f32; batch * nqh * hd];
+                od.copy_to_slice(&mut o_flash).unwrap();
+
+                let mut max_err_fd = 0.0f32;
+                for tok in 0..batch {
+                    let cur_len = seq_long + tok;
+                    for qh in 0..nqh {
+                        let kvh = qh / (nqh / nkvh);
+                        let mut scores = vec![0.0f64; cur_len];
+                        let mut max_s = f64::NEG_INFINITY;
+                        for t in 0..cur_len {
+                            let mut dot = 0.0f64;
+                            for d in 0..hd {
+                                dot += ql[(tok * nqh + qh) * hd + d] as f64
+                                    * bf16_to_f32(kl_bf16[(t * nkvh + kvh) * hd + d]) as f64;
+                            }
+                            scores[t] = dot * scale as f64;
+                            max_s = max_s.max(scores[t]);
+                        }
+                        let exps: Vec<f64> = scores.iter().map(|&s| (s - max_s).exp()).collect();
+                        let sum: f64 = exps.iter().sum();
+                        for d in 0..hd {
+                            let mut acc = 0.0f64;
+                            for t in 0..cur_len {
+                                acc += (exps[t] / sum)
+                                    * bf16_to_f32(vl_bf16[(t * nkvh + kvh) * hd + d]) as f64;
+                            }
+                            let got = o_flash[(tok * nqh + qh) * hd + d];
+                            max_err_fd = max_err_fd.max((got - acc as f32).abs());
+                        }
+                    }
+                }
+                assert!(
+                    max_err_fd < 1e-4,
+                    "Split-KV FlashDecoding max_err={max_err_fd} (expected < 1e-4)"
+                );
+            }
+
+            // 8c. GQA-8 Shared-KV Prefill WMMA FlashAttention-2 vs CPU reference
+            {
+                let base_pos = 45usize;
+                let batch = 19usize;
+                let total_kv = base_pos + batch;
+                let qp: Vec<f32> = (0..batch * nqh * hd).map(|i| det_val(i + 511)).collect();
+                let kp: Vec<f32> = (0..total_kv * nkvh * hd)
+                    .map(|i| det_val(i + 612))
+                    .collect();
+                let vp: Vec<f32> = (0..total_kv * nkvh * hd)
+                    .map(|i| det_val(i + 713))
+                    .collect();
+                let kp_bf16: Vec<u16> = kp.iter().map(|&v| f32_to_bf16(v)).collect();
+                let vp_bf16: Vec<u16> = vp.iter().map(|&v| f32_to_bf16(v)).collect();
+
+                let qd = rt.alloc_device(qp.len() * 4).unwrap();
+                let kd = rt.alloc_device(kp_bf16.len() * 2).unwrap();
+                let vd = rt.alloc_device(vp_bf16.len() * 2).unwrap();
+                let od = rt.alloc_device(qp.len() * 4).unwrap();
+                qd.copy_from_slice(&qp).unwrap();
+                kd.copy_from_slice(&kp_bf16).unwrap();
+                vd.copy_from_slice(&vp_bf16).unwrap();
+
+                ops.gqa_causal_attn_batch_f32(
+                    &stream,
+                    &qd,
+                    &kd,
+                    &vd,
+                    &od,
+                    base_pos as u32,
+                    batch as u32,
+                    nqh as u32,
+                    nkvh as u32,
+                    hd as u32,
+                    scale,
+                )
+                .unwrap();
+                stream.synchronize().unwrap();
+
+                let mut o_prefill = vec![0.0f32; batch * nqh * hd];
+                od.copy_to_slice(&mut o_prefill).unwrap();
+
+                let mut max_err_pf = 0.0f32;
+                for tok in 0..batch {
+                    let cur_len = base_pos + tok + 1;
+                    for qh in 0..nqh {
+                        let kvh = qh / (nqh / nkvh);
+                        let mut scores = vec![0.0f64; cur_len];
+                        let mut max_s = f64::NEG_INFINITY;
+                        for t in 0..cur_len {
+                            let mut dot = 0.0f64;
+                            for d in 0..hd {
+                                dot += qp[(tok * nqh + qh) * hd + d] as f64
+                                    * bf16_to_f32(kp_bf16[(t * nkvh + kvh) * hd + d]) as f64;
+                            }
+                            scores[t] = dot * scale as f64;
+                            max_s = max_s.max(scores[t]);
+                        }
+                        let exps: Vec<f64> = scores.iter().map(|&s| (s - max_s).exp()).collect();
+                        let sum: f64 = exps.iter().sum();
+                        for d in 0..hd {
+                            let mut acc = 0.0f64;
+                            for t in 0..cur_len {
+                                acc += (exps[t] / sum)
+                                    * bf16_to_f32(vp_bf16[(t * nkvh + kvh) * hd + d]) as f64;
+                            }
+                            let got = o_prefill[(tok * nqh + qh) * hd + d];
+                            max_err_pf = max_err_pf.max((got - acc as f32).abs());
+                        }
+                    }
+                }
+                assert!(
+                    max_err_pf < 2e-2,
+                    "GQA-8 Prefill WMMA FlashAttention max_err={max_err_pf} (expected < 2e-2)"
+                );
+            }
         }
 
         // 9. Fused Top-8 MoE (Gate+Up+SwiGLU -> Down+WeightedAccum)

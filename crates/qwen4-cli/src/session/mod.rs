@@ -282,8 +282,7 @@ impl ChatSession {
         F: FnMut(&str) -> Result<bool>,
     {
         let has_images = messages.iter().any(|m| !m.images.is_empty());
-        let use_mtp_spec =
-            params.use_mtp && params.temperature <= 0.0 && self.model.mtp.is_some();
+        let use_mtp_spec = params.use_mtp && self.model.mtp.is_some();
         let max_seq = self.model.kv_cache.max_seq_len;
 
         // 1. Prefill 阶段
@@ -325,28 +324,39 @@ impl ChatSession {
 
         let mut emitter = DecodeEmitter::new(&self.tokenizer, params, max_gen, on_chunk);
         let t_decode = Instant::now();
-        let (mtp_hits, mtp_total, mtp_k1_steps, mtp_k2_steps) = if use_mtp_spec {
-            decode_mtp_adaptive(
-                &mut self.model,
-                &mut self.cached_tokens,
-                first_tok,
-                max_gen,
-                max_seq,
-                params.mtp_steps,
-                &mut emitter,
-            )?
-        } else {
-            decode_standard(
-                &mut self.model,
-                &mut self.cached_tokens,
-                first_tok,
-                max_gen,
-                params.temperature,
-                &mut sampler,
-                &mut emitter,
-            )?;
-            (0, 0, 0, 0)
-        };
+        let (mtp_hits, mtp_total, mtp_k1_steps, mtp_k2_steps) =
+            if use_mtp_spec && params.temperature <= 0.0 {
+                decode_mtp_adaptive(
+                    &mut self.model,
+                    &mut self.cached_tokens,
+                    first_tok,
+                    max_gen,
+                    max_seq,
+                    params.mtp_steps,
+                    &mut emitter,
+                )?
+            } else if use_mtp_spec {
+                decode_mtp_stochastic(
+                    &mut self.model,
+                    &mut self.cached_tokens,
+                    first_tok,
+                    max_gen,
+                    max_seq,
+                    &mut sampler,
+                    &mut emitter,
+                )?
+            } else {
+                decode_standard(
+                    &mut self.model,
+                    &mut self.cached_tokens,
+                    first_tok,
+                    max_gen,
+                    params.temperature,
+                    &mut sampler,
+                    &mut emitter,
+                )?;
+                (0, 0, 0, 0)
+            };
         emitter.flush_tail();
         let decode_s = t_decode.elapsed().as_secs_f64();
 
@@ -411,7 +421,14 @@ impl ChatSession {
             && prompt_ids.starts_with(&self.cached_tokens);
 
         let start_idx = if live_hit {
-            self.cached_tokens.len()
+            let idx = self.cached_tokens.len();
+            if use_mtp_spec
+                && idx > 0
+                && self.model.mtp.as_ref().is_some_and(|m| m.seq_pos < idx)
+            {
+                self.model.mtp_fill_kv_only(prompt_ids[idx], idx - 1)?;
+            }
+            idx
         } else {
             // 切换会话前先将当前活态存入 RAM 快照池
             self.snapshot_live_state_if_worthwhile();
@@ -424,7 +441,10 @@ impl ChatSession {
                 checkpoint_restored = true;
                 checkpoint_restore_ms = t_rest.elapsed().as_secs_f64() * 1e3;
                 let idx = self.cached_tokens.len();
-                if use_mtp_spec && idx > 0 {
+                if use_mtp_spec
+                    && idx > 0
+                    && self.model.mtp.as_ref().is_some_and(|m| m.seq_pos < idx)
+                {
                     self.model.mtp_fill_kv_only(prompt_ids[idx], idx - 1)?;
                 }
                 println!(
@@ -846,7 +866,73 @@ fn decode_mtp_adaptive<F: FnMut(&str) -> Result<bool>>(
     Ok((mtp_hits, mtp_total, k1_steps, k2_steps))
 }
 
-/// 标准逐 token 解码循环（用于 `temperature > 0` 采样或禁用 MTP 时）。
+/// 非零温度无损 1-Layer MTP 推测采样循环（Leviathan et al. 2023 拒绝采样）：
+/// 让 Chatbox 等默认 `temperature > 0` 客户端无损享受 Batch-2 MTP 1.6×–1.9× 加速。
+fn decode_mtp_stochastic<F: FnMut(&str) -> Result<bool>>(
+    model: &mut Qwen4Model,
+    cached_tokens: &mut Vec<u32>,
+    mut next_tok: u32,
+    max_gen: usize,
+    max_seq: usize,
+    sampler: &mut Sampler,
+    emitter: &mut DecodeEmitter<'_, F>,
+) -> Result<(usize, usize, usize, usize)> {
+    let (mut mtp_hits, mut mtp_total, mut k1_steps) = (0usize, 0usize, 0usize);
+
+    while emitter.generated_ids.len() < max_gen {
+        next_tok = emitter.apply_thinking_budget(next_tok);
+        if emitter.is_eos(next_tok) {
+            emitter.finish_reason = "stop".to_string();
+            break;
+        }
+        if !emitter.emit(next_tok)? || emitter.generated_ids.len() >= max_gen {
+            break;
+        }
+
+        if emitter.generated_ids.len() + 1 == max_gen || model.seq_pos + 2 >= max_seq {
+            let mut logits = model.forward_token(next_tok, true)?.unwrap();
+            cached_tokens.push(next_tok);
+            next_tok = sampler.sample(&mut logits, &emitter.generated_ids);
+            continue;
+        }
+
+        let mtp_pos = model.seq_pos - 1;
+        let mut draft_logits = model.mtp_draft_logits(next_tok, mtp_pos)?.unwrap();
+        let draft_dist = sampler.distribution(&mut draft_logits, &emitter.generated_ids);
+        let draft_tok = sampler.sample_from_dist(&draft_dist);
+
+        let (mut target_logits0, mut target_logits1) =
+            model.forward_verify2_logits(next_tok, draft_tok)?;
+        let target_dist0 = sampler.distribution(&mut target_logits0, &emitter.generated_ids);
+
+        mtp_total += 1;
+        k1_steps += 1;
+        cached_tokens.push(next_tok);
+
+        match sampler.verify_speculative(draft_tok, &draft_dist, &target_dist0) {
+            Ok(accepted_tok) => {
+                model.commit_verify2_step(true, accepted_tok)?;
+                cached_tokens.push(accepted_tok);
+                mtp_hits += 1;
+                if emitter.is_eos(accepted_tok) {
+                    emitter.finish_reason = "stop".to_string();
+                    break;
+                }
+                if !emitter.emit(accepted_tok)? {
+                    break;
+                }
+                next_tok = sampler.sample(&mut target_logits1, &emitter.generated_ids);
+            }
+            Err(corrected_tok) => {
+                model.commit_verify2_step(false, draft_tok)?;
+                next_tok = corrected_tok;
+            }
+        }
+    }
+    Ok((mtp_hits, mtp_total, k1_steps, 0))
+}
+
+/// 标准逐 token 解码循环（禁用 MTP 时）。
 fn decode_standard<F: FnMut(&str) -> Result<bool>>(
     model: &mut Qwen4Model,
     cached_tokens: &mut Vec<u32>,
