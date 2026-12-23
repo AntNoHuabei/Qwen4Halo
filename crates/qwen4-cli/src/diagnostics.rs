@@ -53,11 +53,7 @@ pub fn cmd_eval(q4halo: &PathBuf, model_dir: &PathBuf, needle_ctx: usize) -> Res
     doc.push_str("\nQuestion: What is the exact hidden Strix Halo passkey mentioned in the text above? Reply with ONLY the passkey.");
 
     let mut session = ChatSession::new(model, tokenizer, model_dir.clone());
-    let msgs = vec![ChatMessage {
-        role: "user".to_string(),
-        content: doc,
-        images: Vec::new(),
-    }];
+    let msgs = vec![ChatMessage::text("user", doc)];
     let params = GenerationParams {
         max_tokens: 32,
         temperature: 0.0,

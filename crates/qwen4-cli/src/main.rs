@@ -277,11 +277,9 @@ fn main() -> Result<()> {
             // If an image is provided, route through Phase 2 Multimodal ChatSession (Vision Tower + 3D M-RoPE + MTP!)
             if let Some(img_path) = image {
                 let mut session = ChatSession::new(model, tokenizer, model_dir);
-                let msgs = vec![ChatMessage {
-                    role: "user".to_string(),
-                    content: prompt,
-                    images: vec![img_path.to_string_lossy().into_owned()],
-                }];
+                let mut msg = ChatMessage::text("user", prompt);
+                msg.images.push(img_path.to_string_lossy().into_owned());
+                let msgs = vec![msg];
                 let params = GenerationParams {
                     max_tokens,
                     temperature,
@@ -622,11 +620,7 @@ fn main() -> Result<()> {
             let mut session = ChatSession::new(model, tokenizer, model_dir);
             let mut history: Vec<ChatMessage> = Vec::new();
             if !system.trim().is_empty() {
-                history.push(ChatMessage {
-                    role: "system".to_string(),
-                    content: system,
-                    images: Vec::new(),
-                });
+                history.push(ChatMessage::text("system", system));
             }
 
             let params = GenerationParams {
@@ -669,20 +663,12 @@ fn main() -> Result<()> {
                 if let Some(new_sys) = input.strip_prefix("/system ") {
                     session.reset()?;
                     history.clear();
-                    history.push(ChatMessage {
-                        role: "system".to_string(),
-                        content: new_sys.trim().to_string(),
-                        images: Vec::new(),
-                    });
+                    history.push(ChatMessage::text("system", new_sys.trim()));
                     println!("[System prompt updated & KV cache cleared]\n");
                     continue;
                 }
 
-                history.push(ChatMessage {
-                    role: "user".to_string(),
-                    content: input.to_string(),
-                    images: Vec::new(),
-                });
+                history.push(ChatMessage::text("user", input));
 
                 print!("Assistant> ");
                 io::stdout().flush()?;
@@ -692,11 +678,7 @@ fn main() -> Result<()> {
                     Ok(true)
                 })?;
 
-                history.push(ChatMessage {
-                    role: "assistant".to_string(),
-                    content: reply,
-                    images: Vec::new(),
-                });
+                history.push(ChatMessage::text("assistant", reply));
 
                 println!(
                     "\n[{} tok | {:.2} tok/s | prefill {:.2}s (cached {} tok){}]\n",

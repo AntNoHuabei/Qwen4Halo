@@ -42,9 +42,19 @@ fn unix_timestamp() -> u64 {
         .unwrap_or(0)
 }
 
-fn format_request_log(tag: &str, stats: &GenerationStats) -> String {
+fn format_request_log(
+    tag: &str,
+    stats: &GenerationStats,
+    finish_reason: &str,
+    tool_calls: usize,
+) -> String {
     let ckpt_note = if stats.checkpoint_restored {
         format!(", ckpt {:.1}ms", stats.checkpoint_restore_ms)
+    } else {
+        String::new()
+    };
+    let tool_note = if tool_calls > 0 {
+        format!(" tools={tool_calls}")
     } else {
         String::new()
     };
@@ -61,7 +71,7 @@ fn format_request_log(tag: &str, stats: &GenerationStats) -> String {
         String::new()
     };
     format!(
-        "[{tag}] prompt={} (cached={}{ckpt_note}) prefill={:.0}ms ({:.0} tok/s) | completion={} decode={:.2} tok/s{mtp_note}",
+        "[{tag}] prompt={} (cached={}{ckpt_note}) prefill={:.0}ms ({:.0} tok/s) | completion={} finish={finish_reason}{tool_note} decode={:.2} tok/s{mtp_note}",
         stats.prompt_tokens,
         stats.cached_prefix_tokens,
         stats.prefill_s * 1e3,
@@ -222,7 +232,7 @@ fn handle_chat_completions(
         max_tokens: parsed
             .max_completion_tokens
             .or(parsed.max_tokens)
-            .unwrap_or(512),
+            .unwrap_or(16384),
         temperature: parsed.temperature.unwrap_or(0.0),
         top_p: parsed.top_p.unwrap_or(0.9),
         enable_thinking,
@@ -269,7 +279,8 @@ fn handle_chat_completions(
         };
         send_chunk(stream, &init_chunk);
 
-        let mut parser = StreamingOutputParser::new(tools_enabled, parsed.tools.as_deref());
+        let mut parser =
+            StreamingOutputParser::new(tools_enabled, parsed.tools.as_deref(), enable_thinking);
         let mut reasoning_accum = String::new();
         let (_, stats) = session.generate_messages(&messages, &params, |piece| {
             for ev in parser.push(piece) {
@@ -358,15 +369,23 @@ fn handle_chat_completions(
         let _ = writeln!(stream, "data: [DONE]\n");
         let _ = stream.flush();
 
-        println!("{}", format_request_log("POST /v1/chat/completions stream", &stats));
+        println!(
+            "{}",
+            format_request_log(
+                "POST /v1/chat/completions stream",
+                &stats,
+                final_reason,
+                parser.tool_call_index
+            )
+        );
         return Ok(());
     }
 
     // 非流式请求
     let (full_text, stats) = session.generate_messages(&messages, &params, |_| Ok(true))?;
-    println!("{}", format_request_log("POST /v1/chat/completions", &stats));
 
-    let (reasoning_content, without_think) = extract_reasoning_content(&full_text);
+    let (reasoning_content, without_think) =
+        extract_reasoning_content(&full_text, enable_thinking);
     let reasoning_tokens = reasoning_content
         .as_deref()
         .map(|r| session.tokenizer.encode(r, false).len())
@@ -379,6 +398,15 @@ fn handle_chat_completions(
     } else {
         stats.finish_reason.as_str()
     };
+    println!(
+        "{}",
+        format_request_log(
+            "POST /v1/chat/completions",
+            &stats,
+            finish_reason,
+            tool_calls.len()
+        )
+    );
 
     let mut msg_obj = serde_json::Map::new();
     msg_obj.insert("role".into(), Value::String("assistant".into()));

@@ -4,13 +4,31 @@
 //! - 工具调用 (`<tool_call>`) 解析到标准 `tool_calls`
 //! - 流式 SSE 增量状态机 `StreamingOutputParser`（跨 token 无标签泄漏）
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::session::{ChatMessage, GenerationStats};
+use crate::session::{ChatMessage, ChatToolCall, GenerationStats};
 
 pub const MODEL_ID: &str = "qwen4-35b-a3b";
 pub const SYSTEM_FINGERPRINT: &str = "qwen4halo-gfx1151-q4ultra";
+
+static TOOL_CALL_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// 生成跨轮次、跨重启全局唯一的 OpenAI `tool_calls[].id`，杜绝客户端（如 Chatbox / AI SDK）
+/// 因不同轮次复用 `call_q4h_0` 导致工具结果错位覆盖或步骤堆积。
+fn next_tool_call_id(idx: usize) -> String {
+    let seq = TOOL_CALL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    // 24 位以内的紧凑十六进制唯一 ID（含时间戳低 32 位 + 原子序号 + 批内索引）
+    format!("call_q4h_{:08x}{:04x}_{idx}", ts_ms & 0xffff_ffff, seq & 0xffff)
+}
 
 #[derive(Debug, Deserialize)]
 pub struct StreamOptions {
@@ -66,7 +84,13 @@ pub struct ApiMessage {
     #[serde(default)]
     pub content: Value,
     #[serde(default)]
+    pub reasoning_content: Option<Value>,
+    #[serde(default)]
+    pub reasoning: Option<Value>,
+    #[serde(default)]
     pub tool_calls: Option<Vec<Value>>,
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -120,95 +144,209 @@ pub fn build_timings_json(stats: &GenerationStats) -> Value {
     })
 }
 
-/// 将 OpenAI 消息数组转换为引擎内部 `ChatMessage`（严格对齐官方 `encoding_qwen4.py`）：
-/// - `role="tool"` 原生保留 `tool` 角色（`<|im_start|>tool\n...\n<|im_end|>\n`）
-/// - 历史 `assistant.tool_calls` 渲染为 Qwen4 原生 XML `<tool_call>\n<function=...>` 格式
-/// - `tools` 注入官方 Qwen4 XML 工具调用提示词
-pub fn convert_api_messages(req: &ChatCompletionRequest) -> Vec<ChatMessage> {
-    let sys_aug = build_system_augmentation(
-        req.tools.as_deref(),
-        req.tool_choice.as_ref(),
-        req.response_format.as_ref(),
-    );
+/// 按 `encoding_qwen4.py::_reorder_tool_results` 规则重排每段连续 `tool` 消息，
+/// 使其顺序与前一条 `assistant.tool_calls[].id` 一一对齐。
+fn reorder_tool_message_indices(msgs: &[ApiMessage]) -> Vec<usize> {
+    let n = msgs.len();
+    let mut order = Vec::with_capacity(n);
+    let mut id_pos: HashMap<String, usize> = HashMap::new();
+    let mut i = 0usize;
 
-    let mut messages: Vec<ChatMessage> = req
-        .messages
-        .iter()
-        .map(|m| {
+    while i < n {
+        let role = msgs[i].role.as_str();
+        if role == "assistant" {
+            id_pos.clear();
+            if let Some(ref tcs) = msgs[i].tool_calls {
+                for (pos, tc) in tcs.iter().enumerate() {
+                    if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
+                        id_pos.entry(id.to_string()).or_insert(pos);
+                    }
+                }
+            }
+            order.push(i);
+            i += 1;
+            continue;
+        }
+        if role != "tool" {
+            order.push(i);
+            i += 1;
+            continue;
+        }
+        let mut run: Vec<(Option<usize>, usize)> = Vec::new();
+        let mut unresolved = false;
+        while i < n && msgs[i].role == "tool" {
+            let matched = msgs[i]
+                .tool_call_id
+                .as_deref()
+                .and_then(|cid| id_pos.get(cid).copied());
+            if matched.is_none() {
+                unresolved = true;
+            }
+            run.push((matched, i));
+            i += 1;
+        }
+        if !unresolved {
+            run.sort_by_key(|&(pos, orig)| (pos.unwrap_or(usize::MAX), orig));
+        }
+        order.extend(run.into_iter().map(|(_, orig)| orig));
+    }
+    order
+}
+
+/// 将历史 `assistant.tool_calls` 条目解析为结构化 `ChatToolCall`。
+fn parse_history_tool_call(tc: &Value) -> Option<ChatToolCall> {
+    let func = tc.get("function").unwrap_or(tc);
+    let name = func.get("name").and_then(|v| v.as_str())?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let arguments = match func.get("arguments") {
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str(trimmed).unwrap_or_else(|_| json!({}))
+            }
+        }
+        Some(Value::Null) | None => json!({}),
+        Some(other) => other.clone(),
+    };
+    Some(ChatToolCall {
+        name: name.to_string(),
+        arguments,
+    })
+}
+
+fn extract_reasoning_text(val: Option<&Value>) -> Option<String> {
+    let v = val?;
+    let s = match v {
+        Value::Null => return None,
+        Value::String(s) => s.clone(),
+        Value::Array(items) => {
+            let mut buf = String::new();
+            for item in items {
+                match item {
+                    Value::String(t) => buf.push_str(t),
+                    Value::Object(map) => {
+                        if let Some(t) = map.get("text").and_then(|x| x.as_str()) {
+                            buf.push_str(t);
+                        }
+                    }
+                    other => buf.push_str(&serde_json::to_string(other).unwrap_or_default()),
+                }
+            }
+            buf
+        }
+        other => serde_json::to_string(other).unwrap_or_default(),
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// 将 OpenAI 消息数组转换为引擎内部 `ChatMessage`（严格对齐官方 `encoding_qwen4.py`）：
+/// - `developer` 归并为 `system`
+/// - `role="tool"` 原生保留 `tool` 角色并按 `tool_call_id` 与前条 `assistant.tool_calls` 对齐重排
+/// - 历史 `assistant.tool_calls` 与 `reasoning_content` 结构化保留，交由 `chatml.rs` 段式防注入编码
+/// - `tools` 作为 `system.tool_declarations` 独立传递（每个 Schema 均以 `allow_special=false` 编码）
+pub fn convert_api_messages(req: &ChatCompletionRequest) -> Vec<ChatMessage> {
+    let tools_disabled = matches!(req.tool_choice.as_ref(), Some(Value::String(s)) if s == "none");
+    let tool_declarations: Vec<String> = if !tools_disabled {
+        req.tools
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|t| {
+                let normalized = if t.get("type").and_then(|v| v.as_str()) == Some("function")
+                    && t.get("function").is_some()
+                {
+                    t.clone()
+                } else if let Some(f) = t.get("function") {
+                    json!({"type": "function", "function": f})
+                } else {
+                    json!({"type": "function", "function": t})
+                };
+                serde_json::to_string(&normalized).ok()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let response_format_suffix = build_response_format_suffix(req.response_format.as_ref());
+    let order = reorder_tool_message_indices(&req.messages);
+
+    let mut messages: Vec<ChatMessage> = order
+        .into_iter()
+        .map(|idx| {
+            let m = &req.messages[idx];
             let role = if m.role == "developer" {
                 "system".to_string()
             } else {
                 m.role.clone()
             };
-            let (mut content, images) = extract_message_parts(&m.content);
+            let (content, images) = extract_message_parts(&m.content);
             if role == "tool" {
                 return ChatMessage {
                     role,
-                    content: if content.ends_with('\n') {
-                        content
-                    } else {
-                        format!("{content}\n")
-                    },
+                    content: content.trim_end_matches('\n').to_string(),
+                    reasoning_content: None,
+                    tool_calls: Vec::new(),
+                    tool_declarations: Vec::new(),
                     images,
                 };
             }
-            if role == "assistant"
-                && let Some(ref tcs) = m.tool_calls
-            {
-                for tc in tcs {
-                    if let Some(xml) = format_tool_call_xml(tc) {
-                        content.push_str(&xml);
-                    }
-                }
-            }
+            let reasoning_content = if role == "assistant" {
+                extract_reasoning_text(m.reasoning_content.as_ref().or(m.reasoning.as_ref()))
+            } else {
+                None
+            };
+            let tool_calls = if role == "assistant" {
+                m.tool_calls
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter_map(parse_history_tool_call)
+                    .collect()
+            } else {
+                Vec::new()
+            };
             ChatMessage {
                 role,
                 content,
+                reasoning_content,
+                tool_calls,
+                tool_declarations: Vec::new(),
                 images,
             }
         })
         .collect();
 
-    if !sys_aug.is_empty() {
+    if !tool_declarations.is_empty() || !response_format_suffix.is_empty() {
         if let Some(first) = messages.first_mut()
             && first.role == "system"
         {
-            first.content.push_str(&sys_aug);
+            first.content.push_str(&response_format_suffix);
+            first.tool_declarations = tool_declarations;
         } else {
             messages.insert(
                 0,
                 ChatMessage {
                     role: "system".to_string(),
-                    content: sys_aug.trim_start().to_string(),
+                    content: response_format_suffix.trim_start().to_string(),
+                    reasoning_content: None,
+                    tool_calls: Vec::new(),
+                    tool_declarations,
                     images: Vec::new(),
                 },
             );
         }
     }
     messages
-}
-
-/// 将历史 `assistant.tool_calls` 序列化为 Qwen4 官方 XML 格式（对齐 `encoding_qwen4.py::_tool_call_segments`）。
-fn format_tool_call_xml(tc: &Value) -> Option<String> {
-    let func = tc.get("function").unwrap_or(tc);
-    let name = func.get("name").and_then(|v| v.as_str())?;
-    let args_val: Value = match func.get("arguments") {
-        Some(Value::String(s)) => serde_json::from_str(s.trim()).unwrap_or_else(|_| json!({})),
-        Some(other) => other.clone(),
-        None => json!({}),
-    };
-    let mut out = format!("<tool_call>\n<function={name}>\n");
-    if let Some(map) = args_val.as_object() {
-        for (k, v) in map {
-            let v_str = match v {
-                Value::String(s) => s.clone(),
-                other => serde_json::to_string(other).unwrap_or_default(),
-            };
-            out.push_str(&format!("<parameter={k}>\n{v_str}\n</parameter>\n"));
-        }
-    }
-    out.push_str("</function>\n</tool_call>");
-    Some(out)
 }
 
 /// 解析思考模式开关与思考预算（兼容 `enable_thinking`、`chat_template_kwargs`、`reasoning_effort` 与 `thinking_budget`）。
@@ -244,77 +382,68 @@ pub fn resolve_thinking_config(
     (enable_thinking, req.thinking_budget.or(effort_budget))
 }
 
-/// 从纯字符串或 OpenAI 多模态 content 数组中提取文本与图片 URI。
+/// 从字符串、OpenAI 多模态 content 数组或结构化 JSON 中提取文本与图片 URI（不静默丢弃结构化工具结果）。
 fn extract_message_parts(val: &Value) -> (String, Vec<String>) {
     match val {
+        Value::Null => (String::new(), Vec::new()),
         Value::String(s) => (s.clone(), Vec::new()),
         Value::Array(items) => {
             let mut text = String::new();
             let mut images = Vec::new();
             for item in items {
-                match item.get("type").and_then(|v| v.as_str()) {
-                    Some("text") => {
-                        if let Some(txt) = item.get("text").and_then(|v| v.as_str()) {
+                match item {
+                    Value::String(s) => {
+                        if !text.is_empty() {
+                            text.push('\n');
+                        }
+                        text.push_str(s);
+                    }
+                    Value::Object(map) => match map.get("type").and_then(|v| v.as_str()) {
+                        Some("text") => {
+                            if let Some(txt) = map.get("text").and_then(|v| v.as_str()) {
+                                if !text.is_empty() {
+                                    text.push('\n');
+                                }
+                                text.push_str(txt);
+                            }
+                        }
+                        Some("image_url") => {
+                            if let Some(url) = map
+                                .get("image_url")
+                                .and_then(|u| u.get("url").or(Some(u)))
+                                .and_then(|v| v.as_str())
+                            {
+                                images.push(url.to_string());
+                            }
+                        }
+                        _ => {
+                            if let Ok(s) = serde_json::to_string(item) {
+                                if !text.is_empty() {
+                                    text.push('\n');
+                                }
+                                text.push_str(&s);
+                            }
+                        }
+                    },
+                    other => {
+                        if let Ok(s) = serde_json::to_string(other) {
                             if !text.is_empty() {
                                 text.push('\n');
                             }
-                            text.push_str(txt);
+                            text.push_str(&s);
                         }
                     }
-                    Some("image_url") => {
-                        if let Some(url) = item
-                            .get("image_url")
-                            .and_then(|u| u.get("url").or(Some(u)))
-                            .and_then(|v| v.as_str())
-                        {
-                            images.push(url.to_string());
-                        }
-                    }
-                    _ => {}
                 }
             }
             (text, images)
         }
-        _ => (String::new(), Vec::new()),
+        other => (serde_json::to_string(other).unwrap_or_default(), Vec::new()),
     }
 }
 
-/// 为 Qwen4 注入官方 XML 工具声明（严格对齐 `encoding_qwen4.py::_render_tools_block`）与 JSON Schema 约束后缀。
-fn build_system_augmentation(
-    tools: Option<&[Value]>,
-    tool_choice: Option<&Value>,
-    response_format: Option<&Value>,
-) -> String {
+/// 生成 `response_format` JSON Schema 约束后缀。
+fn build_response_format_suffix(response_format: Option<&Value>) -> String {
     let mut aug = String::new();
-    let tools_disabled = matches!(tool_choice, Some(Value::String(s)) if s == "none");
-    if let Some(ts) = tools
-        && !ts.is_empty()
-        && !tools_disabled
-    {
-        aug.push_str(
-            "\n\n# Tools\n\n\
-             You may call one or more functions to assist with the user query.\n\n\
-             You are provided with function signatures within <tools></tools> XML tags:\n\
-             <tools>\n",
-        );
-        for t in ts {
-            if let Ok(s) = serde_json::to_string(t) {
-                aug.push_str(&s);
-                aug.push('\n');
-            }
-        }
-        aug.push_str(
-            "</tools>\n\n\
-             If you choose to call a function, use exactly this format:\n\
-             <tool_call>\n\
-             <function={function-name}>\n\
-             <parameter={parameter-name}>\n\
-             {parameter-value}\n\
-             </parameter>\n\
-             </function>\n\
-             </tool_call>",
-        );
-    }
     if let Some(rf) = response_format {
         match rf.get("type").and_then(|v| v.as_str()) {
             Some("json_object") => {
@@ -336,10 +465,17 @@ fn build_system_augmentation(
 }
 
 /// 将 `<think>...</think>` 拆分为标准 OpenAI `(reasoning_content, clean_content)`。
-pub fn extract_reasoning_content(text: &str) -> (Option<String>, String) {
+/// 当 `prefilled_think == true` 时（Qwen4 官方生成前缀已包含 `<think>`），首段至 `</think>` 自动归入 `reasoning_content`。
+pub fn extract_reasoning_content(text: &str, prefilled_think: bool) -> (Option<String>, String) {
+    let normalized;
+    let mut rest = if prefilled_think && !text.starts_with("<think>") {
+        normalized = format!("<think>{text}");
+        normalized.as_str()
+    } else {
+        text
+    };
     let mut reasoning = String::new();
     let mut content = String::new();
-    let mut rest = text;
 
     while let Some(start) = rest.find("<think>") {
         content.push_str(&rest[..start]);
@@ -568,7 +704,7 @@ fn parse_single_tool_call(raw: &str, idx: usize, tools: Option<&[Value]>) -> Opt
         }
         let args_str = serde_json::to_string(&Value::Object(args_map)).unwrap_or_else(|_| "{}".into());
         return Some(json!({
-            "id": format!("call_q4h_{idx}"),
+            "id": next_tool_call_id(idx),
             "type": "function",
             "function": {
                 "name": name,
@@ -586,7 +722,7 @@ fn parse_single_tool_call(raw: &str, idx: usize, tools: Option<&[Value]>) -> Opt
         None => "{}".into(),
     };
     Some(json!({
-        "id": format!("call_q4h_{idx}"),
+        "id": next_tool_call_id(idx),
         "type": "function",
         "function": {
             "name": name,
@@ -617,7 +753,7 @@ pub struct StreamingOutputParser<'a> {
     tools_enabled: bool,
     tools: Option<&'a [Value]>,
     trim_leading_nl: bool,
-    tool_call_index: usize,
+    pub tool_call_index: usize,
     pub emitted_tool_calls: bool,
 }
 
@@ -627,13 +763,17 @@ impl<'a> StreamingOutputParser<'a> {
     const TOOL_OPEN: &'static str = "<tool_call>";
     const TOOL_CLOSE: &'static str = "</tool_call>";
 
-    pub fn new(tools_enabled: bool, tools: Option<&'a [Value]>) -> Self {
+    pub fn new(tools_enabled: bool, tools: Option<&'a [Value]>, start_in_thinking: bool) -> Self {
         Self {
             buf: String::new(),
-            mode: ParseMode::Normal,
+            mode: if start_in_thinking {
+                ParseMode::Thinking
+            } else {
+                ParseMode::Normal
+            },
             tools_enabled,
             tools,
-            trim_leading_nl: false,
+            trim_leading_nl: start_in_thinking,
             tool_call_index: 0,
             emitted_tool_calls: false,
         }
@@ -754,6 +894,7 @@ impl<'a> StreamingOutputParser<'a> {
                         let raw_json = self.buf[..end].to_string();
                         self.buf.drain(..end + Self::TOOL_CLOSE.len());
                         self.mode = ParseMode::Normal;
+                        self.trim_leading_nl = true;
                         if let Some(call) =
                             parse_single_tool_call(&raw_json, self.tool_call_index, self.tools)
                         {
@@ -790,7 +931,11 @@ impl<'a> StreamingOutputParser<'a> {
                     }
                 }
                 ParseMode::ToolCall => {
-                    out.push(StreamDelta::Content(format!("{}{}", Self::TOOL_OPEN, self.buf)));
+                    // 若流在未闭合 `<tool_call>` 中途截断，仅在尚未发出任何工具调用时作为文本回退，
+                    // 避免污染客户端已解析的合法 tool_calls 列表（对齐 `qwen4_detector.py::finish`）。
+                    if !self.emitted_tool_calls {
+                        out.push(StreamDelta::Content(format!("{}{}", Self::TOOL_OPEN, self.buf)));
+                    }
                 }
                 ParseMode::Normal => {
                     out.push(StreamDelta::Content(std::mem::take(&mut self.buf)));
@@ -847,18 +992,22 @@ mod tests {
     #[test]
     fn test_extract_reasoning_content() {
         let raw = "<think>\nFirst analyze A.\nThen check B.\n</think>\n\nFinal answer!";
-        let (rc, content) = extract_reasoning_content(raw);
+        let (rc, content) = extract_reasoning_content(raw, false);
         assert_eq!(rc.as_deref(), Some("First analyze A.\nThen check B."));
         assert_eq!(content, "Final answer!");
 
-        let (rc2, content2) = extract_reasoning_content("Plain reply");
+        let (rc_pre, c_pre) = extract_reasoning_content("Prefilled reasoning</think>Answer!", true);
+        assert_eq!(rc_pre.as_deref(), Some("Prefilled reasoning"));
+        assert_eq!(c_pre, "Answer!");
+
+        let (rc2, content2) = extract_reasoning_content("Plain reply", false);
         assert_eq!(rc2, None);
         assert_eq!(content2, "Plain reply");
     }
 
     #[test]
     fn test_streaming_output_parser_reasoning_and_tool_calls() {
-        let mut p = StreamingOutputParser::new(true, None);
+        let mut p = StreamingOutputParser::new(true, None, false);
         let mut deltas = Vec::new();
         for tok in [
             "<thi",
@@ -867,7 +1016,7 @@ mod tests {
             "ink>\n\nChecking ",
             "<tool",
             "_call>\n<function=list_files>\n<parameter=path>\nD:/code/Qwen4Halo\n</parameter>\n</function>\n</tool_",
-            "call>",
+            "call>\n<tool_call>\n<function=read_file>\n<parameter=path>\nREADME.md\n</parameter>\n</function>\n</tool_call>",
             " done.",
         ] {
             deltas.extend(p.push(tok));
@@ -897,12 +1046,53 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(tools.len(), 1);
+        assert_eq!(tools.len(), 2);
         assert_eq!(tools[0].0, 0);
+        assert_eq!(tools[1].0, 1);
+        assert_ne!(tools[0].1["id"], tools[1].1["id"]);
         assert_eq!(tools[0].1["function"]["name"], "list_files");
+        assert_eq!(tools[1].1["function"]["name"], "read_file");
         assert_eq!(
             tools[0].1["function"]["arguments"],
             "{\"path\":\"D:/code/Qwen4Halo\"}"
         );
+    }
+
+    #[test]
+    fn test_tool_call_ids_unique_across_turns_and_tool_reordering() {
+        let (_, c1) = parse_qwen_tool_calls(
+            "<tool_call>\n<function=a>\n</function>\n</tool_call>",
+            None,
+        );
+        let (_, c2) = parse_qwen_tool_calls(
+            "<tool_call>\n<function=a>\n</function>\n</tool_call>",
+            None,
+        );
+        assert_ne!(
+            c1[0]["id"], c2[0]["id"],
+            "Separate turns must NEVER collide on tool_call id!"
+        );
+
+        let req: ChatCompletionRequest = serde_json::from_value(json!({
+            "messages": [
+                {"role": "user", "content": "check two files"},
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {"id": "call_first", "type": "function", "function": {"name": "f1", "arguments": "{}"}},
+                        {"id": "call_second", "type": "function", "function": {"name": "f2", "arguments": "{}"}}
+                    ]
+                },
+                {"role": "tool", "tool_call_id": "call_second", "content": {"res": 2}},
+                {"role": "tool", "tool_call_id": "call_first", "content": "res1"}
+            ]
+        }))
+        .unwrap();
+        let converted = convert_api_messages(&req);
+        assert_eq!(converted[2].role, "tool");
+        assert_eq!(converted[2].content, "res1");
+        assert_eq!(converted[3].role, "tool");
+        assert_eq!(converted[3].content, "{\"res\":2}");
     }
 }

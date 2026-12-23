@@ -25,11 +25,36 @@ const DEFAULT_MAX_CHECKPOINT_BYTES: usize = 2 * 1024 * 1024 * 1024; // 2 GB（12
 const MAX_ASSISTANT_TOKEN_CACHE: usize = 64;
 
 #[derive(Debug, Clone)]
+pub struct ChatToolCall {
+    pub name: String,
+    pub arguments: serde_json::Value,
+}
+
+#[derive(Debug, Clone)]
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
+    /// 可选思考内容（历史 `assistant` 消息中的 `reasoning_content`）。
+    pub reasoning_content: Option<String>,
+    /// 历史 `assistant` 消息发起的结构化工具调用列表（由 `chatml.rs` 按 Qwen4 官方段式编码渲染）。
+    pub tool_calls: Vec<ChatToolCall>,
+    /// 仅用于 `system` 消息：原始工具 JSON Schema 列表（以 `allow_special=false` 独立编码防注入）。
+    pub tool_declarations: Vec<String>,
     /// 可选图片/视频帧（本地路径、`data:image/...;base64,...` 或极速 `data:image/x-q4h-rgb;...`）。
     pub images: Vec<String>,
+}
+
+impl ChatMessage {
+    pub fn text(role: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: role.into(),
+            content: content.into(),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            tool_declarations: Vec::new(),
+            images: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -49,7 +74,7 @@ pub struct GenerationParams {
 impl Default for GenerationParams {
     fn default() -> Self {
         Self {
-            max_tokens: 512,
+            max_tokens: 16384,
             temperature: 0.0,
             top_p: 0.9,
             enable_thinking: false,
@@ -135,7 +160,7 @@ impl<'a, F: FnMut(&str) -> Result<bool>> DecodeEmitter<'a, F> {
             thinking_budget: params.thinking_budget,
             think_start_id: tokenizer.encode("<think>", true).first().copied(),
             think_end_id: tokenizer.encode("</think>", true).first().copied(),
-            in_thinking: false,
+            in_thinking: params.enable_thinking,
             think_tokens: 0,
             utf8: StreamingUtf8Decoder::new(),
             full_text: String::new(),
@@ -552,16 +577,20 @@ impl ChatSession {
                 cur_rope_pos += 1;
             }
 
-            for tok in self.tokenizer.encode(&format!("{}<|im_end|>\n", msg.content), true) {
+            for tok in self.tokenizer.encode(&msg.content, false) {
+                steps.push(PrefillStep::Text { tok, rope_pos: cur_rope_pos });
+                cur_rope_pos += 1;
+            }
+            for tok in self.tokenizer.encode("<|im_end|>\n", true) {
                 steps.push(PrefillStep::Text { tok, rope_pos: cur_rope_pos });
                 cur_rope_pos += 1;
             }
         }
 
         let tail_prompt = if params.enable_thinking {
-            "<|im_start|>assistant\n"
+            "<|im_start|>assistant\n<think>"
         } else {
-            "<|im_start|>assistant\n<think>\n\n</think>\n"
+            "<|im_start|>assistant\n<think></think>"
         };
         for tok in self.tokenizer.encode(tail_prompt, true) {
             steps.push(PrefillStep::Text { tok, rope_pos: cur_rope_pos });
