@@ -200,6 +200,9 @@ fn find_cached_assistant_tokens<'a>(
         let (r_raw, p_raw) = if let Some(end) = raw.find("</think>") {
             let r_part = raw[..end].strip_prefix("<think>").unwrap_or(&raw[..end]);
             (r_part.trim(), &raw[end + "</think>".len()..])
+        } else if !r_target.is_empty() && p_target.is_empty() {
+            // 兼容被 max_tokens 截断在思考阶段、尚未生成 `</think>` 的回复
+            (raw.strip_prefix("<think>").unwrap_or(raw).trim(), "")
         } else {
             ("", raw.as_str())
         };

@@ -60,6 +60,18 @@ impl CheckpointPool {
             return;
         }
 
+        // 若池中已有同一长会话（>= 1024 tok）相距 <= 64 token 的前缀快照（例如刚结束大 Prefill
+        // 的解码前快照与几步解码后的快照），原地升级替换，避免单次长会话占双份内存把其他会话挤出池！
+        if let Some(near_idx) = self.entries.iter().position(|e| {
+            e.tokens.len() >= 1024
+                && tokens.len() > e.tokens.len()
+                && tokens.len() - e.tokens.len() <= 64
+                && tokens.starts_with(&e.tokens)
+        }) {
+            let old = self.entries.swap_remove(near_idx);
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+
         let bytes = checkpoint.total_bytes();
         while !self.entries.is_empty()
             && (self.entries.len() >= self.max_entries
@@ -143,5 +155,16 @@ mod tests {
         assert_eq!(pool.len(), 2);
         assert!(pool.contains_exact(&[1, 2, 3]));
         assert!(pool.contains_exact(&[9, 8, 7]));
+
+        // Verify near-duplicate dedup for large (>= 1024 tok) checkpoints within 64 tokens
+        let mut pool2 = CheckpointPool::new(4, 1024);
+        let base: Vec<u64> = (0..2048).collect();
+        let mut extended = base.clone();
+        extended.extend_from_slice(&[9991, 9992, 9993]);
+        pool2.insert(base, dummy_checkpoint(2048, 400));
+        pool2.insert(extended.clone(), dummy_checkpoint(2051, 410));
+        assert_eq!(pool2.len(), 1);
+        assert_eq!(pool2.total_bytes(), 410);
+        assert!(pool2.contains_exact(&extended));
     }
 }

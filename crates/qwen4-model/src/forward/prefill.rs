@@ -581,17 +581,36 @@ impl Qwen4Model {
                     let rot_dim = ((tc.head_dim as f64) * tc.partial_rotary_factor).round() as u32;
                     let theta = tc.rope_parameters.rope_theta as f32;
 
-                    if batch >= 64 {
-                        self.ops.quantize_f32_to_i8_per_row(
-                            &self.stream, &ps.block_in, &ps.x_i8_scratch, &ps.x_i8_scales, batch, hidden,
+                    if batch <= 8
+                        && let (
+                            GpuLinear::Q8G32 { qs: qq, scales: qs, m: mq, k },
+                            GpuLinear::Q8G32 { qs: kq, scales: ks, m: mk, .. },
+                            GpuLinear::Q8G32 { qs: vq, scales: vs, m: mv, .. },
+                        ) = (&w.q_proj, &w.k_proj, &w.v_proj)
+                    {
+                        self.ops.full_qkv_proj_batch_q8g32_f32(
+                            &self.stream,
+                            qq, qs, kq, ks, vq, vs,
+                            &ps.block_in,
+                            &ps.full_q_and_gate, &ps.full_k, &ps.full_v,
+                            batch, *mq, *mk, *mv, *k,
                         )?;
+                        self.ops.split_q_gate_f32(
+                            &self.stream, &ps.full_q_and_gate, &ps.full_q, &ps.full_gate, batch * nqh, hd,
+                        )?;
+                    } else {
+                        if batch >= 64 {
+                            self.ops.quantize_f32_to_i8_per_row(
+                                &self.stream, &ps.block_in, &ps.x_i8_scratch, &ps.x_i8_scales, batch, hidden,
+                            )?;
+                        }
+                        self.matvec_prefill_prequant_i8(&w.q_proj, &ps.block_in, &ps.full_q_and_gate, batch)?;
+                        self.ops.split_q_gate_f32(
+                            &self.stream, &ps.full_q_and_gate, &ps.full_q, &ps.full_gate, batch * nqh, hd,
+                        )?;
+                        self.matvec_prefill_prequant_i8(&w.k_proj, &ps.block_in, &ps.full_k, batch)?;
+                        self.matvec_prefill_prequant_i8(&w.v_proj, &ps.block_in, &ps.full_v, batch)?;
                     }
-                    self.matvec_prefill_prequant_i8(&w.q_proj, &ps.block_in, &ps.full_q_and_gate, batch)?;
-                    self.ops.split_q_gate_f32(
-                        &self.stream, &ps.full_q_and_gate, &ps.full_q, &ps.full_gate, batch * nqh, hd,
-                    )?;
-                    self.matvec_prefill_prequant_i8(&w.k_proj, &ps.block_in, &ps.full_k, batch)?;
-                    self.matvec_prefill_prequant_i8(&w.v_proj, &ps.block_in, &ps.full_v, batch)?;
                     if let Some(t) = t0 {
                         t_full_proj += sync_t(&self.stream)?.duration_since(t).as_secs_f64() * 1000.0;
                     }

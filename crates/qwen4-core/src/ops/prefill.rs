@@ -2175,6 +2175,7 @@ impl Qwen4Kernels {
         batch: u32,
         top_k: u32,
     ) -> Result<()> {
+        assert!(batch <= 3 && batch * top_k <= 32, "moe_dedup_small_batch supports B<=3, B*top_k<=32");
         let mut ip = topk_idx.as_ptr();
         let mut wp = topk_w.as_ptr();
         let mut ep = dedup_exp.as_ptr();
@@ -2216,6 +2217,7 @@ impl Qwen4Kernels {
         inter_dim: u32,
         hidden: u32,
     ) -> Result<()> {
+        assert!(batch <= 3 && batch * top_k <= 32, "moe_dedup_gate_up_swiglu_q8g32 supports B<=3, B*top_k<=32");
         let mut qp = w_qs.as_ptr();
         let mut sp = w_scales.as_ptr();
         let mut xp = x.as_ptr();
@@ -2268,6 +2270,7 @@ impl Qwen4Kernels {
         hidden: u32,
         inter_dim: u32,
     ) -> Result<()> {
+        assert!(batch <= 3 && batch * top_k <= 32, "moe_dedup_down_accum_q8g32 supports B<=3, B*top_k<=32");
         let mut qp = w_qs.as_ptr();
         let mut sp = w_scales.as_ptr();
         let mut hp = h.as_ptr();

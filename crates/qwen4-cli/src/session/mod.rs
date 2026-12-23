@@ -23,7 +23,7 @@ pub use checkpoint::CheckpointPool;
 
 pub const DEFAULT_MAX_IMAGE_PIXELS: usize = 512 * 512;
 const DEFAULT_MAX_CHECKPOINTS: usize = 16;
-const DEFAULT_MAX_CHECKPOINT_BYTES: usize = 2 * 1024 * 1024 * 1024; // 2 GB（128 GB UMA 中占比 <2%）
+const DEFAULT_MAX_CHECKPOINT_BYTES: usize = 4 * 1024 * 1024 * 1024; // 4 GB（128 GB UMA 中占比 ~3%，容纳多个 80K 长会话不互相驱逐）
 const MAX_ASSISTANT_TOKEN_CACHE: usize = 64;
 const MAX_VISION_ENCODE_CACHE: usize = 8;
 
@@ -934,6 +934,9 @@ impl ChatSession {
 
         // 较大多模态 Prefill 后顺手留一份解码前快照，避免工具调用重试/切换时重复全量计算
         if new_prefill >= 256 && total > 1 {
+            if let Some(PrefillStep::Text { rope_pos, .. }) = steps.last() {
+                self.model.rope_pos_delta = *rope_pos - (self.model.seq_pos as i32);
+            }
             self.cached_tokens.clear();
             self.cached_mm_keys = step_keys[..total - 1].to_vec();
             self.snapshot_live_state_if_worthwhile();
