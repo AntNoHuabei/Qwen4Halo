@@ -10,7 +10,8 @@ mod checkpoint;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use qwen4_core::{Qwen4Tokenizer, Sampler, SamplerConfig};
@@ -62,6 +63,11 @@ pub struct GenerationParams {
     pub max_tokens: usize,
     pub temperature: f32,
     pub top_p: f32,
+    pub top_k: usize,
+    pub presence_penalty: f32,
+    pub frequency_penalty: f32,
+    pub repetition_penalty: f32,
+    pub seed: Option<u64>,
     pub enable_thinking: bool,
     /// 思考 token 上限（如 `low=256`、`medium=1024`）；达上限自动注入 `</think>` 收敛答案。
     pub thinking_budget: Option<usize>,
@@ -76,7 +82,12 @@ impl Default for GenerationParams {
         Self {
             max_tokens: 16384,
             temperature: 0.0,
-            top_p: 0.9,
+            top_p: 0.95,
+            top_k: 20,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            repetition_penalty: 1.0,
+            seed: None,
             enable_thinking: false,
             thinking_budget: None,
             use_mtp: true,
@@ -84,6 +95,16 @@ impl Default for GenerationParams {
             stop: Vec::new(),
         }
     }
+}
+
+fn next_sampling_seed() -> u64 {
+    static SEED_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEED_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x517C_C1B7_2722_0A95);
+    nanos ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -307,12 +328,21 @@ impl ChatSession {
 
         // 2. Decode 阶段
         let mut sampler = Sampler::new(if params.temperature <= 0.0 {
-            SamplerConfig::greedy()
+            SamplerConfig {
+                presence_penalty: params.presence_penalty,
+                frequency_penalty: params.frequency_penalty,
+                repetition_penalty: params.repetition_penalty,
+                ..SamplerConfig::greedy()
+            }
         } else {
             SamplerConfig {
                 temperature: params.temperature,
+                top_k: params.top_k,
                 top_p: params.top_p,
-                ..SamplerConfig::default()
+                repetition_penalty: params.repetition_penalty,
+                presence_penalty: params.presence_penalty,
+                frequency_penalty: params.frequency_penalty,
+                seed: params.seed.unwrap_or_else(next_sampling_seed),
             }
         });
         let available_ctx = max_seq.saturating_sub(self.model.seq_pos + 2);
@@ -325,10 +355,15 @@ impl ChatSession {
             (None, None) => sampler.sample(&mut logits, &[]),
         };
 
+        let has_penalties = params.presence_penalty.abs() > 1e-6
+            || params.frequency_penalty.abs() > 1e-6
+            || (params.repetition_penalty > 0.0 && (params.repetition_penalty - 1.0).abs() > 1e-6);
+        let pure_greedy = params.temperature <= 0.0 && !has_penalties;
+
         let mut emitter = DecodeEmitter::new(&self.tokenizer, params, max_gen, on_chunk);
         let t_decode = Instant::now();
         let (mtp_hits, mtp_total, mtp_k1_steps, mtp_k2_steps) =
-            if use_mtp_spec && params.temperature <= 0.0 {
+            if use_mtp_spec && pure_greedy {
                 decode_mtp_adaptive(
                     &mut self.model,
                     &mut self.cached_tokens,
@@ -355,7 +390,7 @@ impl ChatSession {
                     &mut self.cached_tokens,
                     first_tok,
                     max_gen,
-                    params.temperature,
+                    if pure_greedy { 0.0 } else { params.temperature.max(1e-6) },
                     &mut sampler,
                     &mut emitter,
                 )?;

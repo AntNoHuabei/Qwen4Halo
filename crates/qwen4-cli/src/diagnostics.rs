@@ -63,6 +63,7 @@ pub fn cmd_eval(q4halo: &PathBuf, model_dir: &PathBuf, needle_ctx: usize) -> Res
         use_mtp: true,
         mtp_steps: 2,
         stop: Vec::new(),
+        ..GenerationParams::default()
     };
     let (reply, stats) = session.generate_messages(&msgs, &params, |_| Ok(true))?;
     let passed = reply.contains(passkey);

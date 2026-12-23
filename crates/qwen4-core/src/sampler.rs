@@ -1,20 +1,27 @@
-/// Token sampler supporting Greedy, Temperature, Top-K, Top-P (nucleus), and Repetition Penalty.
+use std::collections::HashMap;
+
+/// Token sampler supporting Greedy, Temperature, Top-K, Top-P (nucleus),
+/// Repetition Penalty, Presence Penalty, and Frequency Penalty.
 #[derive(Debug, Clone)]
 pub struct SamplerConfig {
     pub temperature: f32,
     pub top_k: usize,
     pub top_p: f32,
     pub repetition_penalty: f32,
+    pub presence_penalty: f32,
+    pub frequency_penalty: f32,
     pub seed: u64,
 }
 
 impl Default for SamplerConfig {
     fn default() -> Self {
         Self {
-            temperature: 0.7,
-            top_k: 40,
-            top_p: 0.9,
+            temperature: 1.0,
+            top_k: 20,
+            top_p: 0.95,
             repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
             seed: 42,
         }
     }
@@ -27,6 +34,8 @@ impl SamplerConfig {
             top_k: 1,
             top_p: 1.0,
             repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
             seed: 0,
         }
     }
@@ -58,7 +67,43 @@ impl Sampler {
         (v as f32) / ((1u32 << 24) as f32)
     }
 
-    /// 计算经过 NaN 清洗、repetition penalty、temperature、top-k 与 top-p 截断后的稀疏概率分布。
+    #[inline]
+    fn has_penalties(&self) -> bool {
+        (self.cfg.repetition_penalty > 0.0 && (self.cfg.repetition_penalty - 1.0).abs() > 1e-6)
+            || self.cfg.presence_penalty.abs() > 1e-6
+            || self.cfg.frequency_penalty.abs() > 1e-6
+    }
+
+    fn build_token_counts(recent_tokens: &[u32]) -> HashMap<u32, u32> {
+        let mut counts = HashMap::with_capacity(recent_tokens.len().min(4096));
+        for &tok in recent_tokens {
+            *counts.entry(tok).or_insert(0) += 1;
+        }
+        counts
+    }
+
+    #[inline]
+    fn apply_penalties_to_logit(&self, mut v: f32, count: u32) -> f32 {
+        if count == 0 || !v.is_finite() {
+            return v;
+        }
+        if self.cfg.repetition_penalty > 0.0 && (self.cfg.repetition_penalty - 1.0).abs() > 1e-6 {
+            if v > 0.0 {
+                v /= self.cfg.repetition_penalty;
+            } else {
+                v *= self.cfg.repetition_penalty;
+            }
+        }
+        if self.cfg.presence_penalty.abs() > 1e-6 {
+            v -= self.cfg.presence_penalty;
+        }
+        if self.cfg.frequency_penalty.abs() > 1e-6 {
+            v -= self.cfg.frequency_penalty * (count as f32);
+        }
+        v
+    }
+
+    /// 计算经过 NaN 清洗、repetition/presence/frequency penalty、temperature、top-k 与 top-p 截断后的稀疏概率分布。
     pub fn distribution(&self, logits: &mut [f32], recent_tokens: &[u32]) -> Vec<(u32, f32)> {
         assert!(!logits.is_empty(), "logits must not be empty");
 
@@ -69,18 +114,11 @@ impl Sampler {
             }
         }
 
-        // Repetition penalty (only valid for positive penalty != 1.0)
-        if self.cfg.repetition_penalty > 0.0 && (self.cfg.repetition_penalty - 1.0).abs() > 1e-6 {
-            let p = self.cfg.repetition_penalty;
-            for &tok in recent_tokens {
-                if let Some(slot) = logits.get_mut(tok as usize)
-                    && slot.is_finite()
-                {
-                    if *slot > 0.0 {
-                        *slot /= p;
-                    } else {
-                        *slot *= p;
-                    }
+        if self.has_penalties() && !recent_tokens.is_empty() {
+            let counts = Self::build_token_counts(recent_tokens);
+            for (tok, count) in counts {
+                if let Some(slot) = logits.get_mut(tok as usize) {
+                    *slot = self.apply_penalties_to_logit(*slot, count);
                 }
             }
         }
@@ -154,9 +192,11 @@ impl Sampler {
         recent_tokens: &[u32],
     ) -> Vec<(u32, f32)> {
         assert!(!candidates.is_empty(), "candidates must not be empty");
-        let apply_rep =
-            self.cfg.repetition_penalty > 0.0 && (self.cfg.repetition_penalty - 1.0).abs() > 1e-6;
-        let rep = self.cfg.repetition_penalty;
+        let counts = if self.has_penalties() && !recent_tokens.is_empty() {
+            Some(Self::build_token_counts(recent_tokens))
+        } else {
+            None
+        };
 
         let mut cands: Vec<(u32, f32)> = candidates
             .iter()
@@ -164,12 +204,10 @@ impl Sampler {
                 if !v.is_finite() {
                     return None;
                 }
-                if apply_rep && recent_tokens.contains(&id) {
-                    if v > 0.0 {
-                        v /= rep;
-                    } else {
-                        v *= rep;
-                    }
+                if let Some(ref map) = counts
+                    && let Some(&c) = map.get(&id)
+                {
+                    v = self.apply_penalties_to_logit(v, c);
                 }
                 Some((id, v))
             })
@@ -340,6 +378,8 @@ mod tests {
             top_k: 3,
             top_p: 0.85,
             repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
             seed: 12345,
         };
         let mut s1 = Sampler::new(cfg.clone());
@@ -347,6 +387,25 @@ mod tests {
         let mut l1 = vec![0.1, 1.5, 2.0, 1.8, -0.5];
         let mut l2 = l1.clone();
         assert_eq!(s1.sample(&mut l1, &[]), s2.sample(&mut l2, &[]));
+
+        // Presence & frequency penalty work on both full logits and GPU top-k candidates
+        let mut pres = Sampler::new(SamplerConfig {
+            temperature: 0.0,
+            presence_penalty: 2.0,
+            ..SamplerConfig::greedy()
+        });
+        let cands = vec![(0, 1.0), (1, 2.5), (3, 4.2)];
+        // Token 3: 4.2 - 2.0 = 2.2 < 2.5 -> token 1 wins
+        assert_eq!(pres.sample_from_candidates(&cands, &[3, 3, 3]), 1);
+
+        let mut freq = Sampler::new(SamplerConfig {
+            temperature: 0.0,
+            frequency_penalty: 1.0,
+            ..SamplerConfig::greedy()
+        });
+        // Token 3 seen twice: 4.2 - 2.0 = 2.2 < 2.5 -> token 1 wins; seen once: 3.2 > 2.5 -> token 3 wins
+        assert_eq!(freq.sample_from_candidates(&cands, &[3]), 3);
+        assert_eq!(freq.sample_from_candidates(&cands, &[3, 3]), 1);
 
         // NaN logits must not poison greedy or nucleus sampling
         let mut nan_logits = vec![f32::NAN, -2.0, 3.5, f32::NAN];

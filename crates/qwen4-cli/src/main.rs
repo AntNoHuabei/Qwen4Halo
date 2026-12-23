@@ -289,12 +289,13 @@ fn main() -> Result<()> {
                 let params = GenerationParams {
                     max_tokens,
                     temperature,
-                    top_p: 0.9,
+                    top_p: 0.95,
                     enable_thinking: false,
                     thinking_budget: None,
                     use_mtp: mtp,
                     mtp_steps,
                     stop: Vec::new(),
+                    ..GenerationParams::default()
                 };
                 print!("\nAssistant: ");
                 io::stdout().flush()?;
@@ -637,12 +638,13 @@ fn main() -> Result<()> {
             let params = GenerationParams {
                 max_tokens,
                 temperature,
-                top_p: 0.9,
+                top_p: 0.95,
                 enable_thinking: thinking,
                 thinking_budget: None,
                 use_mtp: !no_mtp,
                 mtp_steps,
                 stop: Vec::new(),
+                ..GenerationParams::default()
             };
 
             let stdin = io::stdin();

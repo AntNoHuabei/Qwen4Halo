@@ -45,6 +45,7 @@ fn unix_timestamp() -> u64 {
 fn format_request_log(
     tag: &str,
     stats: &GenerationStats,
+    params: &GenerationParams,
     finish_reason: &str,
     tool_calls: usize,
 ) -> String {
@@ -71,7 +72,9 @@ fn format_request_log(
         String::new()
     };
     format!(
-        "[{tag}] prompt={} (cached={}{ckpt_note}) prefill={:.0}ms ({:.0} tok/s) | completion={} finish={finish_reason}{tool_note} decode={:.2} tok/s{mtp_note}",
+        "[{tag}] temp={:.2} think={} prompt={} (cached={}{ckpt_note}) prefill={:.0}ms ({:.0} tok/s) | completion={} finish={finish_reason}{tool_note} decode={:.2} tok/s{mtp_note}",
+        params.temperature,
+        if params.enable_thinking { "on" } else { "off" },
         stats.prompt_tokens,
         stats.cached_prefix_tokens,
         stats.prefill_s * 1e3,
@@ -230,13 +233,27 @@ fn handle_chat_completions(
         Some(StopParam::Multiple(v)) => v,
         None => Vec::new(),
     };
+    // 遵循 Qwen4-35B-A3B 官方 generation_config / README 推荐采样默认值，
+    // 防止客户端省略 temperature 时误落入纯 Greedy (0.0) 触发思考死循环：
+    // - Thinking Mode    : temperature=1.0, top_p=0.95, top_k=20, presence_penalty=0.0
+    // - Non-thinking Mode: temperature=0.7, top_p=0.80, top_k=20, presence_penalty=1.5
+    let (default_temp, default_top_p, default_presence) = if enable_thinking {
+        (1.0f32, 0.95f32, 0.0f32)
+    } else {
+        (0.7f32, 0.80f32, 1.5f32)
+    };
     let params = GenerationParams {
         max_tokens: parsed
             .max_completion_tokens
             .or(parsed.max_tokens)
             .unwrap_or(16384),
-        temperature: parsed.temperature.unwrap_or(0.0),
-        top_p: parsed.top_p.unwrap_or(0.9),
+        temperature: parsed.temperature.unwrap_or(default_temp),
+        top_p: parsed.top_p.unwrap_or(default_top_p),
+        top_k: parsed.top_k.unwrap_or(20),
+        presence_penalty: parsed.presence_penalty.unwrap_or(default_presence),
+        frequency_penalty: parsed.frequency_penalty.unwrap_or(0.0),
+        repetition_penalty: parsed.repetition_penalty.unwrap_or(1.0),
+        seed: parsed.seed,
         enable_thinking,
         thinking_budget,
         use_mtp: cfg.mtp,
@@ -399,6 +416,7 @@ fn handle_chat_completions(
             format_request_log(
                 "POST /v1/chat/completions stream",
                 &stats,
+                &params,
                 final_reason,
                 parser.tool_call_index
             )
@@ -428,6 +446,7 @@ fn handle_chat_completions(
         format_request_log(
             "POST /v1/chat/completions",
             &stats,
+            &params,
             finish_reason,
             tool_calls.len()
         )
