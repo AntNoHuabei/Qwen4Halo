@@ -756,6 +756,25 @@ impl Qwen4Kernels {
         unsafe { self.fn_argmax3.launch([3, 1, 1], [256, 1, 1], 0, stream, &mut params) }
     }
 
+    pub fn argmax_batch_f32(
+        &self,
+        stream: &HipStream,
+        logits: &DeviceBuffer,
+        out_idx: &DeviceBuffer,
+        rows: u32,
+        n: u32,
+    ) -> Result<()> {
+        let mut lp = logits.as_ptr();
+        let mut op = out_idx.as_ptr();
+        let mut len = n;
+        let mut params = [
+            &mut lp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut len as *mut _ as *mut c_void,
+        ];
+        unsafe { self.fn_argmax3.launch([rows, 1, 1], [256, 1, 1], 0, stream, &mut params) }
+    }
+
     /// 1-pass GPU Top-K 候选预筛：将 `logits[batch_rows, n]` 压缩为每行 512 对 `(idx, val)`（4 KB），
     /// 彻底省去 `temperature > 0` 采样时 1~3 MB 显存拷回与 248K CPU 排序开销。
     pub fn topk_candidates_f32(

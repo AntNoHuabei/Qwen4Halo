@@ -183,7 +183,11 @@ impl Qwen4Kernels {
                 &mut kk as *mut _ as *mut c_void,
             ];
             return unsafe {
-                self.fn_gemv3_q8g32.launch([m.div_ceil(8), 1, 1], [256, 1, 1], 0, stream, &mut params)
+                if k >= 4096 && m <= 1024 {
+                    self.fn_gemv3_q8g32_splitk4.launch([m.div_ceil(2), 1, 1], [256, 1, 1], 0, stream, &mut params)
+                } else {
+                    self.fn_gemv3_q8g32.launch([m.div_ceil(8), 1, 1], [256, 1, 1], 0, stream, &mut params)
+                }
             };
         }
         // `gemm_q8g32_batch_f32` allocates `float acc[PREFILL_MAX_B=8]` on device stack;
@@ -1743,7 +1747,7 @@ impl Qwen4Kernels {
             ];
             return unsafe {
                 self.fn_hc_down_inject3_q8.launch(
-                    [(m_down + m_inj).div_ceil(4), 1, 1],
+                    [m_down + m_inj, 1, 1],
                     [128, 1, 1],
                     0,
                     stream,
@@ -2071,7 +2075,7 @@ impl Qwen4Kernels {
             ];
             return unsafe {
                 self.fn_shared_gate_up_swiglu3_q8.launch(
-                    [inter_dim.div_ceil(8), 1, 1],
+                    [inter_dim.div_ceil(4), 1, 1],
                     [256, 1, 1],
                     0,
                     stream,
@@ -2244,8 +2248,8 @@ impl Qwen4Kernels {
         ];
         unsafe {
             self.fn_moe_dedup_gate_up_swiglu_q8.launch(
-                [inter_dim.div_ceil(4), batch * top_k, 1],
-                [128, 1, 1],
+                [inter_dim.div_ceil(8), batch * top_k, 1],
+                [256, 1, 1],
                 0,
                 stream,
                 &mut params,
@@ -2301,6 +2305,157 @@ impl Qwen4Kernels {
         ];
         unsafe {
             self.fn_moe_dedup_down_accum_q8.launch(
+                [hidden.div_ceil(8), 1, 1],
+                [256, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_dedup_b6_small_batch(
+        &self,
+        stream: &HipStream,
+        topk_idx: &DeviceBuffer,
+        topk_w: &DeviceBuffer,
+        dedup_exp: &DeviceBuffer,
+        dedup_mask: &DeviceBuffer,
+        dedup_slots: &DeviceBuffer,
+        dedup_w: &DeviceBuffer,
+        dedup_count: &DeviceBuffer,
+        batch: u32,
+        top_k: u32,
+    ) -> Result<()> {
+        assert!(batch <= 6 && batch * top_k <= 48, "moe_dedup_b6_small_batch supports B<=6, B*top_k<=48");
+        let mut ip = topk_idx.as_ptr();
+        let mut wp = topk_w.as_ptr();
+        let mut ep = dedup_exp.as_ptr();
+        let mut mp = dedup_mask.as_ptr();
+        let mut slp = dedup_slots.as_ptr();
+        let mut dwp = dedup_w.as_ptr();
+        let mut cp = dedup_count.as_ptr();
+        let mut bb = batch;
+        let mut tk = top_k;
+        let mut params = [
+            &mut ip as *mut _ as *mut c_void,
+            &mut wp as *mut _ as *mut c_void,
+            &mut ep as *mut _ as *mut c_void,
+            &mut mp as *mut _ as *mut c_void,
+            &mut slp as *mut _ as *mut c_void,
+            &mut dwp as *mut _ as *mut c_void,
+            &mut cp as *mut _ as *mut c_void,
+            &mut bb as *mut _ as *mut c_void,
+            &mut tk as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_moe_dedup_b6_small_batch.launch([1, 1, 1], [32, 1, 1], 0, stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_dedup_b6_gate_up_swiglu_q8g32(
+        &self,
+        stream: &HipStream,
+        w_qs: &DeviceBuffer,
+        w_scales: &DeviceBuffer,
+        x: &DeviceBuffer,
+        dedup_exp: &DeviceBuffer,
+        dedup_mask: &DeviceBuffer,
+        dedup_slots: &DeviceBuffer,
+        dedup_count: &DeviceBuffer,
+        out_h: &DeviceBuffer,
+        batch: u32,
+        top_k: u32,
+        inter_dim: u32,
+        hidden: u32,
+    ) -> Result<()> {
+        assert!(batch <= 6 && batch * top_k <= 48, "moe_dedup_b6_gate_up_swiglu_q8g32 supports B<=6");
+        let mut qp = w_qs.as_ptr();
+        let mut sp = w_scales.as_ptr();
+        let mut xp = x.as_ptr();
+        let mut ep = dedup_exp.as_ptr();
+        let mut mp = dedup_mask.as_ptr();
+        let mut slp = dedup_slots.as_ptr();
+        let mut cp = dedup_count.as_ptr();
+        let mut op = out_h.as_ptr();
+        let mut tk = top_k;
+        let mut id = inter_dim;
+        let mut hd = hidden;
+        let mut params = [
+            &mut qp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut ep as *mut _ as *mut c_void,
+            &mut mp as *mut _ as *mut c_void,
+            &mut slp as *mut _ as *mut c_void,
+            &mut cp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut tk as *mut _ as *mut c_void,
+            &mut id as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_moe_dedup_b6_gate_up_swiglu_q8.launch(
+                [inter_dim.div_ceil(8), batch * top_k, 1],
+                [256, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_dedup_b6_down_accum_q8g32(
+        &self,
+        stream: &HipStream,
+        w_qs: &DeviceBuffer,
+        w_scales: &DeviceBuffer,
+        h: &DeviceBuffer,
+        dedup_exp: &DeviceBuffer,
+        dedup_mask: &DeviceBuffer,
+        dedup_slots: &DeviceBuffer,
+        dedup_w: &DeviceBuffer,
+        dedup_count: &DeviceBuffer,
+        out_y: &DeviceBuffer,
+        batch: u32,
+        top_k: u32,
+        hidden: u32,
+        inter_dim: u32,
+    ) -> Result<()> {
+        assert!(batch <= 6 && batch * top_k <= 48, "moe_dedup_b6_down_accum_q8g32 supports B<=6");
+        let mut qp = w_qs.as_ptr();
+        let mut sp = w_scales.as_ptr();
+        let mut hp = h.as_ptr();
+        let mut ep = dedup_exp.as_ptr();
+        let mut mp = dedup_mask.as_ptr();
+        let mut slp = dedup_slots.as_ptr();
+        let mut dwp = dedup_w.as_ptr();
+        let mut cp = dedup_count.as_ptr();
+        let mut op = out_y.as_ptr();
+        let mut bb = batch;
+        let mut tk = top_k;
+        let mut hd = hidden;
+        let mut id = inter_dim;
+        let mut params = [
+            &mut qp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut hp as *mut _ as *mut c_void,
+            &mut ep as *mut _ as *mut c_void,
+            &mut mp as *mut _ as *mut c_void,
+            &mut slp as *mut _ as *mut c_void,
+            &mut dwp as *mut _ as *mut c_void,
+            &mut cp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut bb as *mut _ as *mut c_void,
+            &mut tk as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+            &mut id as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_moe_dedup_b6_down_accum_q8.launch(
                 [hidden.div_ceil(8), 1, 1],
                 [256, 1, 1],
                 0,

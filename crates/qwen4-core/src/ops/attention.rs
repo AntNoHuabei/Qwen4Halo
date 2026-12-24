@@ -443,51 +443,67 @@ impl Qwen4Kernels {
         assert!(num_kv_heads > 0 && num_q_heads.is_multiple_of(num_kv_heads));
         assert!(num_q_heads / num_kv_heads <= 8);
         assert!(num_splits > 0 && num_splits <= 128);
-        assert!((1..=3).contains(&batch_tokens), "batch_tokens must be 1, 2, or 3");
+        assert!(
+            matches!(batch_tokens, 1 | 2 | 3 | 6),
+            "batch_tokens must be 1, 2, 3, or 6"
+        );
         if num_q_heads == 0 {
             return Ok(());
         }
-        let mut qp = q.as_ptr();
+        let chunks = if batch_tokens == 6 { 2usize } else { 1usize };
+        let chunk_b = if batch_tokens == 6 { 3usize } else { batch_tokens as usize };
+        let q_stride_bytes = chunk_b * (num_q_heads as usize) * 256 * 4;
+        let po_stride_bytes = chunk_b * (num_q_heads as usize) * (num_splits as usize) * 256 * 4;
+        let pml_stride_bytes = chunk_b * (num_q_heads as usize) * (num_splits as usize) * 4;
+
         let mut kp = k_cache.as_ptr();
         let mut vp = v_cache.as_ptr();
-        let mut pop = partial_o.as_ptr();
-        let mut pmp = partial_m.as_ptr();
-        let mut plp = partial_l.as_ptr();
-        let mut pp: *mut c_void = pos_dev.map_or(std::ptr::null_mut(), |b| b.as_ptr());
-        let mut fsl = fixed_seq_len;
         let mut nqh = num_q_heads;
         let mut nkvh = num_kv_heads;
         let mut ns = num_splits;
         let mut sc = attn_scale;
-        let mut params1 = [
-            &mut qp as *mut _ as *mut c_void,
-            &mut kp as *mut _ as *mut c_void,
-            &mut vp as *mut _ as *mut c_void,
-            &mut pop as *mut _ as *mut c_void,
-            &mut pmp as *mut _ as *mut c_void,
-            &mut plp as *mut _ as *mut c_void,
-            &mut pp as *mut _ as *mut c_void,
-            &mut fsl as *mut _ as *mut c_void,
-            &mut nqh as *mut _ as *mut c_void,
-            &mut nkvh as *mut _ as *mut c_void,
-            &mut ns as *mut _ as *mut c_void,
-            &mut sc as *mut _ as *mut c_void,
-        ];
-        let fn_stage1 = match batch_tokens {
+        let fn_stage1 = match chunk_b {
             1 => &self.fn_gqa_flash_decode_splitkv_b1,
             2 => &self.fn_gqa_flash_decode_splitkv_b2,
             _ => &self.fn_gqa_flash_decode_splitkv_b3,
         };
-        unsafe {
-            fn_stage1.launch(
-                [num_kv_heads, num_splits, 1],
-                [256, 1, 1],
-                0,
-                stream,
-                &mut params1,
-            )?;
+        for c in 0..chunks {
+            let mut qp = unsafe { (q.as_ptr() as *const u8).add(c * q_stride_bytes) as *mut c_void };
+            let mut pop = unsafe { (partial_o.as_ptr() as *mut u8).add(c * po_stride_bytes) as *mut c_void };
+            let mut pmp = unsafe { (partial_m.as_ptr() as *mut u8).add(c * pml_stride_bytes) as *mut c_void };
+            let mut plp = unsafe { (partial_l.as_ptr() as *mut u8).add(c * pml_stride_bytes) as *mut c_void };
+            let mut pp: *mut c_void = pos_dev.map_or(std::ptr::null_mut(), |b| unsafe {
+                (b.as_ptr() as *const u8).add(c * chunk_b * 4) as *mut c_void
+            });
+            let mut fsl = fixed_seq_len + (c * chunk_b) as u32;
+            let mut params1 = [
+                &mut qp as *mut _ as *mut c_void,
+                &mut kp as *mut _ as *mut c_void,
+                &mut vp as *mut _ as *mut c_void,
+                &mut pop as *mut _ as *mut c_void,
+                &mut pmp as *mut _ as *mut c_void,
+                &mut plp as *mut _ as *mut c_void,
+                &mut pp as *mut _ as *mut c_void,
+                &mut fsl as *mut _ as *mut c_void,
+                &mut nqh as *mut _ as *mut c_void,
+                &mut nkvh as *mut _ as *mut c_void,
+                &mut ns as *mut _ as *mut c_void,
+                &mut sc as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                fn_stage1.launch(
+                    [num_kv_heads, num_splits, 1],
+                    [256, 1, 1],
+                    0,
+                    stream,
+                    &mut params1,
+                )?;
+            }
         }
 
+        let mut pop = partial_o.as_ptr();
+        let mut pmp = partial_m.as_ptr();
+        let mut plp = partial_l.as_ptr();
         let mut op = out.as_ptr();
         let mut apply_wht: u32 = 0;
         let mut params2 = [
@@ -589,41 +605,28 @@ impl Qwen4Kernels {
         assert!(num_kv_heads > 0 && num_q_heads.is_multiple_of(num_kv_heads));
         assert!(num_q_heads / num_kv_heads <= 8);
         assert!(num_splits > 0 && num_splits <= 128);
-        assert!((1..=3).contains(&batch_tokens), "batch_tokens must be 1, 2, or 3");
+        assert!(
+            matches!(batch_tokens, 1 | 2 | 3 | 6),
+            "batch_tokens must be 1, 2, 3, or 6"
+        );
         if num_q_heads == 0 {
             return Ok(());
         }
-        let mut qp = q.as_ptr();
+        let chunks = if batch_tokens == 6 { 2usize } else { 1usize };
+        let chunk_b = if batch_tokens == 6 { 3usize } else { batch_tokens as usize };
+        let q_stride_bytes = chunk_b * (num_q_heads as usize) * 256 * 4;
+        let po_stride_bytes = chunk_b * (num_q_heads as usize) * (num_splits as usize) * 256 * 4;
+        let pml_stride_bytes = chunk_b * (num_q_heads as usize) * (num_splits as usize) * 4;
+
         let mut kd = k_data.as_ptr();
         let mut ks = k_scales.as_ptr();
         let mut vd = v_data.as_ptr();
         let mut vs = v_scales.as_ptr();
-        let mut pop = partial_o.as_ptr();
-        let mut pmp = partial_m.as_ptr();
-        let mut plp = partial_l.as_ptr();
-        let mut pp: *mut c_void = pos_dev.map_or(std::ptr::null_mut(), |b| b.as_ptr());
-        let mut fsl = fixed_seq_len;
         let mut nqh = num_q_heads;
         let mut nkvh = num_kv_heads;
         let mut ns = num_splits;
         let mut sc = attn_scale;
-        let mut params1 = [
-            &mut qp as *mut _ as *mut c_void,
-            &mut kd as *mut _ as *mut c_void,
-            &mut ks as *mut _ as *mut c_void,
-            &mut vd as *mut _ as *mut c_void,
-            &mut vs as *mut _ as *mut c_void,
-            &mut pop as *mut _ as *mut c_void,
-            &mut pmp as *mut _ as *mut c_void,
-            &mut plp as *mut _ as *mut c_void,
-            &mut pp as *mut _ as *mut c_void,
-            &mut fsl as *mut _ as *mut c_void,
-            &mut nqh as *mut _ as *mut c_void,
-            &mut nkvh as *mut _ as *mut c_void,
-            &mut ns as *mut _ as *mut c_void,
-            &mut sc as *mut _ as *mut c_void,
-        ];
-        let fn_stage1 = match (quant_mode, batch_tokens) {
+        let fn_stage1 = match (quant_mode, chunk_b) {
             (crate::KvQuantMode::Q8, 1) => &self.fn_gqa_flash_decode_splitkv_q8_b1,
             (crate::KvQuantMode::Q8, 2) => &self.fn_gqa_flash_decode_splitkv_q8_b2,
             (crate::KvQuantMode::Q8, _) => &self.fn_gqa_flash_decode_splitkv_q8_b3,
@@ -632,16 +635,45 @@ impl Qwen4Kernels {
             (crate::KvQuantMode::Q4Wht, _) => &self.fn_gqa_flash_decode_splitkv_q4wht_b3,
             (crate::KvQuantMode::Bf16, _) => unreachable!("use gqa_flash_decode_f32 for Bf16"),
         };
-        unsafe {
-            fn_stage1.launch(
-                [num_kv_heads, num_splits, 1],
-                [256, 1, 1],
-                0,
-                stream,
-                &mut params1,
-            )?;
+        for c in 0..chunks {
+            let mut qp = unsafe { (q.as_ptr() as *const u8).add(c * q_stride_bytes) as *mut c_void };
+            let mut pop = unsafe { (partial_o.as_ptr() as *mut u8).add(c * po_stride_bytes) as *mut c_void };
+            let mut pmp = unsafe { (partial_m.as_ptr() as *mut u8).add(c * pml_stride_bytes) as *mut c_void };
+            let mut plp = unsafe { (partial_l.as_ptr() as *mut u8).add(c * pml_stride_bytes) as *mut c_void };
+            let mut pp: *mut c_void = pos_dev.map_or(std::ptr::null_mut(), |b| unsafe {
+                (b.as_ptr() as *const u8).add(c * chunk_b * 4) as *mut c_void
+            });
+            let mut fsl = fixed_seq_len + (c * chunk_b) as u32;
+            let mut params1 = [
+                &mut qp as *mut _ as *mut c_void,
+                &mut kd as *mut _ as *mut c_void,
+                &mut ks as *mut _ as *mut c_void,
+                &mut vd as *mut _ as *mut c_void,
+                &mut vs as *mut _ as *mut c_void,
+                &mut pop as *mut _ as *mut c_void,
+                &mut pmp as *mut _ as *mut c_void,
+                &mut plp as *mut _ as *mut c_void,
+                &mut pp as *mut _ as *mut c_void,
+                &mut fsl as *mut _ as *mut c_void,
+                &mut nqh as *mut _ as *mut c_void,
+                &mut nkvh as *mut _ as *mut c_void,
+                &mut ns as *mut _ as *mut c_void,
+                &mut sc as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                fn_stage1.launch(
+                    [num_kv_heads, num_splits, 1],
+                    [256, 1, 1],
+                    0,
+                    stream,
+                    &mut params1,
+                )?;
+            }
         }
 
+        let mut pop = partial_o.as_ptr();
+        let mut pmp = partial_m.as_ptr();
+        let mut plp = partial_l.as_ptr();
         let mut op = out.as_ptr();
         let mut apply_wht: u32 = if quant_mode == crate::KvQuantMode::Q4Wht { 1 } else { 0 };
         let mut params2 = [
@@ -1003,7 +1035,7 @@ impl Qwen4Kernels {
         unsafe {
             self.fn_gated_deltanet_rmsnorm_step.launch(
                 [num_v_heads, 1, 1],
-                [128, 1, 1],
+                [512, 1, 1],
                 0,
                 stream,
                 &mut params,
@@ -1053,7 +1085,7 @@ impl Qwen4Kernels {
         unsafe {
             self.fn_gated_deltanet_rmsnorm_step2_spec.launch(
                 [num_v_heads, 1, 1],
-                [128, 1, 1],
+                [512, 1, 1],
                 0,
                 stream,
                 &mut params,
@@ -1634,7 +1666,7 @@ impl Qwen4Kernels {
         unsafe {
             self.fn_gated_deltanet_rmsnorm_step3_spec.launch(
                 [num_v_heads, 1, 1],
-                [128, 1, 1],
+                [512, 1, 1],
                 0,
                 stream,
                 &mut params,
@@ -1753,6 +1785,294 @@ impl Qwen4Kernels {
         unsafe {
             self.fn_gqa_decode_attn3_posptr
                 .launch([num_q_heads, 3, 1], [blk, 1, 1], 0, stream, &mut params)
+        }
+    }
+
+    pub fn kv_cache_append6_posptr_f32(
+        &self,
+        stream: &HipStream,
+        k_new: &DeviceBuffer,
+        v_new: &DeviceBuffer,
+        k_cache: &DeviceBuffer,
+        v_cache: &DeviceBuffer,
+        pos_dev: &DeviceBuffer,
+        kv_dim: u32,
+    ) -> Result<()> {
+        let mut kcp = k_cache.as_ptr();
+        let mut vcp = v_cache.as_ptr();
+        let mut kd = kv_dim;
+        let stride_bytes = 3 * (kv_dim as usize) * 4;
+        for c in 0..2usize {
+            let mut kp = unsafe { (k_new.as_ptr() as *const u8).add(c * stride_bytes) as *mut c_void };
+            let mut vp = unsafe { (v_new.as_ptr() as *const u8).add(c * stride_bytes) as *mut c_void };
+            let mut pp = unsafe { (pos_dev.as_ptr() as *const u8).add(c * 3 * 4) as *mut c_void };
+            let mut params = [
+                &mut kp as *mut _ as *mut c_void,
+                &mut vp as *mut _ as *mut c_void,
+                &mut kcp as *mut _ as *mut c_void,
+                &mut vcp as *mut _ as *mut c_void,
+                &mut pp as *mut _ as *mut c_void,
+                &mut kd as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                self.fn_kv_append3_posptr
+                    .launch([kv_dim.div_ceil(256), 1, 1], [256, 1, 1], 0, stream, &mut params)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gated_deltanet_rmsnorm_stepn_spec_f32(
+        &self,
+        stream: &HipStream,
+        mixed_qkv: &DeviceBuffer,
+        decay_all: &DeviceBuffer,
+        beta_all: &DeviceBuffer,
+        gate_z: &DeviceBuffer,
+        norm_w: &DeviceBuffer,
+        state_s: &DeviceBuffer,
+        state_backup0: &DeviceBuffer,
+        out_normed: &DeviceBuffer,
+        batch: u32,
+        num_k_heads: u32,
+        num_v_heads: u32,
+        eps: f32,
+    ) -> Result<()> {
+        let mut mp = mixed_qkv.as_ptr();
+        let mut dp = decay_all.as_ptr();
+        let mut bp = beta_all.as_ptr();
+        let mut zp = gate_z.as_ptr();
+        let mut wp = norm_w.as_ptr();
+        let mut sp = state_s.as_ptr();
+        let mut b0p = state_backup0.as_ptr();
+        let mut op = out_normed.as_ptr();
+        let mut bb = batch;
+        let mut nkh = num_k_heads;
+        let mut nvh = num_v_heads;
+        let mut e = eps;
+        let mut params = [
+            &mut mp as *mut _ as *mut c_void,
+            &mut dp as *mut _ as *mut c_void,
+            &mut bp as *mut _ as *mut c_void,
+            &mut zp as *mut _ as *mut c_void,
+            &mut wp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut b0p as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut bb as *mut _ as *mut c_void,
+            &mut nkh as *mut _ as *mut c_void,
+            &mut nvh as *mut _ as *mut c_void,
+            &mut e as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_gated_deltanet_rmsnorm_stepn_spec.launch(
+                [num_v_heads, 1, 1],
+                [512, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gated_deltanet_state_replay_f32(
+        &self,
+        stream: &HipStream,
+        mixed_qkv: &DeviceBuffer,
+        decay_all: &DeviceBuffer,
+        beta_all: &DeviceBuffer,
+        state_backup0: &DeviceBuffer,
+        state_s: &DeviceBuffer,
+        n_steps: u32,
+        num_k_heads: u32,
+        num_v_heads: u32,
+        eps: f32,
+    ) -> Result<()> {
+        let mut mp = mixed_qkv.as_ptr();
+        let mut dp = decay_all.as_ptr();
+        let mut bp = beta_all.as_ptr();
+        let mut b0p = state_backup0.as_ptr();
+        let mut sp = state_s.as_ptr();
+        let mut ns = n_steps;
+        let mut nkh = num_k_heads;
+        let mut nvh = num_v_heads;
+        let mut e = eps;
+        let mut params = [
+            &mut mp as *mut _ as *mut c_void,
+            &mut dp as *mut _ as *mut c_void,
+            &mut bp as *mut _ as *mut c_void,
+            &mut b0p as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut ns as *mut _ as *mut c_void,
+            &mut nkh as *mut _ as *mut c_void,
+            &mut nvh as *mut _ as *mut c_void,
+            &mut e as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_gated_deltanet_state_replay.launch(
+                [num_v_heads, 1, 1],
+                [512, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn causal_conv1d_stepn_spec_f32_bf16w(
+        &self,
+        stream: &HipStream,
+        x_new: &DeviceBuffer,
+        conv_state: &DeviceBuffer,
+        conv_backup0: &DeviceBuffer,
+        weight_bf16: &DeviceBuffer,
+        out: &DeviceBuffer,
+        batch: u32,
+        channels: u32,
+    ) -> Result<()> {
+        let mut xp = x_new.as_ptr();
+        let mut sp = conv_state.as_ptr();
+        let mut b0p = conv_backup0.as_ptr();
+        let mut wp = weight_bf16.as_ptr();
+        let mut op = out.as_ptr();
+        let mut bb = batch;
+        let mut ch = channels;
+        let mut params = [
+            &mut xp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut b0p as *mut _ as *mut c_void,
+            &mut wp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut bb as *mut _ as *mut c_void,
+            &mut ch as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_causal_conv1d_stepn_spec.launch(
+                [channels.div_ceil(256), 1, 1],
+                [256, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    pub fn causal_conv1d_state_replay_f32(
+        &self,
+        stream: &HipStream,
+        x_new: &DeviceBuffer,
+        conv_backup0: &DeviceBuffer,
+        conv_state: &DeviceBuffer,
+        n_steps: u32,
+        channels: u32,
+    ) -> Result<()> {
+        let mut xp = x_new.as_ptr();
+        let mut b0p = conv_backup0.as_ptr();
+        let mut sp = conv_state.as_ptr();
+        let mut ns = n_steps;
+        let mut ch = channels;
+        let mut params = [
+            &mut xp as *mut _ as *mut c_void,
+            &mut b0p as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut ns as *mut _ as *mut c_void,
+            &mut ch as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_causal_conv1d_state_replay.launch(
+                [channels.div_ceil(256), 1, 1],
+                [256, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dilated_conv1d_stepn_spec_f32_bf16w(
+        &self,
+        stream: &HipStream,
+        x_new: &DeviceBuffer,
+        conv_state: &DeviceBuffer,
+        conv_backup0: &DeviceBuffer,
+        weight_bf16: &DeviceBuffer,
+        out: &DeviceBuffer,
+        batch: u32,
+        channels: u32,
+        kernel_dim: u32,
+        dilation: u32,
+    ) -> Result<()> {
+        let mut xp = x_new.as_ptr();
+        let mut sp = conv_state.as_ptr();
+        let mut b0p = conv_backup0.as_ptr();
+        let mut wp = weight_bf16.as_ptr();
+        let mut op = out.as_ptr();
+        let mut bb = batch;
+        let mut ch = channels;
+        let mut kd = kernel_dim;
+        let mut dil = dilation;
+        let mut params = [
+            &mut xp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut b0p as *mut _ as *mut c_void,
+            &mut wp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut bb as *mut _ as *mut c_void,
+            &mut ch as *mut _ as *mut c_void,
+            &mut kd as *mut _ as *mut c_void,
+            &mut dil as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_dilated_conv1d_stepn_spec.launch(
+                [channels.div_ceil(256), 1, 1],
+                [256, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dilated_conv1d_state_replay_f32(
+        &self,
+        stream: &HipStream,
+        x_new: &DeviceBuffer,
+        conv_backup0: &DeviceBuffer,
+        conv_state: &DeviceBuffer,
+        n_steps: u32,
+        channels: u32,
+        kernel_dim: u32,
+        dilation: u32,
+    ) -> Result<()> {
+        let mut xp = x_new.as_ptr();
+        let mut b0p = conv_backup0.as_ptr();
+        let mut sp = conv_state.as_ptr();
+        let mut ns = n_steps;
+        let mut ch = channels;
+        let mut kd = kernel_dim;
+        let mut dil = dilation;
+        let mut params = [
+            &mut xp as *mut _ as *mut c_void,
+            &mut b0p as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut ns as *mut _ as *mut c_void,
+            &mut ch as *mut _ as *mut c_void,
+            &mut kd as *mut _ as *mut c_void,
+            &mut dil as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.fn_dilated_conv1d_state_replay.launch(
+                [channels.div_ceil(256), 1, 1],
+                [256, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
         }
     }
 

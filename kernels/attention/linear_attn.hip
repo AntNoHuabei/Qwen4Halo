@@ -148,9 +148,10 @@ extern "C" __global__ void gated_deltanet_step_f32(
     out_all[(uint64_t)vh * v_dim + j] = out_j;
 }
 
-// High-Occupancy 128-thread (4 waves/block = 128 waves across 20 WGPs) Fused Gated DeltaNet + Sigmoid-Gated RMSNorm!
-// Each thread handles 1 v_dim column j in 0..128 with 100% coalesced 512-byte row loads/stores on `state_s`.
-// Grid: (num_v_heads, 1, 1), Block: (128, 1, 1).
+// Zero-Spill 512-thread (4 i-chunks x 128 j-cols) Fused Gated DeltaNet + Sigmoid-Gated RMSNorm!
+// Each thread holds ONLY 32 floats (`s_reg[32]`, #pragma unroll -> 100% VGPR, ZERO scratch DRAM spill!)
+// and reads/writes `state_s` ONCE with 100% coalesced 512-byte transactions!
+// Grid: (num_v_heads, 1, 1), Block: (512, 1, 1).
 extern "C" __global__ void gated_deltanet_rmsnorm_step_f32(
     const float* __restrict__ mixed_qkv,   // [2*key_dim + val_dim]
     const float* __restrict__ decay_all,   // [num_v_heads]
@@ -164,9 +165,12 @@ extern "C" __global__ void gated_deltanet_rmsnorm_step_f32(
     float eps
 ) {
     uint32_t vh = blockIdx.x;
-    uint32_t j = threadIdx.x; // 0..127
-    uint32_t lane = j & 31u;
-    uint32_t wave = j >> 5;   // 0..3
+    uint32_t tid = threadIdx.x;       // 0..511
+    uint32_t j = tid & 127u;          // 0..127 (v_dim column)
+    uint32_t i_chunk = tid >> 7;      // 0..3   (i_base = i_chunk * 32)
+    uint32_t i_base = i_chunk << 5;
+    uint32_t lane = tid & 31u;
+    uint32_t j_wave = (tid >> 5) & 3u;
     if (vh >= num_v_heads || num_k_heads == 0u) return;
 
     uint32_t kh = vh / (num_v_heads / num_k_heads);
@@ -178,20 +182,24 @@ extern "C" __global__ void gated_deltanet_rmsnorm_step_f32(
     __shared__ float s_k[128];
     __shared__ float s_wave[4];
     __shared__ float s_wave_k[4];
+    __shared__ float s_vp[4][128];
+    __shared__ float s_out[4][128];
 
-    float qv = q_ptr[j];
-    float kv = k_ptr[j];
+    float qv = (i_chunk == 0u) ? q_ptr[j] : 0.0f;
+    float kv = (i_chunk == 0u) ? k_ptr[j] : 0.0f;
     float q_sq = wave_reduce_sum(qv * qv);
     float k_sq = wave_reduce_sum(kv * kv);
-    if (lane == 0u) {
-        s_wave[wave] = q_sq;
-        s_wave_k[wave] = k_sq;
+    if (i_chunk == 0u && lane == 0u) {
+        s_wave[j_wave] = q_sq;
+        s_wave_k[j_wave] = k_sq;
     }
     __syncthreads();
-    float tot_q = s_wave[0] + s_wave[1] + s_wave[2] + s_wave[3];
-    float tot_k = s_wave_k[0] + s_wave_k[1] + s_wave_k[2] + s_wave_k[3];
-    s_q[j] = qv * rsqrtf(tot_q + eps) * rsqrtf(128.0f);
-    s_k[j] = kv * rsqrtf(tot_k + eps);
+    if (i_chunk == 0u) {
+        float tot_q = s_wave[0] + s_wave[1] + s_wave[2] + s_wave[3];
+        float tot_k = s_wave_k[0] + s_wave_k[1] + s_wave_k[2] + s_wave_k[3];
+        s_q[j] = qv * rsqrtf(tot_q + eps) * rsqrtf(128.0f);
+        s_k[j] = kv * rsqrtf(tot_k + eps);
+    }
     __syncthreads();
 
     float decay = decay_all[vh];
@@ -199,32 +207,42 @@ extern "C" __global__ void gated_deltanet_rmsnorm_step_f32(
     float v_val = mixed_qkv[key_dim * 2u + (uint64_t)vh * 128u + j];
     float* s_head = state_s + (uint64_t)vh * 128u * 128u;
 
-    // Single-pass register-cached state_s: reads state_s ONCE instead of twice (eliminates L1 thrash & 50% DRAM traffic!)
-    float s_reg[128];
-    float vp = 0.0f;
-    #pragma unroll 4
-    for (uint32_t i = 0; i < 128u; ++i) {
+    // 32-element fully unrolled register cache (ZERO scratch DRAM spill!)
+    float s_reg[32];
+    float vp_part = 0.0f;
+    #pragma unroll
+    for (uint32_t ii = 0; ii < 32u; ++ii) {
+        uint32_t i = i_base + ii;
         float sd = s_head[i * 128u + j] * decay;
-        s_reg[i] = sd;
-        vp = fmaf(sd, s_k[i], vp);
+        s_reg[ii] = sd;
+        vp_part = fmaf(sd, s_k[i], vp_part);
     }
+    s_vp[i_chunk][j] = vp_part;
+    __syncthreads();
+
+    float vp = (s_vp[0][j] + s_vp[1][j]) + (s_vp[2][j] + s_vp[3][j]);
     float delta = beta * (v_val - vp);
 
-    // Update S from registers and write back ONCE
-    float out_j = 0.0f;
-    #pragma unroll 4
-    for (uint32_t i = 0; i < 128u; ++i) {
-        float s_new = fmaf(s_k[i], delta, s_reg[i]);
+    float out_part = 0.0f;
+    #pragma unroll
+    for (uint32_t ii = 0; ii < 32u; ++ii) {
+        uint32_t i = i_base + ii;
+        float s_new = fmaf(s_k[i], delta, s_reg[ii]);
         s_head[i * 128u + j] = s_new;
-        out_j = fmaf(s_new, s_q[i], out_j);
+        out_part = fmaf(s_new, s_q[i], out_part);
     }
-
-    // Fused 128-dim RMSNorm + BF16 weight + sigmoid(z)
-    float w_sq = wave_reduce_sum(out_j * out_j);
-    if (lane == 0u) s_wave[wave] = w_sq;
+    s_out[i_chunk][j] = out_part;
     __syncthreads();
-    float inv_rms = rsqrtf((s_wave[0] + s_wave[1] + s_wave[2] + s_wave[3]) * (1.0f / 128.0f) + eps);
-    float zv = gate_z[(uint64_t)vh * 128u + j];
-    out_normed[(uint64_t)vh * 128u + j] =
-        out_j * inv_rms * bf16_to_f32(norm_w[j]) / (1.0f + expf(-zv));
+
+    // Fused 128-dim RMSNorm + BF16 weight + sigmoid(z) (executed by i_chunk==0, all threads hit syncthreads)
+    float out_j = (i_chunk == 0u) ? ((s_out[0][j] + s_out[1][j]) + (s_out[2][j] + s_out[3][j])) : 0.0f;
+    float w_sq = wave_reduce_sum(out_j * out_j);
+    if (i_chunk == 0u && lane == 0u) s_wave[j_wave] = w_sq;
+    __syncthreads();
+    if (i_chunk == 0u) {
+        float inv_rms = rsqrtf((s_wave[0] + s_wave[1] + s_wave[2] + s_wave[3]) * (1.0f / 128.0f) + eps);
+        float zv = gate_z[(uint64_t)vh * 128u + j];
+        out_normed[(uint64_t)vh * 128u + j] =
+            out_j * inv_rms * bf16_to_f32(norm_w[j]) / (1.0f + expf(-zv));
+    }
 }

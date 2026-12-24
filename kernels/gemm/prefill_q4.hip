@@ -1070,6 +1070,29 @@ extern "C" __global__ void dilated_conv1d_batch_f32_bf16w(
 // Separate __global__ entry points ensure AMDGPU allocates minimal VGPRs (3 scalar accumulators,
 // zero local-memory scratch spills, maximum wave occupancy on RDNA 3.5 gfx1151)!
 
+// Lean unpack-once 4-nibble-at-a-time Q4_G64 dot for 3 tokens (minimal VGPR pressure!).
+__device__ __forceinline__ void dot3_q4x8_f4x2(
+    uint32_t p,
+    float4 a0, float4 a1,
+    float4 b0, float4 b1,
+    float4 c0, float4 c1,
+    float& s0, float& s1, float& s2
+) {
+    float sa = (a0.x + a0.y) + (a0.z + a0.w) + (a1.x + a1.y) + (a1.z + a1.w);
+    float sb = (b0.x + b0.y) + (b0.z + b0.w) + (b1.x + b1.y) + (b1.z + b1.w);
+    float sc = (c0.x + c0.y) + (c0.z + c0.w) + (c1.x + c1.y) + (c1.z + c1.w);
+    float w0 = (float)(p & 0xFu),         w1 = (float)((p >> 4)  & 0xFu);
+    float w2 = (float)((p >> 8)  & 0xFu), w3 = (float)((p >> 12) & 0xFu);
+    s0 = fmaf(w0, a0.x, fmaf(w1, a0.y, fmaf(w2, a0.z, fmaf(w3, a0.w, fmaf(-8.0f, sa, s0)))));
+    s1 = fmaf(w0, b0.x, fmaf(w1, b0.y, fmaf(w2, b0.z, fmaf(w3, b0.w, fmaf(-8.0f, sb, s1)))));
+    s2 = fmaf(w0, c0.x, fmaf(w1, c0.y, fmaf(w2, c0.z, fmaf(w3, c0.w, fmaf(-8.0f, sc, s2)))));
+    w0 = (float)((p >> 16) & 0xFu); w1 = (float)((p >> 20) & 0xFu);
+    w2 = (float)((p >> 24) & 0xFu); w3 = (float)((p >> 28) & 0xFu);
+    s0 = fmaf(w0, a1.x, fmaf(w1, a1.y, fmaf(w2, a1.z, fmaf(w3, a1.w, s0))));
+    s1 = fmaf(w0, b1.x, fmaf(w1, b1.y, fmaf(w2, b1.z, fmaf(w3, b1.w, s1))));
+    s2 = fmaf(w0, c1.x, fmaf(w1, c1.y, fmaf(w2, c1.z, fmaf(w3, c1.w, s2))));
+}
+
 extern "C" __global__ void gemv3_q4g64_f32(
     const uint8_t* __restrict__ w_qs,
     const float* __restrict__ w_scales,
@@ -1091,18 +1114,23 @@ extern "C" __global__ void gemv3_q4g64_f32(
     const float4* x0 = reinterpret_cast<const float4*>(x);
     const float4* x1 = x0 + k_f4;
     const float4* x2 = x0 + (uint64_t)k_f4 * 2u;
+    bool pow2 = (num_u4 & (num_u4 - 1u)) == 0u;
+    uint32_t k_phase = pow2 ? ((row & 3u) * 32u) : 0u;
 
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
-    for (uint32_t i = lane; i < num_u4; i += 32u) {
+    for (uint32_t step = lane; step < num_u4; step += 32u) {
+        uint32_t i = pow2 ? ((step + k_phase) & (num_u4 - 1u)) : step;
         uint4 wv = w_u4[i];
         float sc = s_row[i >> 1];
         uint32_t o = i * 8u;
-        a0 = fmaf(dot_q4x8_f4x2(wv.x, x0[o], x0[o+1]) + dot_q4x8_f4x2(wv.y, x0[o+2], x0[o+3])
-                + dot_q4x8_f4x2(wv.z, x0[o+4], x0[o+5]) + dot_q4x8_f4x2(wv.w, x0[o+6], x0[o+7]), sc, a0);
-        a1 = fmaf(dot_q4x8_f4x2(wv.x, x1[o], x1[o+1]) + dot_q4x8_f4x2(wv.y, x1[o+2], x1[o+3])
-                + dot_q4x8_f4x2(wv.z, x1[o+4], x1[o+5]) + dot_q4x8_f4x2(wv.w, x1[o+6], x1[o+7]), sc, a1);
-        a2 = fmaf(dot_q4x8_f4x2(wv.x, x2[o], x2[o+1]) + dot_q4x8_f4x2(wv.y, x2[o+2], x2[o+3])
-                + dot_q4x8_f4x2(wv.z, x2[o+4], x2[o+5]) + dot_q4x8_f4x2(wv.w, x2[o+6], x2[o+7]), sc, a2);
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+        dot3_q4x8_f4x2(wv.x, x0[o], x0[o+1], x1[o], x1[o+1], x2[o], x2[o+1], s0, s1, s2);
+        dot3_q4x8_f4x2(wv.y, x0[o+2], x0[o+3], x1[o+2], x1[o+3], x2[o+2], x2[o+3], s0, s1, s2);
+        dot3_q4x8_f4x2(wv.z, x0[o+4], x0[o+5], x1[o+4], x1[o+5], x2[o+4], x2[o+5], s0, s1, s2);
+        dot3_q4x8_f4x2(wv.w, x0[o+6], x0[o+7], x1[o+6], x1[o+7], x2[o+6], x2[o+7], s0, s1, s2);
+        a0 = fmaf(s0, sc, a0);
+        a1 = fmaf(s1, sc, a1);
+        a2 = fmaf(s2, sc, a2);
     }
     a0 = wave_reduce_sum(a0); a1 = wave_reduce_sum(a1); a2 = wave_reduce_sum(a2);
     if (lane == 0u) { y[row] = a0; y[m + row] = a1; y[(uint64_t)m * 2u + row] = a2; }
@@ -2042,7 +2070,38 @@ extern "C" __global__ void moe_dedup_small_batch(
 
 // Weight-Sharing Deduplicated MoE Gate+Up+SwiGLU for Q8_G32 (B=2 or B=3).
 // Reads each unique expert's gate+up weights ONCE across all tokens in the verify batch!
-// Grid: ((inter_dim + 3) / 4, B * top_k, 1), Block: (128, 1, 1).
+// Unpack 4 signed int8 weights ONCE and accumulate dot products for 3 tokens (3x less unpack ALU!).
+__device__ __forceinline__ void dot3_i8x4_f4(
+    uint32_t packed_i8, float4 a, float4 b, float4 c,
+    float& s0, float& s1, float& s2
+) {
+    float w0 = (float)(int8_t)(packed_i8 & 0xFFu);
+    float w1 = (float)(int8_t)((packed_i8 >> 8) & 0xFFu);
+    float w2 = (float)(int8_t)((packed_i8 >> 16) & 0xFFu);
+    float w3 = (float)(int8_t)(packed_i8 >> 24);
+    s0 = fmaf(w0, a.x, fmaf(w1, a.y, fmaf(w2, a.z, fmaf(w3, a.w, s0))));
+    s1 = fmaf(w0, b.x, fmaf(w1, b.y, fmaf(w2, b.z, fmaf(w3, b.w, s1))));
+    s2 = fmaf(w0, c.x, fmaf(w1, c.y, fmaf(w2, c.z, fmaf(w3, c.w, s2))));
+}
+
+__device__ __forceinline__ void dot_mask3_i8x4_f4(
+    uint32_t packed_i8, bool b0, bool b1, bool b2,
+    float4 a, float4 b, float4 c,
+    float& s0, float& s1, float& s2
+) {
+    float w0 = (float)(int8_t)(packed_i8 & 0xFFu);
+    float w1 = (float)(int8_t)((packed_i8 >> 8) & 0xFFu);
+    float w2 = (float)(int8_t)((packed_i8 >> 16) & 0xFFu);
+    float w3 = (float)(int8_t)(packed_i8 >> 24);
+    if (b0) s0 = fmaf(w0, a.x, fmaf(w1, a.y, fmaf(w2, a.z, fmaf(w3, a.w, s0))));
+    if (b1) s1 = fmaf(w0, b.x, fmaf(w1, b.y, fmaf(w2, b.z, fmaf(w3, b.w, s1))));
+    if (b2) s2 = fmaf(w0, c.x, fmaf(w1, c.y, fmaf(w2, c.z, fmaf(w3, c.w, s2))));
+}
+
+// Weight-Sharing Deduplicated MoE Gate+Up+SwiGLU for Q8_G32 (B=2 or B=3).
+// 8 cols/block (256 threads, ZERO __shared__, ZERO __syncthreads()!) + K-phase DRAM channel swizzle
+// + compact valid token pointers (zero conditional x-loads, minimal VGPRs -> peak occupancy!).
+// Grid: ((inter_dim + 7) / 8, B * top_k, 1), Block: (256, 1, 1).
 extern "C" __global__ void moe_dedup_gate_up_swiglu_q8g32(
     const int8_t* __restrict__ w_qs,
     const float* __restrict__ w_scales,
@@ -2060,9 +2119,8 @@ extern "C" __global__ void moe_dedup_gate_up_swiglu_q8g32(
     if (u >= dedup_count[0]) return;
 
     uint32_t lane = threadIdx.x & 31u;
-    uint32_t wave_in_block = threadIdx.x >> 5;
-    uint32_t waves_per_block = blockDim.x >> 5;
-    uint32_t col = blockIdx.x * waves_per_block + wave_in_block;
+    uint32_t wave = threadIdx.x >> 5; // 0..7
+    uint32_t col = blockIdx.x * 8u + wave;
     if (col >= inter_dim) return;
 
     int32_t expert = dedup_exp[u];
@@ -2076,66 +2134,114 @@ extern "C" __global__ void moe_dedup_gate_up_swiglu_q8g32(
     const uint4* wu_u4 = reinterpret_cast<const uint4*>(w_qs + exp_q_off + (uint64_t)(col + inter_dim) * row_q_bytes);
     const float* sg_row = w_scales + exp_s_off + (uint64_t)col * row_s_elems;
     const float* su_row = w_scales + exp_s_off + (uint64_t)(col + inter_dim) * row_s_elems;
-    const float4* x0_f4 = reinterpret_cast<const float4*>(x);
-    const float4* x1_f4 = reinterpret_cast<const float4*>(x + hidden);
-    const float4* x2_f4 = reinterpret_cast<const float4*>(x + (uint64_t)2u * hidden);
     uint32_t num_u4 = hidden >> 4;
+    bool pow2 = (num_u4 & (num_u4 - 1u)) == 0u;
+    uint32_t k_phase = pow2 ? (((col + u) & 3u) * 32u) : 0u;
+
+    // Compact active token list (1..3 valid pointers, ZERO conditional loads inside inner loop!)
+    uint32_t toks[3];
+    uint32_t nt = 0u;
+    if (mask & 1u) toks[nt++] = 0u;
+    if (mask & 2u) toks[nt++] = 1u;
+    if (mask & 4u) toks[nt++] = 2u;
+
+    const float4* xa = reinterpret_cast<const float4*>(x + (uint64_t)toks[0] * hidden);
+    const float4* xb = (nt > 1u) ? reinterpret_cast<const float4*>(x + (uint64_t)toks[1] * hidden) : xa;
+    const float4* xc = (nt > 2u) ? reinterpret_cast<const float4*>(x + (uint64_t)toks[2] * hidden) : xa;
 
     float g0 = 0.0f, u0 = 0.0f;
     float g1 = 0.0f, u1 = 0.0f;
     float g2 = 0.0f, u2 = 0.0f;
-    bool b0 = (mask & 1u) != 0u;
-    bool b1 = (mask & 2u) != 0u;
-    bool b2 = (mask & 4u) != 0u;
 
-    for (uint32_t i = lane; i < num_u4; i += 32u) {
-        uint4 wg = wg_u4[i];
-        uint4 wu = wu_u4[i];
-        float sg = sg_row[i >> 1];
-        float su = su_row[i >> 1];
-        if (b0) {
-            float4 a0 = x0_f4[i * 4u + 0u], a1 = x0_f4[i * 4u + 1u];
-            float4 a2 = x0_f4[i * 4u + 2u], a3 = x0_f4[i * 4u + 3u];
-            g0 = fmaf(dot_i8x4_f4(wg.x, a0) + dot_i8x4_f4(wg.y, a1)
-                    + dot_i8x4_f4(wg.z, a2) + dot_i8x4_f4(wg.w, a3), sg, g0);
-            u0 = fmaf(dot_i8x4_f4(wu.x, a0) + dot_i8x4_f4(wu.y, a1)
-                    + dot_i8x4_f4(wu.z, a2) + dot_i8x4_f4(wu.w, a3), su, u0);
+    if (nt == 1u) {
+        // Loop 1: sequential wg reads (100% LPDDR5X row-buffer hits; x stays in L1 for Loop 2!)
+        for (uint32_t step = lane; step < num_u4; step += 32u) {
+            uint32_t i = pow2 ? ((step + k_phase) & (num_u4 - 1u)) : step;
+            uint4 wg = wg_u4[i];
+            float sg = sg_row[i >> 1];
+            g0 = fmaf(dot_i8x4_f4(wg.x, xa[i*4u+0u]) + dot_i8x4_f4(wg.y, xa[i*4u+1u])
+                    + dot_i8x4_f4(wg.z, xa[i*4u+2u]) + dot_i8x4_f4(wg.w, xa[i*4u+3u]), sg, g0);
         }
-        if (b1) {
-            float4 a0 = x1_f4[i * 4u + 0u], a1 = x1_f4[i * 4u + 1u];
-            float4 a2 = x1_f4[i * 4u + 2u], a3 = x1_f4[i * 4u + 3u];
-            g1 = fmaf(dot_i8x4_f4(wg.x, a0) + dot_i8x4_f4(wg.y, a1)
-                    + dot_i8x4_f4(wg.z, a2) + dot_i8x4_f4(wg.w, a3), sg, g1);
-            u1 = fmaf(dot_i8x4_f4(wu.x, a0) + dot_i8x4_f4(wu.y, a1)
-                    + dot_i8x4_f4(wu.z, a2) + dot_i8x4_f4(wu.w, a3), su, u1);
+        // Loop 2: sequential wu reads (zero 1MB bank conflict with wg!)
+        for (uint32_t step = lane; step < num_u4; step += 32u) {
+            uint32_t i = pow2 ? ((step + k_phase) & (num_u4 - 1u)) : step;
+            uint4 wu = wu_u4[i];
+            float su = su_row[i >> 1];
+            u0 = fmaf(dot_i8x4_f4(wu.x, xa[i*4u+0u]) + dot_i8x4_f4(wu.y, xa[i*4u+1u])
+                    + dot_i8x4_f4(wu.z, xa[i*4u+2u]) + dot_i8x4_f4(wu.w, xa[i*4u+3u]), su, u0);
         }
-        if (b2) {
-            float4 a0 = x2_f4[i * 4u + 0u], a1 = x2_f4[i * 4u + 1u];
-            float4 a2 = x2_f4[i * 4u + 2u], a3 = x2_f4[i * 4u + 3u];
-            g2 = fmaf(dot_i8x4_f4(wg.x, a0) + dot_i8x4_f4(wg.y, a1)
-                    + dot_i8x4_f4(wg.z, a2) + dot_i8x4_f4(wg.w, a3), sg, g2);
-            u2 = fmaf(dot_i8x4_f4(wu.x, a0) + dot_i8x4_f4(wu.y, a1)
-                    + dot_i8x4_f4(wu.z, a2) + dot_i8x4_f4(wu.w, a3), su, u2);
+    } else if (nt == 2u) {
+        float dummy = 0.0f;
+        for (uint32_t step = lane; step < num_u4; step += 32u) {
+            uint32_t i = pow2 ? ((step + k_phase) & (num_u4 - 1u)) : step;
+            uint4 wg = wg_u4[i];
+            float sg = sg_row[i >> 1];
+            float tg0 = 0.0f, tg1 = 0.0f;
+            dot_mask3_i8x4_f4(wg.x, true, true, false, xa[i*4u+0u], xb[i*4u+0u], xa[i*4u+0u], tg0, tg1, dummy);
+            dot_mask3_i8x4_f4(wg.y, true, true, false, xa[i*4u+1u], xb[i*4u+1u], xa[i*4u+1u], tg0, tg1, dummy);
+            dot_mask3_i8x4_f4(wg.z, true, true, false, xa[i*4u+2u], xb[i*4u+2u], xa[i*4u+2u], tg0, tg1, dummy);
+            dot_mask3_i8x4_f4(wg.w, true, true, false, xa[i*4u+3u], xb[i*4u+3u], xa[i*4u+3u], tg0, tg1, dummy);
+            g0 = fmaf(tg0, sg, g0); g1 = fmaf(tg1, sg, g1);
+        }
+        for (uint32_t step = lane; step < num_u4; step += 32u) {
+            uint32_t i = pow2 ? ((step + k_phase) & (num_u4 - 1u)) : step;
+            uint4 wu = wu_u4[i];
+            float su = su_row[i >> 1];
+            float tu0 = 0.0f, tu1 = 0.0f;
+            dot_mask3_i8x4_f4(wu.x, true, true, false, xa[i*4u+0u], xb[i*4u+0u], xa[i*4u+0u], tu0, tu1, dummy);
+            dot_mask3_i8x4_f4(wu.y, true, true, false, xa[i*4u+1u], xb[i*4u+1u], xa[i*4u+1u], tu0, tu1, dummy);
+            dot_mask3_i8x4_f4(wu.z, true, true, false, xa[i*4u+2u], xb[i*4u+2u], xa[i*4u+2u], tu0, tu1, dummy);
+            dot_mask3_i8x4_f4(wu.w, true, true, false, xa[i*4u+3u], xb[i*4u+3u], xa[i*4u+3u], tu0, tu1, dummy);
+            u0 = fmaf(tu0, su, u0); u1 = fmaf(tu1, su, u1);
+        }
+    } else {
+        for (uint32_t step = lane; step < num_u4; step += 32u) {
+            uint32_t i = pow2 ? ((step + k_phase) & (num_u4 - 1u)) : step;
+            uint4 wg = wg_u4[i];
+            float sg = sg_row[i >> 1];
+            float tg0 = 0.0f, tg1 = 0.0f, tg2 = 0.0f;
+            dot3_i8x4_f4(wg.x, xa[i*4u+0u], xb[i*4u+0u], xc[i*4u+0u], tg0, tg1, tg2);
+            dot3_i8x4_f4(wg.y, xa[i*4u+1u], xb[i*4u+1u], xc[i*4u+1u], tg0, tg1, tg2);
+            dot3_i8x4_f4(wg.z, xa[i*4u+2u], xb[i*4u+2u], xc[i*4u+2u], tg0, tg1, tg2);
+            dot3_i8x4_f4(wg.w, xa[i*4u+3u], xb[i*4u+3u], xc[i*4u+3u], tg0, tg1, tg2);
+            g0 = fmaf(tg0, sg, g0); g1 = fmaf(tg1, sg, g1); g2 = fmaf(tg2, sg, g2);
+        }
+        for (uint32_t step = lane; step < num_u4; step += 32u) {
+            uint32_t i = pow2 ? ((step + k_phase) & (num_u4 - 1u)) : step;
+            uint4 wu = wu_u4[i];
+            float su = su_row[i >> 1];
+            float tu0 = 0.0f, tu1 = 0.0f, tu2 = 0.0f;
+            dot3_i8x4_f4(wu.x, xa[i*4u+0u], xb[i*4u+0u], xc[i*4u+0u], tu0, tu1, tu2);
+            dot3_i8x4_f4(wu.y, xa[i*4u+1u], xb[i*4u+1u], xc[i*4u+1u], tu0, tu1, tu2);
+            dot3_i8x4_f4(wu.z, xa[i*4u+2u], xb[i*4u+2u], xc[i*4u+2u], tu0, tu1, tu2);
+            dot3_i8x4_f4(wu.w, xa[i*4u+3u], xb[i*4u+3u], xc[i*4u+3u], tu0, tu1, tu2);
+            u0 = fmaf(tu0, su, u0); u1 = fmaf(tu1, su, u1); u2 = fmaf(tu2, su, u2);
         }
     }
 
-    if (b0) {
-        g0 = wave_reduce_sum(g0); u0 = wave_reduce_sum(u0);
-        if (lane == 0u) out_h[(uint64_t)dedup_slots[u * 4u + 0u] * inter_dim + col] = silu_f32(g0) * u0;
+    g0 = wave_reduce_sum(g0); u0 = wave_reduce_sum(u0);
+    if (lane == 0u) {
+        uint32_t t0 = toks[0];
+        out_h[((uint64_t)t0 * top_k + dedup_slots[u * 4u + t0]) * inter_dim + col] = silu_f32(g0) * u0;
     }
-    if (b1) {
+    if (nt > 1u) {
         g1 = wave_reduce_sum(g1); u1 = wave_reduce_sum(u1);
-        if (lane == 0u) out_h[((uint64_t)top_k + dedup_slots[u * 4u + 1u]) * inter_dim + col] = silu_f32(g1) * u1;
+        if (lane == 0u) {
+            uint32_t t1 = toks[1];
+            out_h[((uint64_t)t1 * top_k + dedup_slots[u * 4u + t1]) * inter_dim + col] = silu_f32(g1) * u1;
+        }
     }
-    if (b2) {
+    if (nt > 2u) {
         g2 = wave_reduce_sum(g2); u2 = wave_reduce_sum(u2);
-        if (lane == 0u) out_h[((uint64_t)2u * top_k + dedup_slots[u * 4u + 2u]) * inter_dim + col] = silu_f32(g2) * u2;
+        if (lane == 0u) {
+            uint32_t t2 = toks[2];
+            out_h[((uint64_t)t2 * top_k + dedup_slots[u * 4u + t2]) * inter_dim + col] = silu_f32(g2) * u2;
+        }
     }
 }
 
 // Weight-Sharing Deduplicated MoE Down + Weighted Accum for Q8_G32 (B=2 or B=3).
-// Each wave handles 1 hidden row across ALL unique experts in `0..num_unique`, reading each unique
-// expert's down weight ONCE and accumulating directly into register totals for tokens 0..B (ZERO atomics!).
+// Swizzles expert order across blocks & lane offset across experts to break 1MB channel camping!
 // Grid: ((hidden + 7) / 8, 1, 1), Block: (256, 1, 1).
 extern "C" __global__ void moe_dedup_down_accum_q8g32(
     const int8_t* __restrict__ w_qs,
@@ -2167,73 +2273,50 @@ extern "C" __global__ void moe_dedup_down_accum_q8g32(
 
     float tot0 = 0.0f, tot1 = 0.0f, tot2 = 0.0f;
     if (num_u4 == 32u) {
-        // Fast path for Qwen4 inter_dim=512 (1 uint4/lane): 4-way expert prefetch hides DRAM latency!
-        uint32_t u = 0u;
-        for (; u + 4u <= n_uniq; u += 4u) {
-            uint4 wv[4];
-            float sc[4];
-            uint32_t mk[4];
-            #pragma unroll
-            for (uint32_t p = 0u; p < 4u; ++p) {
-                int32_t e = dedup_exp[u + p];
-                mk[p] = dedup_mask[u + p];
-                const uint4* w_u4 = reinterpret_cast<const uint4*>(
-                    w_qs + (uint64_t)e * exp_q_stride + (uint64_t)row * row_q_bytes
-                );
-                const float* s_row = w_scales + (uint64_t)e * exp_s_stride + (uint64_t)row * row_s_elems;
-                wv[p] = w_u4[lane];
-                sc[p] = s_row[lane >> 1];
-            }
-            #pragma unroll
-            for (uint32_t p = 0u; p < 4u; ++p) {
-                uint32_t uu = u + p;
-                uint32_t mask = mk[p];
-                if (mask & 1u) {
-                    const float4* h0 = reinterpret_cast<const float4*>(h + (uint64_t)dedup_slots[uu * 4u + 0u] * inter_dim);
-                    float sub = dot_i8x4_f4(wv[p].x, h0[lane * 4u + 0u]) + dot_i8x4_f4(wv[p].y, h0[lane * 4u + 1u])
-                              + dot_i8x4_f4(wv[p].z, h0[lane * 4u + 2u]) + dot_i8x4_f4(wv[p].w, h0[lane * 4u + 3u]);
-                    tot0 = fmaf(dedup_w[uu * 4u + 0u] * sc[p], sub, tot0);
-                }
-                if (mask & 2u) {
-                    const float4* h1 = reinterpret_cast<const float4*>(h + ((uint64_t)top_k + dedup_slots[uu * 4u + 1u]) * inter_dim);
-                    float sub = dot_i8x4_f4(wv[p].x, h1[lane * 4u + 0u]) + dot_i8x4_f4(wv[p].y, h1[lane * 4u + 1u])
-                              + dot_i8x4_f4(wv[p].z, h1[lane * 4u + 2u]) + dot_i8x4_f4(wv[p].w, h1[lane * 4u + 3u]);
-                    tot1 = fmaf(dedup_w[uu * 4u + 1u] * sc[p], sub, tot1);
-                }
-                if (mask & 4u) {
-                    const float4* h2 = reinterpret_cast<const float4*>(h + ((uint64_t)2u * top_k + dedup_slots[uu * 4u + 2u]) * inter_dim);
-                    float sub = dot_i8x4_f4(wv[p].x, h2[lane * 4u + 0u]) + dot_i8x4_f4(wv[p].y, h2[lane * 4u + 1u])
-                              + dot_i8x4_f4(wv[p].z, h2[lane * 4u + 2u]) + dot_i8x4_f4(wv[p].w, h2[lane * 4u + 3u]);
-                    tot2 = fmaf(dedup_w[uu * 4u + 2u] * sc[p], sub, tot2);
-                }
-            }
-        }
-        for (; u < n_uniq; ++u) {
+        // Fast path for Qwen4 inter_dim=512: swizzle expert iteration order per block AND
+        // prefetch 2 experts at a time with distinct lane offsets to saturate all 8 LPDDR5X channels!
+        uint32_t u_off = blockIdx.x % (n_uniq > 0u ? n_uniq : 1u);
+        for (uint32_t step = 0u; step < n_uniq; ++step) {
+            uint32_t u = step + u_off;
+            if (u >= n_uniq) u -= n_uniq;
             int32_t e = dedup_exp[u];
             uint32_t mask = dedup_mask[u];
             const uint4* w_u4 = reinterpret_cast<const uint4*>(
                 w_qs + (uint64_t)e * exp_q_stride + (uint64_t)row * row_q_bytes
             );
             const float* s_row = w_scales + (uint64_t)e * exp_s_stride + (uint64_t)row * row_s_elems;
-            uint4 wv = w_u4[lane];
-            float sc = s_row[lane >> 1];
-            if (mask & 1u) {
+            uint32_t l = (lane + ((u + row) & 7u) * 4u) & 31u;
+            uint4 wv = w_u4[l];
+            float sc = s_row[l >> 1];
+            uint32_t o = l * 4u;
+            if (mask == 1u) {
                 const float4* h0 = reinterpret_cast<const float4*>(h + (uint64_t)dedup_slots[u * 4u + 0u] * inter_dim);
-                float sub = dot_i8x4_f4(wv.x, h0[lane * 4u + 0u]) + dot_i8x4_f4(wv.y, h0[lane * 4u + 1u])
-                          + dot_i8x4_f4(wv.z, h0[lane * 4u + 2u]) + dot_i8x4_f4(wv.w, h0[lane * 4u + 3u]);
+                float sub = dot_i8x4_f4(wv.x, h0[o+0u]) + dot_i8x4_f4(wv.y, h0[o+1u])
+                          + dot_i8x4_f4(wv.z, h0[o+2u]) + dot_i8x4_f4(wv.w, h0[o+3u]);
                 tot0 = fmaf(dedup_w[u * 4u + 0u] * sc, sub, tot0);
-            }
-            if (mask & 2u) {
+            } else if (mask == 2u) {
                 const float4* h1 = reinterpret_cast<const float4*>(h + ((uint64_t)top_k + dedup_slots[u * 4u + 1u]) * inter_dim);
-                float sub = dot_i8x4_f4(wv.x, h1[lane * 4u + 0u]) + dot_i8x4_f4(wv.y, h1[lane * 4u + 1u])
-                          + dot_i8x4_f4(wv.z, h1[lane * 4u + 2u]) + dot_i8x4_f4(wv.w, h1[lane * 4u + 3u]);
+                float sub = dot_i8x4_f4(wv.x, h1[o+0u]) + dot_i8x4_f4(wv.y, h1[o+1u])
+                          + dot_i8x4_f4(wv.z, h1[o+2u]) + dot_i8x4_f4(wv.w, h1[o+3u]);
                 tot1 = fmaf(dedup_w[u * 4u + 1u] * sc, sub, tot1);
-            }
-            if (mask & 4u) {
+            } else if (mask == 4u) {
                 const float4* h2 = reinterpret_cast<const float4*>(h + ((uint64_t)2u * top_k + dedup_slots[u * 4u + 2u]) * inter_dim);
-                float sub = dot_i8x4_f4(wv.x, h2[lane * 4u + 0u]) + dot_i8x4_f4(wv.y, h2[lane * 4u + 1u])
-                          + dot_i8x4_f4(wv.z, h2[lane * 4u + 2u]) + dot_i8x4_f4(wv.w, h2[lane * 4u + 3u]);
+                float sub = dot_i8x4_f4(wv.x, h2[o+0u]) + dot_i8x4_f4(wv.y, h2[o+1u])
+                          + dot_i8x4_f4(wv.z, h2[o+2u]) + dot_i8x4_f4(wv.w, h2[o+3u]);
                 tot2 = fmaf(dedup_w[u * 4u + 2u] * sc, sub, tot2);
+            } else {
+                bool b0 = (mask & 1u) != 0u, b1 = (mask & 2u) != 0u, b2 = (mask & 4u) != 0u;
+                const float4* h0 = b0 ? reinterpret_cast<const float4*>(h + (uint64_t)dedup_slots[u * 4u + 0u] * inter_dim) : nullptr;
+                const float4* h1 = b1 ? reinterpret_cast<const float4*>(h + ((uint64_t)top_k + dedup_slots[u * 4u + 1u]) * inter_dim) : nullptr;
+                const float4* h2 = b2 ? reinterpret_cast<const float4*>(h + ((uint64_t)2u * top_k + dedup_slots[u * 4u + 2u]) * inter_dim) : nullptr;
+                float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+                dot_mask3_i8x4_f4(wv.x, b0, b1, b2, b0 ? h0[o+0u] : make_float4(0,0,0,0), b1 ? h1[o+0u] : make_float4(0,0,0,0), b2 ? h2[o+0u] : make_float4(0,0,0,0), s0, s1, s2);
+                dot_mask3_i8x4_f4(wv.y, b0, b1, b2, b0 ? h0[o+1u] : make_float4(0,0,0,0), b1 ? h1[o+1u] : make_float4(0,0,0,0), b2 ? h2[o+1u] : make_float4(0,0,0,0), s0, s1, s2);
+                dot_mask3_i8x4_f4(wv.z, b0, b1, b2, b0 ? h0[o+2u] : make_float4(0,0,0,0), b1 ? h1[o+2u] : make_float4(0,0,0,0), b2 ? h2[o+2u] : make_float4(0,0,0,0), s0, s1, s2);
+                dot_mask3_i8x4_f4(wv.w, b0, b1, b2, b0 ? h0[o+3u] : make_float4(0,0,0,0), b1 ? h1[o+3u] : make_float4(0,0,0,0), b2 ? h2[o+3u] : make_float4(0,0,0,0), s0, s1, s2);
+                if (b0) tot0 = fmaf(dedup_w[u * 4u + 0u] * sc, s0, tot0);
+                if (b1) tot1 = fmaf(dedup_w[u * 4u + 1u] * sc, s1, tot1);
+                if (b2) tot2 = fmaf(dedup_w[u * 4u + 2u] * sc, s2, tot2);
             }
         }
     } else {
@@ -2310,17 +2393,22 @@ extern "C" __global__ void gemv3_q8g32_f32(
     const float4* x1 = reinterpret_cast<const float4*>(x + k);
     const float4* x2 = reinterpret_cast<const float4*>(x + (uint64_t)2u * k);
     uint32_t num_u4 = k >> 4;
+    bool pow2 = (num_u4 & (num_u4 - 1u)) == 0u;
+    uint32_t k_phase = pow2 ? ((row & 7u) * 32u) : 0u;
 
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
-    for (uint32_t i = lane; i < num_u4; i += 32u) {
+    for (uint32_t step = lane; step < num_u4; step += 32u) {
+        uint32_t i = pow2 ? ((step + k_phase) & (num_u4 - 1u)) : step;
         uint4 wv = w_u4[i];
         float sc = s_row[i >> 1];
-        a0 = fmaf(dot_i8x4_f4(wv.x, x0[i*4u+0u]) + dot_i8x4_f4(wv.y, x0[i*4u+1u])
-                + dot_i8x4_f4(wv.z, x0[i*4u+2u]) + dot_i8x4_f4(wv.w, x0[i*4u+3u]), sc, a0);
-        a1 = fmaf(dot_i8x4_f4(wv.x, x1[i*4u+0u]) + dot_i8x4_f4(wv.y, x1[i*4u+1u])
-                + dot_i8x4_f4(wv.z, x1[i*4u+2u]) + dot_i8x4_f4(wv.w, x1[i*4u+3u]), sc, a1);
-        a2 = fmaf(dot_i8x4_f4(wv.x, x2[i*4u+0u]) + dot_i8x4_f4(wv.y, x2[i*4u+1u])
-                + dot_i8x4_f4(wv.z, x2[i*4u+2u]) + dot_i8x4_f4(wv.w, x2[i*4u+3u]), sc, a2);
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+        dot3_i8x4_f4(wv.x, x0[i*4u+0u], x1[i*4u+0u], x2[i*4u+0u], s0, s1, s2);
+        dot3_i8x4_f4(wv.y, x0[i*4u+1u], x1[i*4u+1u], x2[i*4u+1u], s0, s1, s2);
+        dot3_i8x4_f4(wv.z, x0[i*4u+2u], x1[i*4u+2u], x2[i*4u+2u], s0, s1, s2);
+        dot3_i8x4_f4(wv.w, x0[i*4u+3u], x1[i*4u+3u], x2[i*4u+3u], s0, s1, s2);
+        a0 = fmaf(s0, sc, a0);
+        a1 = fmaf(s1, sc, a1);
+        a2 = fmaf(s2, sc, a2);
     }
     a0 = wave_reduce_sum(a0);
     a1 = wave_reduce_sum(a1);
@@ -2332,6 +2420,69 @@ extern "C" __global__ void gemv3_q8g32_f32(
     }
 }
 
+// 4-Wave Split-K Per Row Q8_G32 Batch-3 GEMV with K-phase DRAM channel swizzle!
+// Grid: ((m + 1) / 2, 1, 1), Block: (256, 1, 1) -> 2 rows x 4 waves/row.
+extern "C" __global__ void gemv3_q8g32_splitk4_f32(
+    const int8_t* __restrict__ w_qs,
+    const float* __restrict__ w_scales,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    uint32_t m,
+    uint32_t k
+) {
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t wave = tid >> 5;        // 0..7
+    uint32_t row_in_blk = wave >> 2; // 0 or 1
+    uint32_t split_w = wave & 3u;    // 0..3
+    uint32_t row = blockIdx.x * 2u + row_in_blk;
+    if (row >= m) return;
+
+    const uint4* w_u4 = reinterpret_cast<const uint4*>(w_qs + (uint64_t)row * k);
+    const float* s_row = w_scales + (uint64_t)row * (k >> 5);
+    const float4* x0 = reinterpret_cast<const float4*>(x);
+    const float4* x1 = reinterpret_cast<const float4*>(x + k);
+    const float4* x2 = reinterpret_cast<const float4*>(x + (uint64_t)2u * k);
+    uint32_t num_u4 = k >> 4;
+    uint32_t k_tid = split_w * 32u + lane;
+    bool pow2 = (num_u4 & (num_u4 - 1u)) == 0u;
+    uint32_t k_phase = pow2 ? ((row & 7u) * 32u) : 0u;
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+    for (uint32_t step = k_tid; step < num_u4; step += 128u) {
+        uint32_t i = pow2 ? ((step + k_phase) & (num_u4 - 1u)) : step;
+        uint4 wv = w_u4[i];
+        float sc = s_row[i >> 1];
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+        dot3_i8x4_f4(wv.x, x0[i*4u+0u], x1[i*4u+0u], x2[i*4u+0u], s0, s1, s2);
+        dot3_i8x4_f4(wv.y, x0[i*4u+1u], x1[i*4u+1u], x2[i*4u+1u], s0, s1, s2);
+        dot3_i8x4_f4(wv.z, x0[i*4u+2u], x1[i*4u+2u], x2[i*4u+2u], s0, s1, s2);
+        dot3_i8x4_f4(wv.w, x0[i*4u+3u], x1[i*4u+3u], x2[i*4u+3u], s0, s1, s2);
+        a0 = fmaf(s0, sc, a0);
+        a1 = fmaf(s1, sc, a1);
+        a2 = fmaf(s2, sc, a2);
+    }
+    a0 = wave_reduce_sum(a0);
+    a1 = wave_reduce_sum(a1);
+    a2 = wave_reduce_sum(a2);
+
+    __shared__ float s_red[2][4][3];
+    if (lane == 0u) {
+        s_red[row_in_blk][split_w][0] = a0;
+        s_red[row_in_blk][split_w][1] = a1;
+        s_red[row_in_blk][split_w][2] = a2;
+    }
+    __syncthreads();
+    if (split_w == 0u && lane == 0u) {
+        y[row]                    = s_red[row_in_blk][0][0] + s_red[row_in_blk][1][0] + s_red[row_in_blk][2][0] + s_red[row_in_blk][3][0];
+        y[m + row]                = s_red[row_in_blk][0][1] + s_red[row_in_blk][1][1] + s_red[row_in_blk][2][1] + s_red[row_in_blk][3][1];
+        y[(uint64_t)2u * m + row] = s_red[row_in_blk][0][2] + s_red[row_in_blk][1][2] + s_red[row_in_blk][2][2] + s_red[row_in_blk][3][2];
+    }
+}
+
+// 4-Wave Split-K Per Row HC Down (Q8_G32) + Inject (BF16) for Verify3!
+// Eliminates 8KB channel aliasing and boosts block count from 65 -> 260 across 40 CUs!
+// Grid: (m_down + m_inj, 1, 1), Block: (128, 1, 1).
 extern "C" __global__ void hc_down_inject3_q8g32_f32(
     const int8_t* __restrict__ wd_qs,
     const float* __restrict__ wd_scales,
@@ -2344,22 +2495,23 @@ extern "C" __global__ void hc_down_inject3_q8g32_f32(
     uint32_t k,
     float inv_scale
 ) {
-    uint32_t lane = threadIdx.x & 31u;
-    uint32_t wave_in_block = threadIdx.x >> 5;
-    uint32_t waves_per_block = blockDim.x >> 5;
-    uint32_t idx = blockIdx.x * waves_per_block + wave_in_block;
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t wave = tid >> 5; // 0..3 (4 waves cooperate on 1 row!)
+    uint32_t idx = blockIdx.x;
     if (idx >= m_down + m_inj) return;
 
     const float4* x0 = reinterpret_cast<const float4*>(x);
     const float4* x1 = reinterpret_cast<const float4*>(x + k);
     const float4* x2 = reinterpret_cast<const float4*>(x + (uint64_t)2u * k);
+    __shared__ float s_red[4][3];
 
     if (idx >= m_down) {
         uint32_t row = idx - m_down;
         const uint4* w_u4 = reinterpret_cast<const uint4*>(wi_bf16 + (uint64_t)row * k);
         uint32_t k_u4 = k >> 3;
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
-        for (uint32_t i = lane; i < k_u4; i += 32u) {
+        for (uint32_t i = tid; i < k_u4; i += 128u) {
             uint4 wp = w_u4[i];
             float w0 = bf16_to_f32((uint16_t)(wp.x & 0xFFFFu)), w1 = bf16_to_f32((uint16_t)(wp.x >> 16));
             float w2 = bf16_to_f32((uint16_t)(wp.y & 0xFFFFu)), w3 = bf16_to_f32((uint16_t)(wp.y >> 16));
@@ -2373,8 +2525,12 @@ extern "C" __global__ void hc_down_inject3_q8g32_f32(
             a2 = fmaf(w0, r0.x, fmaf(w1, r0.y, fmaf(w2, r0.z, fmaf(w3, r0.w, fmaf(w4, r1.x, fmaf(w5, r1.y, fmaf(w6, r1.z, fmaf(w7, r1.w, a2))))))));
         }
         a0 = wave_reduce_sum(a0); a1 = wave_reduce_sum(a1); a2 = wave_reduce_sum(a2);
-        if (lane == 0u) {
-            y_inj[row] = a0; y_inj[m_inj + row] = a1; y_inj[2u * m_inj + row] = a2;
+        if (lane == 0u) { s_red[wave][0] = a0; s_red[wave][1] = a1; s_red[wave][2] = a2; }
+        __syncthreads();
+        if (tid == 0u) {
+            y_inj[row]            = s_red[0][0] + s_red[1][0] + s_red[2][0] + s_red[3][0];
+            y_inj[m_inj + row]    = s_red[0][1] + s_red[1][1] + s_red[2][1] + s_red[3][1];
+            y_inj[2u*m_inj + row] = s_red[0][2] + s_red[1][2] + s_red[2][2] + s_red[3][2];
         }
         return;
     }
@@ -2384,21 +2540,28 @@ extern "C" __global__ void hc_down_inject3_q8g32_f32(
     const float* s_row = wd_scales + (uint64_t)row * (k >> 5);
     uint32_t num_u4 = k >> 4;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
-    for (uint32_t i = lane; i < num_u4; i += 32u) {
+    for (uint32_t i = tid; i < num_u4; i += 128u) {
         uint4 wv = w_u4[i];
         float sc = s_row[i >> 1];
-        a0 = fmaf(dot_i8x4_f4(wv.x, x0[i*4u+0u]) + dot_i8x4_f4(wv.y, x0[i*4u+1u])
-                + dot_i8x4_f4(wv.z, x0[i*4u+2u]) + dot_i8x4_f4(wv.w, x0[i*4u+3u]), sc, a0);
-        a1 = fmaf(dot_i8x4_f4(wv.x, x1[i*4u+0u]) + dot_i8x4_f4(wv.y, x1[i*4u+1u])
-                + dot_i8x4_f4(wv.z, x1[i*4u+2u]) + dot_i8x4_f4(wv.w, x1[i*4u+3u]), sc, a1);
-        a2 = fmaf(dot_i8x4_f4(wv.x, x2[i*4u+0u]) + dot_i8x4_f4(wv.y, x2[i*4u+1u])
-                + dot_i8x4_f4(wv.z, x2[i*4u+2u]) + dot_i8x4_f4(wv.w, x2[i*4u+3u]), sc, a2);
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+        dot3_i8x4_f4(wv.x, x0[i*4u+0u], x1[i*4u+0u], x2[i*4u+0u], s0, s1, s2);
+        dot3_i8x4_f4(wv.y, x0[i*4u+1u], x1[i*4u+1u], x2[i*4u+1u], s0, s1, s2);
+        dot3_i8x4_f4(wv.z, x0[i*4u+2u], x1[i*4u+2u], x2[i*4u+2u], s0, s1, s2);
+        dot3_i8x4_f4(wv.w, x0[i*4u+3u], x1[i*4u+3u], x2[i*4u+3u], s0, s1, s2);
+        a0 = fmaf(s0, sc, a0);
+        a1 = fmaf(s1, sc, a1);
+        a2 = fmaf(s2, sc, a2);
     }
     a0 = wave_reduce_sum(a0); a1 = wave_reduce_sum(a1); a2 = wave_reduce_sum(a2);
-    if (lane == 0u) {
-        y_down[row] = silu_f32(a0 * inv_scale);
-        y_down[m_down + row] = silu_f32(a1 * inv_scale);
-        y_down[2u * m_down + row] = silu_f32(a2 * inv_scale);
+    if (lane == 0u) { s_red[wave][0] = a0; s_red[wave][1] = a1; s_red[wave][2] = a2; }
+    __syncthreads();
+    if (tid == 0u) {
+        float t0 = s_red[0][0] + s_red[1][0] + s_red[2][0] + s_red[3][0];
+        float t1 = s_red[0][1] + s_red[1][1] + s_red[2][1] + s_red[3][1];
+        float t2 = s_red[0][2] + s_red[1][2] + s_red[2][2] + s_red[3][2];
+        y_down[row]             = silu_f32(t0 * inv_scale);
+        y_down[m_down + row]    = silu_f32(t1 * inv_scale);
+        y_down[2u*m_down + row] = silu_f32(t2 * inv_scale);
     }
 }
 
@@ -2495,17 +2658,22 @@ extern "C" __global__ void lin_in_proj_qkvzab3_q8g32_f32(
     const float4* x1 = reinterpret_cast<const float4*>(x + k);
     const float4* x2 = reinterpret_cast<const float4*>(x + (uint64_t)2u * k);
     uint32_t num_u4 = k >> 4;
+    bool pow2 = (num_u4 & (num_u4 - 1u)) == 0u;
+    uint32_t k_phase = pow2 ? ((row & 3u) * 32u) : 0u;
 
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
-    for (uint32_t i = lane; i < num_u4; i += 32u) {
+    for (uint32_t step = lane; step < num_u4; step += 32u) {
+        uint32_t i = pow2 ? ((step + k_phase) & (num_u4 - 1u)) : step;
         uint4 wv = w_u4[i];
         float sc = s_row[i >> 1];
-        a0 = fmaf(dot_i8x4_f4(wv.x, x0[i*4u+0u]) + dot_i8x4_f4(wv.y, x0[i*4u+1u])
-                + dot_i8x4_f4(wv.z, x0[i*4u+2u]) + dot_i8x4_f4(wv.w, x0[i*4u+3u]), sc, a0);
-        a1 = fmaf(dot_i8x4_f4(wv.x, x1[i*4u+0u]) + dot_i8x4_f4(wv.y, x1[i*4u+1u])
-                + dot_i8x4_f4(wv.z, x1[i*4u+2u]) + dot_i8x4_f4(wv.w, x1[i*4u+3u]), sc, a1);
-        a2 = fmaf(dot_i8x4_f4(wv.x, x2[i*4u+0u]) + dot_i8x4_f4(wv.y, x2[i*4u+1u])
-                + dot_i8x4_f4(wv.z, x2[i*4u+2u]) + dot_i8x4_f4(wv.w, x2[i*4u+3u]), sc, a2);
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+        dot3_i8x4_f4(wv.x, x0[i*4u+0u], x1[i*4u+0u], x2[i*4u+0u], s0, s1, s2);
+        dot3_i8x4_f4(wv.y, x0[i*4u+1u], x1[i*4u+1u], x2[i*4u+1u], s0, s1, s2);
+        dot3_i8x4_f4(wv.z, x0[i*4u+2u], x1[i*4u+2u], x2[i*4u+2u], s0, s1, s2);
+        dot3_i8x4_f4(wv.w, x0[i*4u+3u], x1[i*4u+3u], x2[i*4u+3u], s0, s1, s2);
+        a0 = fmaf(s0, sc, a0);
+        a1 = fmaf(s1, sc, a1);
+        a2 = fmaf(s2, sc, a2);
     }
     a0 = wave_reduce_sum(a0); a1 = wave_reduce_sum(a1); a2 = wave_reduce_sum(a2);
     if (lane == 0u) {
@@ -2548,17 +2716,22 @@ extern "C" __global__ void full_qkv_proj3_q8g32_f32(
     const float4* x1 = reinterpret_cast<const float4*>(x + k);
     const float4* x2 = reinterpret_cast<const float4*>(x + (uint64_t)2u * k);
     uint32_t num_u4 = k >> 4;
+    bool pow2 = (num_u4 & (num_u4 - 1u)) == 0u;
+    uint32_t k_phase = pow2 ? ((row & 3u) * 32u) : 0u;
 
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
-    for (uint32_t i = lane; i < num_u4; i += 32u) {
+    for (uint32_t step = lane; step < num_u4; step += 32u) {
+        uint32_t i = pow2 ? ((step + k_phase) & (num_u4 - 1u)) : step;
         uint4 wv = w_u4[i];
         float sc = s_row[i >> 1];
-        a0 = fmaf(dot_i8x4_f4(wv.x, x0[i*4u+0u]) + dot_i8x4_f4(wv.y, x0[i*4u+1u])
-                + dot_i8x4_f4(wv.z, x0[i*4u+2u]) + dot_i8x4_f4(wv.w, x0[i*4u+3u]), sc, a0);
-        a1 = fmaf(dot_i8x4_f4(wv.x, x1[i*4u+0u]) + dot_i8x4_f4(wv.y, x1[i*4u+1u])
-                + dot_i8x4_f4(wv.z, x1[i*4u+2u]) + dot_i8x4_f4(wv.w, x1[i*4u+3u]), sc, a1);
-        a2 = fmaf(dot_i8x4_f4(wv.x, x2[i*4u+0u]) + dot_i8x4_f4(wv.y, x2[i*4u+1u])
-                + dot_i8x4_f4(wv.z, x2[i*4u+2u]) + dot_i8x4_f4(wv.w, x2[i*4u+3u]), sc, a2);
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+        dot3_i8x4_f4(wv.x, x0[i*4u+0u], x1[i*4u+0u], x2[i*4u+0u], s0, s1, s2);
+        dot3_i8x4_f4(wv.y, x0[i*4u+1u], x1[i*4u+1u], x2[i*4u+1u], s0, s1, s2);
+        dot3_i8x4_f4(wv.z, x0[i*4u+2u], x1[i*4u+2u], x2[i*4u+2u], s0, s1, s2);
+        dot3_i8x4_f4(wv.w, x0[i*4u+3u], x1[i*4u+3u], x2[i*4u+3u], s0, s1, s2);
+        a0 = fmaf(s0, sc, a0);
+        a1 = fmaf(s1, sc, a1);
+        a2 = fmaf(s2, sc, a2);
     }
     a0 = wave_reduce_sum(a0); a1 = wave_reduce_sum(a1); a2 = wave_reduce_sum(a2);
     if (lane == 0u) {
@@ -2566,6 +2739,9 @@ extern "C" __global__ void full_qkv_proj3_q8g32_f32(
     }
 }
 
+// 2-Wave Split-K Per Row Shared Gate+Up+SwiGLU for Verify3!
+// Doubles block count (64 -> 128 blocks x 256 threads) + upfront prefetch + unpack-once!
+// Grid: ((inter_dim + 3) / 4, 1, 1), Block: (256, 1, 1).
 extern "C" __global__ void shared_gate_up_swiglu3_q8g32_f32(
     const int8_t* __restrict__ wg_qs,
     const float* __restrict__ wg_scales,
@@ -2576,10 +2752,12 @@ extern "C" __global__ void shared_gate_up_swiglu3_q8g32_f32(
     uint32_t inter_dim,
     uint32_t hidden
 ) {
-    uint32_t lane = threadIdx.x & 31u;
-    uint32_t wave_in_block = threadIdx.x >> 5;
-    uint32_t waves_per_block = blockDim.x >> 5;
-    uint32_t row = blockIdx.x * waves_per_block + wave_in_block;
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t wave = tid >> 5;        // 0..7
+    uint32_t row_in_blk = wave >> 1; // 0..3
+    uint32_t split_w = wave & 1u;    // 0 or 1
+    uint32_t row = blockIdx.x * 4u + row_in_blk;
     if (row >= inter_dim) return;
 
     const uint4* wg_u4 = reinterpret_cast<const uint4*>(wg_qs + (uint64_t)row * hidden);
@@ -2590,31 +2768,48 @@ extern "C" __global__ void shared_gate_up_swiglu3_q8g32_f32(
     const float4* x1 = reinterpret_cast<const float4*>(x + hidden);
     const float4* x2 = reinterpret_cast<const float4*>(x + (uint64_t)2u * hidden);
     uint32_t num_u4 = hidden >> 4;
+    uint32_t k_tid = split_w * 32u + lane;
+    bool pow2 = (num_u4 & (num_u4 - 1u)) == 0u;
+    uint32_t k_phase = pow2 ? ((row & 3u) * 32u) : 0u;
 
     float g0 = 0.0f, u0 = 0.0f, g1 = 0.0f, u1 = 0.0f, g2 = 0.0f, u2 = 0.0f;
-    for (uint32_t i = lane; i < num_u4; i += 32u) {
-        uint4 wg = wg_u4[i]; uint4 wu = wu_u4[i];
-        float sg = sg_row[i >> 1]; float su = su_row[i >> 1];
-
-        float4 a0 = x0[i*4u+0u], a1 = x0[i*4u+1u], a2 = x0[i*4u+2u], a3 = x0[i*4u+3u];
-        g0 = fmaf(dot_i8x4_f4(wg.x, a0) + dot_i8x4_f4(wg.y, a1) + dot_i8x4_f4(wg.z, a2) + dot_i8x4_f4(wg.w, a3), sg, g0);
-        u0 = fmaf(dot_i8x4_f4(wu.x, a0) + dot_i8x4_f4(wu.y, a1) + dot_i8x4_f4(wu.z, a2) + dot_i8x4_f4(wu.w, a3), su, u0);
-
-        float4 b0 = x1[i*4u+0u], b1 = x1[i*4u+1u], b2 = x1[i*4u+2u], b3 = x1[i*4u+3u];
-        g1 = fmaf(dot_i8x4_f4(wg.x, b0) + dot_i8x4_f4(wg.y, b1) + dot_i8x4_f4(wg.z, b2) + dot_i8x4_f4(wg.w, b3), sg, g1);
-        u1 = fmaf(dot_i8x4_f4(wu.x, b0) + dot_i8x4_f4(wu.y, b1) + dot_i8x4_f4(wu.z, b2) + dot_i8x4_f4(wu.w, b3), su, u1);
-
-        float4 c0 = x2[i*4u+0u], c1 = x2[i*4u+1u], c2 = x2[i*4u+2u], c3 = x2[i*4u+3u];
-        g2 = fmaf(dot_i8x4_f4(wg.x, c0) + dot_i8x4_f4(wg.y, c1) + dot_i8x4_f4(wg.z, c2) + dot_i8x4_f4(wg.w, c3), sg, g2);
-        u2 = fmaf(dot_i8x4_f4(wu.x, c0) + dot_i8x4_f4(wu.y, c1) + dot_i8x4_f4(wu.z, c2) + dot_i8x4_f4(wu.w, c3), su, u2);
+    for (uint32_t step = k_tid; step < num_u4; step += 64u) {
+        uint32_t i = pow2 ? ((step + k_phase) & (num_u4 - 1u)) : step;
+        uint4 wg = wg_u4[i];
+        float sg = sg_row[i >> 1];
+        float tg0 = 0.0f, tg1 = 0.0f, tg2 = 0.0f;
+        dot3_i8x4_f4(wg.x, x0[i*4u+0u], x1[i*4u+0u], x2[i*4u+0u], tg0, tg1, tg2);
+        dot3_i8x4_f4(wg.y, x0[i*4u+1u], x1[i*4u+1u], x2[i*4u+1u], tg0, tg1, tg2);
+        dot3_i8x4_f4(wg.z, x0[i*4u+2u], x1[i*4u+2u], x2[i*4u+2u], tg0, tg1, tg2);
+        dot3_i8x4_f4(wg.w, x0[i*4u+3u], x1[i*4u+3u], x2[i*4u+3u], tg0, tg1, tg2);
+        g0 = fmaf(tg0, sg, g0); g1 = fmaf(tg1, sg, g1); g2 = fmaf(tg2, sg, g2);
+    }
+    for (uint32_t step = k_tid; step < num_u4; step += 64u) {
+        uint32_t i = pow2 ? ((step + k_phase) & (num_u4 - 1u)) : step;
+        uint4 wu = wu_u4[i];
+        float su = su_row[i >> 1];
+        float tu0 = 0.0f, tu1 = 0.0f, tu2 = 0.0f;
+        dot3_i8x4_f4(wu.x, x0[i*4u+0u], x1[i*4u+0u], x2[i*4u+0u], tu0, tu1, tu2);
+        dot3_i8x4_f4(wu.y, x0[i*4u+1u], x1[i*4u+1u], x2[i*4u+1u], tu0, tu1, tu2);
+        dot3_i8x4_f4(wu.z, x0[i*4u+2u], x1[i*4u+2u], x2[i*4u+2u], tu0, tu1, tu2);
+        dot3_i8x4_f4(wu.w, x0[i*4u+3u], x1[i*4u+3u], x2[i*4u+3u], tu0, tu1, tu2);
+        u0 = fmaf(tu0, su, u0); u1 = fmaf(tu1, su, u1); u2 = fmaf(tu2, su, u2);
     }
     g0 = wave_reduce_sum(g0); u0 = wave_reduce_sum(u0);
     g1 = wave_reduce_sum(g1); u1 = wave_reduce_sum(u1);
     g2 = wave_reduce_sum(g2); u2 = wave_reduce_sum(u2);
-    if (lane == 0u) {
-        out[row] = silu_f32(g0) * u0;
-        out[inter_dim + row] = silu_f32(g1) * u1;
-        out[2u * inter_dim + row] = silu_f32(g2) * u2;
+
+    __shared__ float s_red[4][6];
+    if (split_w == 1u && lane == 0u) {
+        s_red[row_in_blk][0] = g0; s_red[row_in_blk][1] = u0;
+        s_red[row_in_blk][2] = g1; s_red[row_in_blk][3] = u1;
+        s_red[row_in_blk][4] = g2; s_red[row_in_blk][5] = u2;
+    }
+    __syncthreads();
+    if (split_w == 0u && lane == 0u) {
+        out[row]                  = silu_f32(g0 + s_red[row_in_blk][0]) * (u0 + s_red[row_in_blk][1]);
+        out[inter_dim + row]      = silu_f32(g1 + s_red[row_in_blk][2]) * (u1 + s_red[row_in_blk][3]);
+        out[2u * inter_dim + row] = silu_f32(g2 + s_red[row_in_blk][4]) * (u2 + s_red[row_in_blk][5]);
     }
 }
 
@@ -2644,17 +2839,222 @@ extern "C" __global__ void shared_down_add_gated3_q8g32_f32(
     for (uint32_t i = lane; i < num_u4; i += 32u) {
         uint4 wv = w_u4[i];
         float sc = s_row[i >> 1];
-        v0 = fmaf(dot_i8x4_f4(wv.x, a0[i*4u+0u]) + dot_i8x4_f4(wv.y, a0[i*4u+1u])
-                + dot_i8x4_f4(wv.z, a0[i*4u+2u]) + dot_i8x4_f4(wv.w, a0[i*4u+3u]), sc, v0);
-        v1 = fmaf(dot_i8x4_f4(wv.x, a1[i*4u+0u]) + dot_i8x4_f4(wv.y, a1[i*4u+1u])
-                + dot_i8x4_f4(wv.z, a1[i*4u+2u]) + dot_i8x4_f4(wv.w, a1[i*4u+3u]), sc, v1);
-        v2 = fmaf(dot_i8x4_f4(wv.x, a2[i*4u+0u]) + dot_i8x4_f4(wv.y, a2[i*4u+1u])
-                + dot_i8x4_f4(wv.z, a2[i*4u+2u]) + dot_i8x4_f4(wv.w, a2[i*4u+3u]), sc, v2);
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+        dot3_i8x4_f4(wv.x, a0[i*4u+0u], a1[i*4u+0u], a2[i*4u+0u], s0, s1, s2);
+        dot3_i8x4_f4(wv.y, a0[i*4u+1u], a1[i*4u+1u], a2[i*4u+1u], s0, s1, s2);
+        dot3_i8x4_f4(wv.z, a0[i*4u+2u], a1[i*4u+2u], a2[i*4u+2u], s0, s1, s2);
+        dot3_i8x4_f4(wv.w, a0[i*4u+3u], a1[i*4u+3u], a2[i*4u+3u], s0, s1, s2);
+        v0 = fmaf(s0, sc, v0);
+        v1 = fmaf(s1, sc, v1);
+        v2 = fmaf(s2, sc, v2);
     }
     v0 = wave_reduce_sum(v0); v1 = wave_reduce_sum(v1); v2 = wave_reduce_sum(v2);
     if (lane == 0u) {
         y_accum[row] = fmaf(sigmoid_f32(gate_scalar[0]), v0, y_accum[row]);
         y_accum[hidden + row] = fmaf(sigmoid_f32(gate_scalar[1]), v1, y_accum[hidden + row]);
         y_accum[2u * hidden + row] = fmaf(sigmoid_f32(gate_scalar[2]), v2, y_accum[2u * hidden + row]);
+    }
+}
+
+// ==================== Cross-Token Expert Deduplication for Verify6 (B <= 6) ====================
+// Deduplicates top-K routed experts across B <= 6 speculative tokens (up to 48 unique experts)
+// using stride-8 per-unique-expert metadata (`dedup_slots[u*8 + b]`, `dedup_w[u*8 + b]`).
+// Grid: (1, 1, 1), Block: (32, 1, 1).
+extern "C" __global__ void moe_dedup_b6_small_batch(
+    const int32_t* __restrict__ topk_idx,   // [B, top_k]
+    const float* __restrict__ topk_w,       // [B, top_k]
+    int32_t* __restrict__ dedup_exp,        // [48]
+    uint32_t* __restrict__ dedup_mask,      // [48]
+    uint32_t* __restrict__ dedup_slots,     // [48 * 8]
+    float* __restrict__ dedup_w,            // [48 * 8]
+    uint32_t* __restrict__ dedup_count,     // [1]
+    uint32_t batch,
+    uint32_t top_k
+) {
+    if (threadIdx.x != 0u) return;
+    uint32_t n_uniq = 0u;
+    for (uint32_t b = 0u; b < batch; ++b) {
+        for (uint32_t s = 0u; s < top_k; ++s) {
+            int32_t e = topk_idx[b * top_k + s];
+            float w = topk_w[b * top_k + s];
+            uint32_t found = n_uniq;
+            for (uint32_t u = 0u; u < n_uniq; ++u) {
+                if (dedup_exp[u] == e) { found = u; break; }
+            }
+            if (found == n_uniq) {
+                dedup_exp[n_uniq] = e;
+                dedup_mask[n_uniq] = (1u << b);
+                dedup_slots[n_uniq * 8u + b] = s;
+                dedup_w[n_uniq * 8u + b] = w;
+                n_uniq++;
+            } else {
+                dedup_mask[found] |= (1u << b);
+                dedup_slots[found * 8u + b] = s;
+                dedup_w[found * 8u + b] = w;
+            }
+        }
+    }
+    dedup_count[0] = n_uniq;
+}
+
+// Weight-Sharing Deduplicated MoE Gate+Up+SwiGLU for Q8_G32 (B <= 6, Verify6!).
+// Grid: ((inter_dim + 7) / 8, B * top_k, 1), Block: (256, 1, 1).
+extern "C" __global__ void moe_dedup_b6_gate_up_swiglu_q8g32(
+    const int8_t* __restrict__ w_qs,
+    const float* __restrict__ w_scales,
+    const float* __restrict__ x,            // [B, hidden]
+    const int32_t* __restrict__ dedup_exp,
+    const uint32_t* __restrict__ dedup_mask,
+    const uint32_t* __restrict__ dedup_slots,
+    const uint32_t* __restrict__ dedup_count,
+    float* __restrict__ out_h,              // [B, top_k, inter_dim]
+    uint32_t top_k,
+    uint32_t inter_dim,
+    uint32_t hidden
+) {
+    uint32_t u = blockIdx.y;
+    if (u >= dedup_count[0]) return;
+
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t wave = threadIdx.x >> 5;
+    uint32_t col = blockIdx.x * 8u + wave;
+    if (col >= inter_dim) return;
+
+    int32_t expert = dedup_exp[u];
+    uint32_t mask = dedup_mask[u];
+    uint64_t row_q_bytes = hidden;
+    uint64_t row_s_elems = hidden >> 5;
+    uint64_t exp_q_off = (uint64_t)expert * (2u * inter_dim) * row_q_bytes;
+    uint64_t exp_s_off = (uint64_t)expert * (2u * inter_dim) * row_s_elems;
+
+    const uint4* wg_u4 = reinterpret_cast<const uint4*>(w_qs + exp_q_off + (uint64_t)col * row_q_bytes);
+    const uint4* wu_u4 = reinterpret_cast<const uint4*>(w_qs + exp_q_off + (uint64_t)(col + inter_dim) * row_q_bytes);
+    const float* sg_row = w_scales + exp_s_off + (uint64_t)col * row_s_elems;
+    const float* su_row = w_scales + exp_s_off + (uint64_t)(col + inter_dim) * row_s_elems;
+    uint32_t num_u4 = hidden >> 4;
+    bool pow2 = (num_u4 & (num_u4 - 1u)) == 0u;
+    uint32_t k_phase = pow2 ? (((col + u) & 3u) * 32u) : 0u;
+
+    uint32_t toks[6];
+    uint32_t nt = 0u;
+    for (uint32_t b = 0u; b < 6u; ++b) {
+        if (mask & (1u << b)) toks[nt++] = b;
+    }
+
+    float g[6] = {0,0,0,0,0,0};
+    float up[6] = {0,0,0,0,0,0};
+
+    // Split wg and wu passes for 100% LPDDR5X row-buffer hits; unpack each int8x4 ONCE across active tokens!
+    for (uint32_t step = lane; step < num_u4; step += 32u) {
+        uint32_t i = pow2 ? ((step + k_phase) & (num_u4 - 1u)) : step;
+        uint4 wg = wg_u4[i];
+        float sg = sg_row[i >> 1];
+        for (uint32_t k = 0u; k < nt; ++k) {
+            const float4* xk = reinterpret_cast<const float4*>(x + (uint64_t)toks[k] * hidden);
+            float sub = dot_i8x4_f4(wg.x, xk[i*4u+0u]) + dot_i8x4_f4(wg.y, xk[i*4u+1u])
+                      + dot_i8x4_f4(wg.z, xk[i*4u+2u]) + dot_i8x4_f4(wg.w, xk[i*4u+3u]);
+            g[k] = fmaf(sub, sg, g[k]);
+        }
+    }
+    for (uint32_t step = lane; step < num_u4; step += 32u) {
+        uint32_t i = pow2 ? ((step + k_phase) & (num_u4 - 1u)) : step;
+        uint4 wu = wu_u4[i];
+        float su = su_row[i >> 1];
+        for (uint32_t k = 0u; k < nt; ++k) {
+            const float4* xk = reinterpret_cast<const float4*>(x + (uint64_t)toks[k] * hidden);
+            float sub = dot_i8x4_f4(wu.x, xk[i*4u+0u]) + dot_i8x4_f4(wu.y, xk[i*4u+1u])
+                      + dot_i8x4_f4(wu.z, xk[i*4u+2u]) + dot_i8x4_f4(wu.w, xk[i*4u+3u]);
+            up[k] = fmaf(sub, su, up[k]);
+        }
+    }
+
+    for (uint32_t k = 0u; k < nt; ++k) {
+        float vg = wave_reduce_sum(g[k]);
+        float vu = wave_reduce_sum(up[k]);
+        if (lane == 0u) {
+            uint32_t tb = toks[k];
+            uint32_t slot = dedup_slots[u * 8u + tb];
+            out_h[((uint64_t)tb * top_k + slot) * inter_dim + col] = silu_f32(vg) * vu;
+        }
+    }
+}
+
+// Weight-Sharing Deduplicated MoE Down + Weighted Accum for Q8_G32 (B <= 6, Verify6!).
+// Grid: ((hidden + 7) / 8, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void moe_dedup_b6_down_accum_q8g32(
+    const int8_t* __restrict__ w_qs,
+    const float* __restrict__ w_scales,
+    const float* __restrict__ h,            // [B, top_k, inter_dim]
+    const int32_t* __restrict__ dedup_exp,
+    const uint32_t* __restrict__ dedup_mask,
+    const uint32_t* __restrict__ dedup_slots,
+    const float* __restrict__ dedup_w,
+    const uint32_t* __restrict__ dedup_count,
+    float* __restrict__ out_y,              // [B, hidden]
+    uint32_t batch,
+    uint32_t top_k,
+    uint32_t hidden,
+    uint32_t inter_dim
+) {
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t wave = threadIdx.x >> 5;
+    uint32_t row = blockIdx.x * 8u + wave;
+    if (row >= hidden) return;
+
+    uint32_t n_uniq = dedup_count[0];
+    uint64_t row_q_bytes = inter_dim;
+    uint64_t row_s_elems = inter_dim >> 5;
+    uint64_t exp_q_stride = (uint64_t)hidden * row_q_bytes;
+    uint64_t exp_s_stride = (uint64_t)hidden * row_s_elems;
+    uint32_t num_u4 = inter_dim >> 4;
+
+    float tot[6] = {0,0,0,0,0,0};
+    uint32_t u_off = (n_uniq > 0u) ? (blockIdx.x % n_uniq) : 0u;
+    for (uint32_t step_u = 0u; step_u < n_uniq; ++step_u) {
+        uint32_t u = step_u + u_off;
+        if (u >= n_uniq) u -= n_uniq;
+        int32_t e = dedup_exp[u];
+        uint32_t mask = dedup_mask[u];
+        const uint4* w_u4 = reinterpret_cast<const uint4*>(
+            w_qs + (uint64_t)e * exp_q_stride + (uint64_t)row * row_q_bytes
+        );
+        const float* s_row = w_scales + (uint64_t)e * exp_s_stride + (uint64_t)row * row_s_elems;
+
+        if (num_u4 == 32u) {
+            uint32_t l = (lane + ((u + row) & 7u) * 4u) & 31u;
+            uint4 wv = w_u4[l];
+            float sc = s_row[l >> 1];
+            uint32_t o = l * 4u;
+            for (uint32_t b = 0u; b < 6u; ++b) {
+                if (mask & (1u << b)) {
+                    const float4* hb = reinterpret_cast<const float4*>(
+                        h + ((uint64_t)b * top_k + dedup_slots[u * 8u + b]) * inter_dim
+                    );
+                    float sub = dot_i8x4_f4(wv.x, hb[o+0u]) + dot_i8x4_f4(wv.y, hb[o+1u])
+                              + dot_i8x4_f4(wv.z, hb[o+2u]) + dot_i8x4_f4(wv.w, hb[o+3u]);
+                    tot[b] = fmaf(dedup_w[u * 8u + b] * sc, sub, tot[b]);
+                }
+            }
+        } else {
+            for (uint32_t i = lane; i < num_u4; i += 32u) {
+                uint4 wv = w_u4[i];
+                float sc = s_row[i >> 1];
+                for (uint32_t b = 0u; b < 6u; ++b) {
+                    if (mask & (1u << b)) {
+                        const float4* hb = reinterpret_cast<const float4*>(
+                            h + ((uint64_t)b * top_k + dedup_slots[u * 8u + b]) * inter_dim
+                        );
+                        float sub = dot_i8x4_f4(wv.x, hb[i*4u+0u]) + dot_i8x4_f4(wv.y, hb[i*4u+1u])
+                                  + dot_i8x4_f4(wv.z, hb[i*4u+2u]) + dot_i8x4_f4(wv.w, hb[i*4u+3u]);
+                        tot[b] = fmaf(dedup_w[u * 8u + b] * sc, sub, tot[b]);
+                    }
+                }
+            }
+        }
+    }
+
+    for (uint32_t b = 0u; b < batch; ++b) {
+        float v = wave_reduce_sum(tot[b]);
+        if (lane == 0u) out_y[(uint64_t)b * hidden + row] = v;
     }
 }

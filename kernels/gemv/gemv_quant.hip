@@ -60,8 +60,11 @@ extern "C" __global__ void gemv_q8g32_f32(
     const float4* x_f4 = reinterpret_cast<const float4*>(x);
 
     uint32_t num_u4 = k >> 4; // 16 int8 per uint4
+    bool pow2 = (num_u4 & (num_u4 - 1u)) == 0u;
+    uint32_t k_phase = pow2 ? ((row & 7u) * 32u) : 0u;
     float acc = 0.0f;
-    for (uint32_t i = lane; i < num_u4; i += 32u) {
+    for (uint32_t step = lane; step < num_u4; step += 32u) {
+        uint32_t i = pow2 ? ((step + k_phase) & (num_u4 - 1u)) : step;
         uint4 wv = w_u4[i];
         float scale = s_row[i >> 1]; // 2 uint4s per 32-elem group
         float4 x0 = x_f4[i * 4u + 0u];

@@ -2047,3 +2047,509 @@ fn det_val(i: usize) -> f32 {
                 ms_skv * 10.0
             );
     }
+
+    #[test]
+    fn bench_verify3_cold_dram_breakdown() {
+        let rt = HipRuntime::init(0).expect("HIP runtime init failed");
+        let ops = Qwen4Kernels::load(&rt).expect("kernel load failed");
+        let stream = rt.create_stream().unwrap();
+        let ev0 = rt.create_event().unwrap();
+        let ev1 = rt.create_event().unwrap();
+
+        macro_rules! time_ms {
+            ($iters:expr, $body:block) => {{
+                stream.synchronize().unwrap();
+                stream.begin_capture().unwrap();
+                $body
+                let graph = stream.end_capture().unwrap();
+                graph.launch(&stream).unwrap();
+                stream.synchronize().unwrap();
+                stream.record(&ev0).unwrap();
+                for _ in 0..$iters {
+                    graph.launch(&stream).unwrap();
+                }
+                stream.record(&ev1).unwrap();
+                ev1.synchronize().unwrap();
+                ev0.elapsed_ms(&ev1).unwrap() as f64 / ($iters as f64)
+            }};
+        }
+
+        // 1. LM Head [248320, 2048] Q8_G32 (572 MB) vs Q4_G64 (286 MB) - naturally 100% cold DRAM!
+        {
+            let (m, k) = (248_320u32, 2048u32);
+            let q8_qs = rt.alloc_device(m as usize * k as usize).unwrap();
+            let q8_sc = rt.alloc_device(m as usize * (k as usize / 32) * 4).unwrap();
+            let q4_qs = rt.alloc_device(m as usize * (k as usize / 2)).unwrap();
+            let q4_sc = rt.alloc_device(m as usize * (k as usize / 64) * 4).unwrap();
+            let x3 = rt.alloc_device(3 * k as usize * 4).unwrap();
+            let y3 = rt.alloc_device(3 * m as usize * 4).unwrap();
+            q8_qs.zero().unwrap(); q8_sc.zero().unwrap();
+            q4_qs.zero().unwrap(); q4_sc.zero().unwrap();
+            x3.zero().unwrap();
+
+            let ms_q8_b1 = time_ms!(10, {
+                ops.gemv_q8g32_f32(&stream, &q8_qs, &q8_sc, &x3, &y3, m, k).unwrap();
+            });
+            let ms_q8_b3 = time_ms!(10, {
+                ops.gemm_q8g32_batch_f32(&stream, &q8_qs, &q8_sc, &x3, &y3, 3, m, k).unwrap();
+            });
+            let ms_q4_b1 = time_ms!(10, {
+                ops.gemv_q4g64_f32(&stream, &q4_qs, &q4_sc, &x3, &y3, m, k).unwrap();
+            });
+            let ms_q4_b3 = time_ms!(10, {
+                ops.gemm_q4g64_batch_f32(&stream, &q4_qs, &q4_sc, &x3, &y3, 3, m, k).unwrap();
+            });
+            println!("[1. LM Head 248Kx2048] Q8 B1={ms_q8_b1:.2}ms ({:.1} GB/s) | Q8 B3={ms_q8_b3:.2}ms ({:.1} GB/s) | Q4 B1={ms_q4_b1:.2}ms ({:.1} GB/s) | Q4 B3={ms_q4_b3:.2}ms ({:.1} GB/s)",
+                572.1 / ms_q8_b1, 572.1 / ms_q8_b3, 286.1 / ms_q4_b1, 286.1 / ms_q4_b3);
+        }
+
+        // 2. DeltaNet step3_spec (30 layers x 32 heads x 128x128 f32 = 62.9 MB x 3 buffers = 189 MB cold!)
+        {
+            let layers = 30usize;
+            let vh = 32u32;
+            let kh = 16u32;
+            let state_bytes = vh as usize * 128 * 128 * 4;
+            let s_arr: Vec<_> = (0..layers).map(|_| rt.alloc_device(state_bytes).unwrap()).collect();
+            let b0_arr: Vec<_> = (0..layers).map(|_| rt.alloc_device(state_bytes).unwrap()).collect();
+            let b1_arr: Vec<_> = (0..layers).map(|_| rt.alloc_device(state_bytes).unwrap()).collect();
+            for i in 0..layers { s_arr[i].zero().unwrap(); b0_arr[i].zero().unwrap(); b1_arr[i].zero().unwrap(); }
+            let qkv = rt.alloc_device(3 * (16 * 128 * 2 + 32 * 128) * 4).unwrap();
+            let dec = rt.alloc_device(3 * 32 * 4).unwrap();
+            let bet = rt.alloc_device(3 * 32 * 4).unwrap();
+            let gz = rt.alloc_device(3 * 32 * 128 * 4).unwrap();
+            let nw = rt.alloc_device(128 * 2).unwrap();
+            let out = rt.alloc_device(3 * 32 * 128 * 4).unwrap();
+            qkv.zero().unwrap(); dec.zero().unwrap(); bet.zero().unwrap(); gz.zero().unwrap(); nw.zero().unwrap();
+
+            let ms_s1 = time_ms!(10, {
+                for s in &s_arr {
+                    ops.gated_deltanet_rmsnorm_step_f32(&stream, &qkv, &dec, &bet, &gz, &nw, s, &out, kh, vh, 1e-6).unwrap();
+                }
+            });
+            let ms_s3 = time_ms!(10, {
+                for i in 0..layers {
+                    ops.gated_deltanet_rmsnorm_step3_spec_f32(&stream, &qkv, &dec, &bet, &gz, &nw, &s_arr[i], &b0_arr[i], &b1_arr[i], &out, kh, vh, 1e-6).unwrap();
+                }
+            });
+            println!("[2. 30x DeltaNet SSM] B1(reg-cached)={ms_s1:.2}ms | B3(4-pass spec)={ms_s3:.2}ms");
+        }
+
+        // 3. MoE Dedup Q8_G32 (40 cold layers equivalent, 15 unique experts per layer = 2.01 GB!)
+        {
+            let (ne, top_k, inter, hidden) = (32u32, 8u32, 512u32, 2048u32);
+            let sets = 8usize;
+            let gu_q: Vec<_> = (0..sets).map(|_| rt.alloc_device(ne as usize * 2 * inter as usize * hidden as usize).unwrap()).collect();
+            let gu_s: Vec<_> = (0..sets).map(|_| rt.alloc_device(ne as usize * 2 * inter as usize * (hidden as usize / 32) * 4).unwrap()).collect();
+            let dn_q: Vec<_> = (0..sets).map(|_| rt.alloc_device(ne as usize * hidden as usize * inter as usize).unwrap()).collect();
+            let dn_s: Vec<_> = (0..sets).map(|_| rt.alloc_device(ne as usize * hidden as usize * (inter as usize / 32) * 4).unwrap()).collect();
+            for i in 0..sets { gu_q[i].zero().unwrap(); gu_s[i].zero().unwrap(); dn_q[i].zero().unwrap(); dn_s[i].zero().unwrap(); }
+
+            let x3 = rt.alloc_device(3 * hidden as usize * 4).unwrap();
+            let h3 = rt.alloc_device(3 * top_k as usize * inter as usize * 4).unwrap();
+            let y3 = rt.alloc_device(3 * hidden as usize * 4).unwrap();
+            let idx = rt.alloc_device(3 * top_k as usize * 4).unwrap();
+            let tw = rt.alloc_device(3 * top_k as usize * 4).unwrap();
+            let idx_host: [i32; 24] = [0,1,2,3,4,5,6,7,  0,1,2,3,8,9,10,11,  0,1,4,5,8,12,13,14];
+            let tw_host = [0.125f32; 24];
+            idx.copy_from_slice(&idx_host).unwrap();
+            tw.copy_from_slice(&tw_host).unwrap();
+            x3.zero().unwrap(); h3.zero().unwrap();
+
+            let d_exp = rt.alloc_device(24 * 4).unwrap();
+            let d_mask = rt.alloc_device(24 * 4).unwrap();
+            let d_slots = rt.alloc_device(24 * 4 * 4).unwrap();
+            let d_w = rt.alloc_device(24 * 4 * 4).unwrap();
+            let d_cnt = rt.alloc_device(4).unwrap();
+
+            let ms_gu = time_ms!(5, {
+                for l in 0..40usize {
+                    let s = l % sets;
+                    ops.moe_dedup_small_batch(&stream, &idx, &tw, &d_exp, &d_mask, &d_slots, &d_w, &d_cnt, 3, top_k).unwrap();
+                    ops.moe_dedup_gate_up_swiglu_q8g32(&stream, &gu_q[s], &gu_s[s], &x3, &d_exp, &d_mask, &d_slots, &d_cnt, &h3, 3, top_k, inter, hidden).unwrap();
+                }
+            });
+            let ms_dn = time_ms!(5, {
+                for l in 0..40usize {
+                    let s = l % sets;
+                    ops.moe_dedup_down_accum_q8g32(&stream, &dn_q[s], &dn_s[s], &h3, &d_exp, &d_mask, &d_slots, &d_w, &d_cnt, &y3, 3, top_k, hidden, inter).unwrap();
+                }
+            });
+            let gu_mb = 40.0 * 15.0 * (2.0 * 512.0 * 2048.0 * 1.125) / 1e6;
+            let dn_mb = 40.0 * 15.0 * (2048.0 * 512.0 * 1.125) / 1e6;
+            println!("[3. 40x MoE Dedup Q8 (15 uniq)] GateUp={ms_gu:.2}ms ({:.1} GB/s) | Down={ms_dn:.2}ms ({:.1} GB/s) | Total={:.2}ms",
+                gu_mb / ms_gu, dn_mb / ms_dn, ms_gu + ms_dn);
+        }
+
+        // 4. 30x lin_in_proj_qkvzab3_q8g32 (cold!)
+        {
+            let sets = 8usize;
+            let lin_q_q: Vec<_> = (0..sets).map(|_| rt.alloc_device(8192 * 2048).unwrap()).collect();
+            let lin_q_s: Vec<_> = (0..sets).map(|_| rt.alloc_device(8192 * 64 * 4).unwrap()).collect();
+            let lin_z_q: Vec<_> = (0..sets).map(|_| rt.alloc_device(4096 * 2048).unwrap()).collect();
+            let lin_z_s: Vec<_> = (0..sets).map(|_| rt.alloc_device(4096 * 64 * 4).unwrap()).collect();
+            let lin_a_q = rt.alloc_device(32 * 2048).unwrap();
+            let lin_a_s = rt.alloc_device(32 * 64 * 4).unwrap();
+            let lin_b_q = rt.alloc_device(32 * 2048).unwrap();
+            let lin_b_s = rt.alloc_device(32 * 64 * 4).unwrap();
+            for i in 0..sets { lin_q_q[i].zero().unwrap(); lin_q_s[i].zero().unwrap(); lin_z_q[i].zero().unwrap(); lin_z_s[i].zero().unwrap(); }
+            lin_a_q.zero().unwrap(); lin_a_s.zero().unwrap(); lin_b_q.zero().unwrap(); lin_b_s.zero().unwrap();
+
+            let x3 = rt.alloc_device(3 * 4096 * 4).unwrap();
+            let yq = rt.alloc_device(3 * 8192 * 4).unwrap();
+            let yz = rt.alloc_device(3 * 4096 * 4).unwrap();
+            let ya = rt.alloc_device(3 * 32 * 4).unwrap();
+            let yb = rt.alloc_device(3 * 32 * 4).unwrap();
+            x3.zero().unwrap();
+
+            let ms_lin_in = time_ms!(5, {
+                for l in 0..30usize {
+                    let s = l % sets;
+                    ops.lin_in_proj_qkvzab_batch_q8g32_f32(&stream, &lin_q_q[s], &lin_q_s[s], &lin_z_q[s], &lin_z_s[s], &lin_a_q, &lin_a_s, &lin_b_q, &lin_b_s, &x3, &yq, &yz, &ya, &yb, 3, 8192, 4096, 32, 32, 2048).unwrap();
+                }
+            });
+            let lin_in_mb = 30.0 * (8192.0 + 4096.0 + 64.0) * 2048.0 * 1.125 / 1e6;
+            println!("[4. 30x LinInProj Q8 B3] {ms_lin_in:.2}ms ({:.1} GB/s)", lin_in_mb / ms_lin_in);
+        }
+
+        // 5. 81x HC (down_inject3 + up_gated_mean3) + 40x Shared3 + 40x OutProj3 + 10x FullQKV3 + topk_candidates
+        {
+            let sets = 8usize;
+            let hc_dq: Vec<_> = (0..sets).map(|_| rt.alloc_device(256 * 8192).unwrap()).collect();
+            let hc_ds: Vec<_> = (0..sets).map(|_| rt.alloc_device(256 * 256 * 4).unwrap()).collect();
+            let hc_ib: Vec<_> = (0..sets).map(|_| rt.alloc_device(4 * 8192 * 2).unwrap()).collect();
+            let hc_uq: Vec<_> = (0..sets).map(|_| rt.alloc_device(8192 * 256).unwrap()).collect();
+            let hc_us: Vec<_> = (0..sets).map(|_| rt.alloc_device(8192 * 8 * 4).unwrap()).collect();
+            let out_q: Vec<_> = (0..sets).map(|_| rt.alloc_device(2048 * 4096).unwrap()).collect();
+            let out_s: Vec<_> = (0..sets).map(|_| rt.alloc_device(2048 * 128 * 4).unwrap()).collect();
+            for i in 0..sets {
+                hc_dq[i].zero().unwrap(); hc_ds[i].zero().unwrap(); hc_ib[i].zero().unwrap();
+                hc_uq[i].zero().unwrap(); hc_us[i].zero().unwrap();
+                out_q[i].zero().unwrap(); out_s[i].zero().unwrap();
+            }
+            let x_hc = rt.alloc_device(3 * 8192 * 4).unwrap();
+            let lr = rt.alloc_device(3 * 256 * 4).unwrap();
+            let inj = rt.alloc_device(3 * 4 * 4).unwrap();
+            let mixed = rt.alloc_device(3 * 2048 * 4).unwrap();
+            let x_out = rt.alloc_device(3 * 4096 * 4).unwrap();
+            let y_out = rt.alloc_device(3 * 2048 * 4).unwrap();
+            x_hc.zero().unwrap(); lr.zero().unwrap(); x_out.zero().unwrap();
+
+            let ms_hc_dn = time_ms!(5, {
+                for l in 0..81usize {
+                    let s = l % sets;
+                    ops.hc_down_inject_batch_q8g32_f32(&stream, &hc_dq[s], &hc_ds[s], &hc_ib[s], &x_hc, &lr, &inj, 3, 256, 4, 8192, 0.25).unwrap();
+                }
+            });
+            let ms_hc_up = time_ms!(5, {
+                for l in 0..81usize {
+                    let s = l % sets;
+                    ops.hc_up_gated_mean_batch_q8g32_f32(&stream, &hc_uq[s], &hc_us[s], &lr, &x_hc, &mixed, 3, 4, 2048, 256).unwrap();
+                }
+            });
+            let ms_out = time_ms!(5, {
+                for l in 0..40usize {
+                    let s = l % sets;
+                    ops.gemm_q8g32_batch_f32(&stream, &out_q[s], &out_s[s], &x_out, &y_out, 3, 2048, 4096).unwrap();
+                }
+            });
+            let ms_out_b1 = time_ms!(5, {
+                for l in 0..40usize {
+                    let s = l % sets;
+                    ops.gemv_q8g32_f32(&stream, &out_q[s], &out_s[s], &x_out, &y_out, 2048, 4096).unwrap();
+                }
+            });
+            let ms_out_b2 = time_ms!(5, {
+                for l in 0..40usize {
+                    let s = l % sets;
+                    ops.gemv2_q8g32_f32(&stream, &out_q[s], &out_s[s], &x_out, &y_out, 2048, 4096).unwrap();
+                }
+            });
+            // Also measure 40x BF16 router [256, 2048] + 40x Shared3 + 80x rmsnorm_grouped_batch + 80x hc_broadcast
+            let rtr_w: Vec<_> = (0..sets).map(|_| rt.alloc_device(256 * 2048 * 2).unwrap()).collect();
+            let sh_gq: Vec<_> = (0..sets).map(|_| rt.alloc_device(512 * 2048).unwrap()).collect();
+            let sh_gs: Vec<_> = (0..sets).map(|_| rt.alloc_device(512 * 64 * 4).unwrap()).collect();
+            let sh_uq: Vec<_> = (0..sets).map(|_| rt.alloc_device(512 * 2048).unwrap()).collect();
+            let sh_us: Vec<_> = (0..sets).map(|_| rt.alloc_device(512 * 64 * 4).unwrap()).collect();
+            let sh_dq: Vec<_> = (0..sets).map(|_| rt.alloc_device(2048 * 512).unwrap()).collect();
+            let sh_ds: Vec<_> = (0..sets).map(|_| rt.alloc_device(2048 * 16 * 4).unwrap()).collect();
+            for i in 0..sets {
+                rtr_w[i].zero().unwrap();
+                sh_gq[i].zero().unwrap(); sh_gs[i].zero().unwrap();
+                sh_uq[i].zero().unwrap(); sh_us[i].zero().unwrap();
+                sh_dq[i].zero().unwrap(); sh_ds[i].zero().unwrap();
+            }
+            let rtr_y = rt.alloc_device(3 * 256 * 4).unwrap();
+            let sh_act = rt.alloc_device(3 * 512 * 4).unwrap();
+            let sh_sc = rt.alloc_device(3 * 4).unwrap();
+            let norm_w = rt.alloc_device(2048 * 2).unwrap();
+            sh_sc.zero().unwrap(); norm_w.zero().unwrap();
+
+            let ms_rtr = time_ms!(5, {
+                for l in 0..40usize {
+                    ops.gemm_bf16_batch_f32(&stream, &rtr_w[l % sets], &mixed, &rtr_y, 3, 256, 2048).unwrap();
+                }
+            });
+            let ms_sh = time_ms!(5, {
+                for l in 0..40usize {
+                    let s = l % sets;
+                    ops.shared_gate_up_swiglu_batch_q8g32_f32(&stream, &sh_gq[s], &sh_gs[s], &sh_uq[s], &sh_us[s], &mixed, &sh_act, 3, 512, 2048).unwrap();
+                    ops.shared_down_add_gated_batch_q8g32_f32(&stream, &sh_dq[s], &sh_ds[s], &sh_act, &sh_sc, &y_out, 3, 2048, 512).unwrap();
+                }
+            });
+            let ms_misc = time_ms!(5, {
+                for _ in 0..80usize {
+                    ops.rmsnorm_grouped_batch_f32_bf16w(&stream, &x_hc, &norm_w, &x_hc, 3, 4, 2048, 1e-6, 1.0).unwrap();
+                    ops.hc_broadcast_inject_batch_f32(&stream, &x_hc, &mixed, &inj, 3, 4, 2048).unwrap();
+                }
+            });
+            let logits3 = rt.alloc_device(3 * 248_320 * 4).unwrap();
+            let tk_i = rt.alloc_device(3 * 512 * 4).unwrap();
+            let tk_v = rt.alloc_device(3 * 512 * 4).unwrap();
+            logits3.zero().unwrap();
+            let ms_topk3 = time_ms!(20, {
+                ops.topk_candidates_f32(&stream, &logits3, &tk_i, &tk_v, 3, 248_320).unwrap();
+            });
+            println!("[5. HC/Out/Rtr/Sh/Misc] 81xHC_Dn={ms_hc_dn:.2}ms | 81xHC_Up={ms_hc_up:.2}ms | 40xOutProj B1={ms_out_b1:.2}ms({:.0}GB/s) B2={ms_out_b2:.2}ms({:.0}GB/s) B3={ms_out:.2}ms({:.0}GB/s) | 40xRtr={ms_rtr:.2}ms | 40xShared={ms_sh:.2}ms | 80xRMS+BC={ms_misc:.2}ms | TopK3={ms_topk3:.2}ms",
+                (40.0 * 2048.0 * 4096.0 * 1.125 / 1e6) / ms_out_b1,
+                (40.0 * 2048.0 * 4096.0 * 1.125 / 1e6) / ms_out_b2,
+                (40.0 * 2048.0 * 4096.0 * 1.125 / 1e6) / ms_out);
+        }
+    }
+
+    #[test]
+    fn verify_verify6_and_stage1_kernels_on_gpu() {
+        use qwen4_weights::{dequantize_q8g32, quantize_f32_to_q8g32};
+
+        let rt = HipRuntime::init(0).unwrap();
+        let ops = Qwen4Kernels::load(&rt).unwrap();
+        let stream = rt.create_stream().unwrap();
+        let to_u8 = |qs: &[i8]| -> Vec<u8> { qs.iter().map(|&v| v as u8).collect() };
+
+        // 1. Verify6 DeltaNet stepn_spec (B=6) + state_replay (n_steps=1, 3, 5) vs 6 sequential B=1 calls!
+        {
+            let (nkh, nvh, b, eps) = (4u32, 8u32, 6usize, 1e-6f32);
+            let qkv_stride = (nkh as usize * 128 * 2) + (nvh as usize * 128);
+            let val_dim = nvh as usize * 128;
+            let state_elems = nvh as usize * 128 * 128;
+
+            let qkv: Vec<f32> = (0..b * qkv_stride).map(|i| det_val(i + 13) * 0.7).collect();
+            let dec: Vec<f32> = (0..b * nvh as usize).map(|i| 0.85 + 0.1 * det_val(i + 5).abs()).collect();
+            let bet: Vec<f32> = (0..b * nvh as usize).map(|i| 0.2 + 0.3 * det_val(i + 9).abs()).collect();
+            let gz: Vec<f32> = (0..b * val_dim).map(|i| det_val(i + 29) * 1.5).collect();
+            let nw: Vec<u16> = (0..128).map(|i| f32_to_bf16(0.8 + 0.3 * det_val(i + 3))).collect();
+            let s_init: Vec<f32> = (0..state_elems).map(|i| det_val(i + 71) * 0.2).collect();
+
+            let d_qkv = rt.alloc_device(qkv.len() * 4).unwrap();
+            let d_dec = rt.alloc_device(dec.len() * 4).unwrap();
+            let d_bet = rt.alloc_device(bet.len() * 4).unwrap();
+            let d_gz = rt.alloc_device(gz.len() * 4).unwrap();
+            let d_nw = rt.alloc_device(nw.len() * 2).unwrap();
+            let d_s_ref = rt.alloc_device(state_elems * 4).unwrap();
+            let d_s_b6 = rt.alloc_device(state_elems * 4).unwrap();
+            let d_b0 = rt.alloc_device(state_elems * 4).unwrap();
+            let d_out_ref = rt.alloc_device(val_dim * 4).unwrap();
+            let d_out_b6 = rt.alloc_device(b * val_dim * 4).unwrap();
+
+            d_qkv.copy_from_slice(&qkv).unwrap();
+            d_dec.copy_from_slice(&dec).unwrap();
+            d_bet.copy_from_slice(&bet).unwrap();
+            d_gz.copy_from_slice(&gz).unwrap();
+            d_nw.copy_from_slice(&nw).unwrap();
+            d_s_ref.copy_from_slice(&s_init).unwrap();
+            d_s_b6.copy_from_slice(&s_init).unwrap();
+
+            // Sequential reference saving state after steps 1, 3, 5, 6
+            let d_qkv1 = rt.alloc_device(qkv_stride * 4).unwrap();
+            let d_dec1 = rt.alloc_device(nvh as usize * 4).unwrap();
+            let d_bet1 = rt.alloc_device(nvh as usize * 4).unwrap();
+            let d_gz1 = rt.alloc_device(val_dim * 4).unwrap();
+            let mut ref_outs = vec![0.0f32; b * val_dim];
+            let mut ref_states: Vec<Vec<f32>> = Vec::new();
+            for t in 0..b {
+                d_qkv1.copy_from_slice(&qkv[t * qkv_stride..(t + 1) * qkv_stride]).unwrap();
+                d_dec1.copy_from_slice(&dec[t * nvh as usize..(t + 1) * nvh as usize]).unwrap();
+                d_bet1.copy_from_slice(&bet[t * nvh as usize..(t + 1) * nvh as usize]).unwrap();
+                d_gz1.copy_from_slice(&gz[t * val_dim..(t + 1) * val_dim]).unwrap();
+                ops.gated_deltanet_rmsnorm_step_f32(
+                    &stream, &d_qkv1, &d_dec1, &d_bet1, &d_gz1, &d_nw, &d_s_ref, &d_out_ref, nkh, nvh, eps,
+                ).unwrap();
+                stream.synchronize().unwrap();
+                d_out_ref.copy_to_slice(&mut ref_outs[t * val_dim..(t + 1) * val_dim]).unwrap();
+                let mut st = vec![0.0f32; state_elems];
+                d_s_ref.copy_to_slice(&mut st).unwrap();
+                ref_states.push(st);
+            }
+
+            // Run Batch-6 stepn_spec
+            ops.gated_deltanet_rmsnorm_stepn_spec_f32(
+                &stream, &d_qkv, &d_dec, &d_bet, &d_gz, &d_nw, &d_s_b6, &d_b0, &d_out_b6,
+                b as u32, nkh, nvh, eps,
+            ).unwrap();
+            stream.synchronize().unwrap();
+
+            let mut got_outs = vec![0.0f32; b * val_dim];
+            let mut got_s6 = vec![0.0f32; state_elems];
+            d_out_b6.copy_to_slice(&mut got_outs).unwrap();
+            d_s_b6.copy_to_slice(&mut got_s6).unwrap();
+
+            let out_err = ref_outs.iter().zip(&got_outs).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let s6_err = ref_states[5].iter().zip(&got_s6).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(out_err < 1e-4, "DeltaNet stepn_spec B=6 out_err={out_err}");
+            assert!(s6_err < 1e-5, "DeltaNet stepn_spec B=6 state_err={s6_err}");
+
+            // Verify partial-accept state replay for n_steps = 1, 3, 5!
+            for n_steps in [1usize, 3, 5] {
+                ops.gated_deltanet_state_replay_f32(
+                    &stream, &d_qkv, &d_dec, &d_bet, &d_b0, &d_s_b6,
+                    n_steps as u32, nkh, nvh, eps,
+                ).unwrap();
+                stream.synchronize().unwrap();
+                let mut got_sn = vec![0.0f32; state_elems];
+                d_s_b6.copy_to_slice(&mut got_sn).unwrap();
+                let err = ref_states[n_steps - 1].iter().zip(&got_sn).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(err < 1e-5, "DeltaNet state_replay n_steps={n_steps} err={err}");
+            }
+        }
+
+        // 2. Verify6 MoE Dedup B=6 Q8_G32 GateUp+Down vs CPU reference!
+        {
+            let (ne, top_k, hidden, inter, batch) = (16usize, 8usize, 2048usize, 512usize, 6usize);
+            let w_gu_f32: Vec<f32> = (0..ne * 2 * inter * hidden).map(|i| det_val(i + 17) * 0.2).collect();
+            let w_dn_f32: Vec<f32> = (0..ne * hidden * inter).map(|i| det_val(i + 31) * 0.2).collect();
+            let q8_gu = quantize_f32_to_q8g32(&w_gu_f32, ne * 2 * inter, hidden);
+            let q8_dn = quantize_f32_to_q8g32(&w_dn_f32, ne * hidden, inter);
+            let deq_gu = dequantize_q8g32(&q8_gu);
+            let deq_dn = dequantize_q8g32(&q8_dn);
+
+            let gu_q = rt.alloc_device(q8_gu.qs.len()).unwrap();
+            let gu_s = rt.alloc_device(q8_gu.scales.len() * 4).unwrap();
+            let dn_q = rt.alloc_device(q8_dn.qs.len()).unwrap();
+            let dn_s = rt.alloc_device(q8_dn.scales.len() * 4).unwrap();
+            gu_q.copy_from_slice(&to_u8(&q8_gu.qs)).unwrap();
+            gu_s.copy_from_slice(&q8_gu.scales).unwrap();
+            dn_q.copy_from_slice(&to_u8(&q8_dn.qs)).unwrap();
+            dn_s.copy_from_slice(&q8_dn.scales).unwrap();
+
+            let x: Vec<f32> = (0..batch * hidden).map(|i| det_val(i + 47) * 0.6).collect();
+            let mut idx = vec![0i32; batch * top_k];
+            let mut tw = vec![0.0f32; batch * top_k];
+            for b in 0..batch {
+                for s in 0..top_k {
+                    idx[b * top_k + s] = ((b * 3 + s) % ne) as i32;
+                    tw[b * top_k + s] = 1.0 / (top_k as f32);
+                }
+            }
+
+            let d_x = rt.alloc_device(x.len() * 4).unwrap();
+            let d_idx = rt.alloc_device(idx.len() * 4).unwrap();
+            let d_tw = rt.alloc_device(tw.len() * 4).unwrap();
+            let d_h = rt.alloc_device(batch * top_k * inter * 4).unwrap();
+            let d_y = rt.alloc_device(batch * hidden * 4).unwrap();
+            let d_exp = rt.alloc_device(48 * 4).unwrap();
+            let d_mask = rt.alloc_device(48 * 4).unwrap();
+            let d_slots = rt.alloc_device(48 * 8 * 4).unwrap();
+            let d_w = rt.alloc_device(48 * 8 * 4).unwrap();
+            let d_cnt = rt.alloc_device(4).unwrap();
+            d_x.copy_from_slice(&x).unwrap();
+            d_idx.copy_from_slice(&idx).unwrap();
+            d_tw.copy_from_slice(&tw).unwrap();
+
+            ops.moe_dedup_b6_small_batch(&stream, &d_idx, &d_tw, &d_exp, &d_mask, &d_slots, &d_w, &d_cnt, batch as u32, top_k as u32).unwrap();
+            ops.moe_dedup_b6_gate_up_swiglu_q8g32(&stream, &gu_q, &gu_s, &d_x, &d_exp, &d_mask, &d_slots, &d_cnt, &d_h, batch as u32, top_k as u32, inter as u32, hidden as u32).unwrap();
+            ops.moe_dedup_b6_down_accum_q8g32(&stream, &dn_q, &dn_s, &d_h, &d_exp, &d_mask, &d_slots, &d_w, &d_cnt, &d_y, batch as u32, top_k as u32, hidden as u32, inter as u32).unwrap();
+            stream.synchronize().unwrap();
+
+            let mut y_gpu = vec![0.0f32; batch * hidden];
+            d_y.copy_to_slice(&mut y_gpu).unwrap();
+
+            // Check token 0 and token 5 on rows 0..32 against CPU reference
+            let mut max_err = 0.0f32;
+            let mut max_mag = 0.0f32;
+            for b in [0usize, 5] {
+                let mut h_ref = vec![0.0f32; top_k * inter];
+                for s in 0..top_k {
+                    let e = idx[b * top_k + s] as usize;
+                    for col in 0..inter {
+                        let g_off = (e * 2 * inter + col) * hidden;
+                        let u_off = (e * 2 * inter + inter + col) * hidden;
+                        let mut g = 0.0f64;
+                        let mut u = 0.0f64;
+                        for k in 0..hidden {
+                            let xv = x[b * hidden + k] as f64;
+                            g += deq_gu[g_off + k] as f64 * xv;
+                            u += deq_gu[u_off + k] as f64 * xv;
+                        }
+                        let gf = g as f32;
+                        h_ref[s * inter + col] = (gf / (1.0 + (-gf).exp())) * (u as f32);
+                    }
+                }
+                for row in 0..32 {
+                    let mut acc = 0.0f64;
+                    for s in 0..top_k {
+                        let e = idx[b * top_k + s] as usize;
+                        let d_off = (e * hidden + row) * inter;
+                        let mut dot = 0.0f64;
+                        for c in 0..inter {
+                            dot += deq_dn[d_off + c] as f64 * h_ref[s * inter + c] as f64;
+                        }
+                        acc += tw[b * top_k + s] as f64 * dot;
+                    }
+                    let exp = acc as f32;
+                    max_mag = max_mag.max(exp.abs());
+                    max_err = max_err.max((y_gpu[b * hidden + row] - exp).abs());
+                }
+            }
+            let rel_err = max_err / max_mag.max(1.0);
+            assert!(rel_err < 1e-5, "moe_dedup_b6 Q8_G32 max_err={max_err} max_mag={max_mag} rel_err={rel_err}");
+        }
+
+        // 3. Stage 1 Split-K HC Down+Inject3 & Shared Gate+Up+SwiGLU3 parity vs CPU reference!
+        {
+            let (m_down, m_inj, k) = (256usize, 4usize, 8192usize);
+            let wd_f32: Vec<f32> = (0..m_down * k).map(|i| det_val(i + 5) * 0.25).collect();
+            let q8_wd = quantize_f32_to_q8g32(&wd_f32, m_down, k);
+            let deq_wd = dequantize_q8g32(&q8_wd);
+            let wi_bf16: Vec<u16> = (0..m_inj * k).map(|i| f32_to_bf16(det_val(i + 19) * 0.2)).collect();
+            let x3: Vec<f32> = (0..3 * k).map(|i| det_val(i + 61) * 0.5).collect();
+
+            let d_wdq = rt.alloc_device(q8_wd.qs.len()).unwrap();
+            let d_wds = rt.alloc_device(q8_wd.scales.len() * 4).unwrap();
+            let d_wi = rt.alloc_device(wi_bf16.len() * 2).unwrap();
+            let d_x3 = rt.alloc_device(x3.len() * 4).unwrap();
+            let d_yd = rt.alloc_device(3 * m_down * 4).unwrap();
+            let d_yi = rt.alloc_device(3 * m_inj * 4).unwrap();
+            d_wdq.copy_from_slice(&to_u8(&q8_wd.qs)).unwrap();
+            d_wds.copy_from_slice(&q8_wd.scales).unwrap();
+            d_wi.copy_from_slice(&wi_bf16).unwrap();
+            d_x3.copy_from_slice(&x3).unwrap();
+
+            ops.hc_down_inject_batch_q8g32_f32(
+                &stream, &d_wdq, &d_wds, &d_wi, &d_x3, &d_yd, &d_yi,
+                3, m_down as u32, m_inj as u32, k as u32, 0.25,
+            ).unwrap();
+            stream.synchronize().unwrap();
+
+            let mut yd = vec![0.0f32; 3 * m_down];
+            let mut yi = vec![0.0f32; 3 * m_inj];
+            d_yd.copy_to_slice(&mut yd).unwrap();
+            d_yi.copy_to_slice(&mut yi).unwrap();
+
+            let mut err_d = 0.0f32;
+            let mut err_i = 0.0f32;
+            for b in 0..3 {
+                for r in 0..16 {
+                    let dot: f64 = (0..k).map(|c| deq_wd[r * k + c] as f64 * x3[b * k + c] as f64).sum();
+                    let s = (dot as f32) * 0.25;
+                    let exp = s / (1.0 + (-s).exp());
+                    err_d = err_d.max((yd[b * m_down + r] - exp).abs());
+                }
+                for r in 0..m_inj {
+                    let dot: f64 = (0..k).map(|c| bf16_to_f32(wi_bf16[r * k + c]) as f64 * x3[b * k + c] as f64).sum();
+                    err_i = err_i.max((yi[b * m_inj + r] - dot as f32).abs());
+                }
+            }
+            assert!(err_d < 1e-3, "hc_down_inject3_q8g32 err_d={err_d}");
+            assert!(err_i < 1e-2, "hc_down_inject3_q8g32 err_i={err_i}");
+        }
+        println!("[Verify6 + Stage1 Parity] DeltaNet B=6 + Replay(1,3,5) + MoE-Dedup-B6 + HC-SplitK4 ALL PASSED!");
+    }

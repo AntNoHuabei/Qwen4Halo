@@ -349,6 +349,8 @@ pub struct GpuPleLayer {
     pub backup_token_history: [u32; 2],
     /// Snapshot of `token_history` after token 1 in Batch-3 speculative verify
     pub backup1_token_history: [u32; 2],
+    /// Snapshots of `token_history` after each token `0..6` in Batch-6 speculative verify
+    pub backup_token_histories: [[u32; 2]; 6],
 }
 
 impl GpuPleLayer {
@@ -430,6 +432,7 @@ impl GpuPleLayer {
             token_history: [eos_id, eos_id],
             backup_token_history: [eos_id, eos_id],
             backup1_token_history: [eos_id, eos_id],
+            backup_token_histories: [[eos_id, eos_id]; 6],
         })
     }
 
@@ -440,6 +443,7 @@ impl GpuPleLayer {
         self.token_history = [self.eos_id, self.eos_id];
         self.backup_token_history = [self.eos_id, self.eos_id];
         self.backup1_token_history = [self.eos_id, self.eos_id];
+        self.backup_token_histories = [[self.eos_id, self.eos_id]; 6];
         Ok(())
     }
 
@@ -450,6 +454,7 @@ impl GpuPleLayer {
         self.token_history = [self.eos_id, self.eos_id];
         self.backup_token_history = [self.eos_id, self.eos_id];
         self.backup1_token_history = [self.eos_id, self.eos_id];
+        self.backup_token_histories = [[self.eos_id, self.eos_id]; 6];
         Ok(())
     }
 
@@ -482,6 +487,21 @@ impl GpuPleLayer {
         out.extend_from_slice(&self.lookup_embedding_f32(tok1, heads_per_ngram));
         self.backup1_token_history = self.token_history;
         out.extend_from_slice(&self.lookup_embedding_f32(tok2, heads_per_ngram));
+        out
+    }
+
+    /// Lookup PLE embeddings for six consecutive tokens (`toks[0..6]`), recording exact
+    /// `backup_token_histories[i]` right after `toks[i]` for lossless partial-accept rollback!
+    pub fn lookup_embedding6_f32(
+        &mut self,
+        toks: &[u32; 6],
+        heads_per_ngram: usize,
+    ) -> Vec<f32> {
+        let mut out = Vec::with_capacity(6 * self.head_vocab_sizes.len() * self.head_dim);
+        for (i, &tok) in toks.iter().enumerate() {
+            out.extend_from_slice(&self.lookup_embedding_f32(tok, heads_per_ngram));
+            self.backup_token_histories[i] = self.token_history;
+        }
         out
     }
 
@@ -964,7 +984,7 @@ impl PrefillBatchScratch {
             moe_exp_tokens: rt.alloc_device(tc.num_experts * b * 4)?,
             moe_exp_slots: rt.alloc_device(tc.num_experts * b * 4)?,
             moe_exp_weights: rt.alloc_device(tc.num_experts * b * 4)?,
-            dedup_mask: rt.alloc_device(128)?,
+            dedup_mask: rt.alloc_device(256)?,
             shared_act_buf: rt.alloc_device(b * tc.shared_expert_intermediate_size * 4)?,
             shared_up_buf: rt.alloc_device(b * tc.shared_expert_intermediate_size * 4)?,
             shared_down_buf: rt.alloc_device(b * tc.hidden_size * 4)?,

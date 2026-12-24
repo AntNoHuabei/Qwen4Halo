@@ -151,11 +151,18 @@ pub struct Qwen4Model {
     pub(super) verify2_graph: Option<HipGraphExec>,
     /// Captured full-model Batch-3 Verify HIP Graph for Multi-Step MTP K=2 (reuses `prefill_scratch`)
     pub(super) verify3_graph: Option<HipGraphExec>,
-    pub(super) logits3_dev: DeviceBuffer,
-    pub(super) argmax3_out_dev: DeviceBuffer,
-    pub(super) pos3_dev: DeviceBuffer,
-    pub(super) topk_idx_dev: DeviceBuffer, // [3, 512] u32
-    pub(super) topk_val_dev: DeviceBuffer, // [3, 512] f32
+    /// Captured full-model Batch-6 Verify HIP Graph for Prompt-Lookup / K=5 (reuses `prefill_scratch`)
+    pub(super) verify6_graph: Option<HipGraphExec>,
+    pub(super) verify6_qkv_save: Vec<DeviceBuffer>,      // 30 x [6, 8192] f32 (~5.9 MB)
+    pub(super) verify6_conv_out_save: Vec<DeviceBuffer>, // 30 x [6, 8192] f32 (~5.9 MB)
+    pub(super) verify6_decay_save: Vec<DeviceBuffer>,    // 30 x [6, 32] f32
+    pub(super) verify6_beta_save: Vec<DeviceBuffer>,     // 30 x [6, 32] f32
+    pub(super) verify6_ple_norm_save: DeviceBuffer,      // [6, 8192] f32 (~196 KB)
+    pub(super) logits3_dev: DeviceBuffer,                // [6, vocab] f32 (shared by Verify3 & Verify6!)
+    pub(super) argmax3_out_dev: DeviceBuffer,            // [6] u32
+    pub(super) pos3_dev: DeviceBuffer,                   // [6] i32
+    pub(super) topk_idx_dev: DeviceBuffer,               // [6, 512] u32
+    pub(super) topk_val_dev: DeviceBuffer,               // [6, 512] f32
     prefill_scratch: PrefillBatchScratch,
     pub seq_pos: usize,
     /// M-RoPE position offset (`next_3d_pos - seq_pos`) accumulated after multimodal vision tokens.
@@ -400,13 +407,13 @@ impl Qwen4Model {
             full_v: rt.alloc_device(kv_dim * 4)?,
             full_attn_out: rt.alloc_device(q_dim * 4)?,
             flash_partial_o: rt.alloc_device(
-                3 * num_q_heads * (FLASH_DECODE_SPLITS as usize) * head_dim * 4,
+                6 * num_q_heads * (FLASH_DECODE_SPLITS as usize) * head_dim * 4,
             )?,
             flash_partial_m: rt.alloc_device(
-                3 * num_q_heads * (FLASH_DECODE_SPLITS as usize) * 4,
+                6 * num_q_heads * (FLASH_DECODE_SPLITS as usize) * 4,
             )?,
             flash_partial_l: rt.alloc_device(
-                3 * num_q_heads * (FLASH_DECODE_SPLITS as usize) * 4,
+                6 * num_q_heads * (FLASH_DECODE_SPLITS as usize) * 4,
             )?,
             router_logits: rt.alloc_device(num_experts * 4)?,
             topk_indices: rt.alloc_device(top_k * 4)?,
@@ -470,11 +477,25 @@ impl Qwen4Model {
             argmax2_out_dev: rt.alloc_device(2 * 4)?,
             verify2_graph: None,
             verify3_graph: None,
-            logits3_dev: rt.alloc_device(3 * vocab_size * 4)?,
-            argmax3_out_dev: rt.alloc_device(3 * 4)?,
-            pos3_dev: rt.alloc_device(3 * 4)?,
-            topk_idx_dev: rt.alloc_device(3 * TOPK_CANDIDATES_PER_ROW * 4)?,
-            topk_val_dev: rt.alloc_device(3 * TOPK_CANDIDATES_PER_ROW * 4)?,
+            verify6_graph: None,
+            verify6_qkv_save: (0..linear_idx)
+                .map(|_| rt.alloc_device(6 * conv_channels * 4))
+                .collect::<Result<Vec<_>, _>>()?,
+            verify6_conv_out_save: (0..linear_idx)
+                .map(|_| rt.alloc_device(6 * conv_channels * 4))
+                .collect::<Result<Vec<_>, _>>()?,
+            verify6_decay_save: (0..linear_idx)
+                .map(|_| rt.alloc_device(6 * lin_v_heads * 4))
+                .collect::<Result<Vec<_>, _>>()?,
+            verify6_beta_save: (0..linear_idx)
+                .map(|_| rt.alloc_device(6 * lin_v_heads * 4))
+                .collect::<Result<Vec<_>, _>>()?,
+            verify6_ple_norm_save: rt.alloc_device(6 * hc_hidden * 4)?,
+            logits3_dev: rt.alloc_device(6 * vocab_size * 4)?,
+            argmax3_out_dev: rt.alloc_device(6 * 4)?,
+            pos3_dev: rt.alloc_device(6 * 4)?,
+            topk_idx_dev: rt.alloc_device(6 * TOPK_CANDIDATES_PER_ROW * 4)?,
+            topk_val_dev: rt.alloc_device(6 * TOPK_CANDIDATES_PER_ROW * 4)?,
             prefill_scratch,
             seq_pos: 0,
             rope_pos_delta: 0,
@@ -546,6 +567,15 @@ impl Qwen4Model {
                     nkvh * hd,
                 )?,
                 (Some(p), 3) => self.ops.kv_cache_append3_posptr_f32(
+                    &self.stream,
+                    k_new,
+                    v_new,
+                    &self.kv_cache.k_caches[pool_idx],
+                    &self.kv_cache.v_caches[pool_idx],
+                    p,
+                    nkvh * hd,
+                )?,
+                (Some(p), 6) => self.ops.kv_cache_append6_posptr_f32(
                     &self.stream,
                     k_new,
                     v_new,
@@ -840,8 +870,11 @@ impl Qwen4Model {
         let k = TOPK_CANDIDATES_PER_ROW;
         let mut idx = vec![0u32; rows * k];
         let mut val = vec![0.0f32; rows * k];
-        self.topk_idx_dev.copy_to_slice_on(&self.stream, &mut idx)?;
-        self.topk_val_dev.copy_to_slice_on(&self.stream, &mut val)?;
+        unsafe {
+            self.topk_idx_dev.copy_to_slice_async_on(&self.stream, &mut idx)?;
+            self.topk_val_dev.copy_to_slice_async_on(&self.stream, &mut val)?;
+        }
+        self.stream.synchronize()?;
         Ok((0..rows)
             .map(|r| {
                 let off = r * k;

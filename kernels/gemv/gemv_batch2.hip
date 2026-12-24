@@ -570,9 +570,12 @@ extern "C" __global__ void gemv2_q8g32_f32(
     const float4* x1_f4 = reinterpret_cast<const float4*>(x + k);
 
     uint32_t num_u4 = k >> 4;
+    bool pow2 = (num_u4 & (num_u4 - 1u)) == 0u;
+    uint32_t k_phase = pow2 ? ((row & 7u) * 32u) : 0u;
     float acc0 = 0.0f;
     float acc1 = 0.0f;
-    for (uint32_t i = lane; i < num_u4; i += 32u) {
+    for (uint32_t step = lane; step < num_u4; step += 32u) {
+        uint32_t i = pow2 ? ((step + k_phase) & (num_u4 - 1u)) : step;
         uint4 wv = w_u4[i];
         float scale = s_row[i >> 1];
         float s0 = dot_i8x4_f4(wv.x, x0_f4[i * 4u + 0u])

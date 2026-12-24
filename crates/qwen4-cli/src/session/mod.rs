@@ -1013,7 +1013,37 @@ impl ChatSession {
     }
 }
 
-/// 1-Layer MTP 无损推测解码循环（支持 `mtp_steps == 0` 滑动窗口自适应 `K=1 <-> K=2`）。
+/// Zero-cost CPU Context N-gram Prompt-Lookup Drafter (< 0.02 ms!).
+/// Scans `cached_tokens` backwards (up to last 32K tokens) for an exact 4-gram suffix match
+/// of `[cached[len-3..len], next_tok]`, returning up to `max_draft` continuation tokens.
+/// 100% mathematically lossless for BOTH greedy (`temp=0`) and stochastic (`temp>0`, point-mass p=1.0)!
+fn prompt_lookup_draft(cached_tokens: &[u32], next_tok: u32, max_draft: usize) -> Vec<u32> {
+    const NGRAM: usize = 4;
+    const TAIL: usize = NGRAM - 1;
+    const WINDOW: usize = 32_768;
+    let len = cached_tokens.len();
+    if max_draft == 0 || len < TAIL + 2 {
+        return Vec::new();
+    }
+    let tail = &cached_tokens[len - TAIL..len];
+    let lo = len.saturating_sub(WINDOW).max(TAIL);
+    let mut pos = len - 2; // need at least 1 continuation token at pos + 1
+    while pos >= lo {
+        if cached_tokens[pos] == next_tok && cached_tokens[pos - TAIL..pos] == *tail {
+            let avail = (len - (pos + 1)).min(max_draft);
+            if avail >= 2 {
+                return cached_tokens[pos + 1..pos + 1 + avail].to_vec();
+            }
+        }
+        if pos == 0 {
+            break;
+        }
+        pos -= 1;
+    }
+    Vec::new()
+}
+
+/// 1-Layer MTP + Prompt-Lookup 无损推测解码循环（支持 `K=5` Batch-6 Verify 与自适应 `K=1 <-> K=2`）。
 fn decode_mtp_adaptive<F: FnMut(&str) -> Result<bool>>(
     model: &mut Qwen4Model,
     cached_tokens: &mut Vec<u32>,
@@ -1024,7 +1054,7 @@ fn decode_mtp_adaptive<F: FnMut(&str) -> Result<bool>>(
     emitter: &mut DecodeEmitter<'_, F>,
 ) -> Result<(usize, usize, usize, usize)> {
     let adaptive = mtp_steps == 0;
-    let mut active_k: usize = if adaptive { 1 } else { mtp_steps.clamp(1, 2) };
+    let mut active_k: usize = if adaptive { 2 } else { mtp_steps.clamp(1, 2) };
     let mut recent_d1: VecDeque<bool> = VecDeque::with_capacity(8);
     let mut recent_d2: VecDeque<bool> = VecDeque::with_capacity(8);
     let (mut mtp_hits, mut mtp_total, mut k1_steps, mut k2_steps) = (0, 0, 0, 0);
@@ -1037,6 +1067,114 @@ fn decode_mtp_adaptive<F: FnMut(&str) -> Result<bool>>(
         }
         if !emitter.emit(next_tok)? || emitter.generated_ids.len() >= max_gen {
             break;
+        }
+
+        // 0. Zero-cost Context N-gram Prompt-Lookup (0.00 ms GPU draft, up to K=5 -> 6 tok/step!)
+        let pl = prompt_lookup_draft(cached_tokens, next_tok, 5);
+        if pl.len() >= 3
+            && emitter.generated_ids.len() + 5 < max_gen
+            && model.seq_pos + 6 < max_seq
+        {
+            let mut toks = [next_tok, pl[0], pl[1], pl[2], pl[2], pl[2]];
+            if pl.len() >= 4 {
+                toks[4] = pl[3];
+            }
+            if pl.len() >= 5 {
+                toks[5] = pl[4];
+            }
+            let preds = model.forward_verify6_greedy(&toks, true)?;
+            mtp_total += 1;
+            k2_steps += 1;
+            cached_tokens.push(next_tok);
+
+            let mut accepted_raw = 0usize;
+            for (i, &dtok) in pl.iter().enumerate() {
+                if preds[i] == dtok {
+                    accepted_raw += 1;
+                } else {
+                    break;
+                }
+            }
+
+            let mut committed = 0usize;
+            let mut stopped = false;
+            for &dtok in &pl[..accepted_raw] {
+                committed += 1;
+                cached_tokens.push(dtok);
+                if emitter.is_eos(dtok) {
+                    emitter.finish_reason = "stop".to_string();
+                    stopped = true;
+                    break;
+                }
+                if !emitter.emit(dtok)? {
+                    stopped = true;
+                    break;
+                }
+            }
+            model.commit_verify6_step(committed)?;
+            mtp_hits += committed;
+            if stopped {
+                break;
+            }
+            next_tok = preds[committed];
+            continue;
+        } else if pl.len() == 2
+            && emitter.generated_ids.len() + 2 < max_gen
+            && model.seq_pos + 3 < max_seq
+        {
+            let (d1, d2) = (pl[0], pl[1]);
+            let (v0, v1, v2) = model.forward_verify3_greedy_skip_mtp(next_tok, d1, d2)?;
+            mtp_total += 1;
+            k2_steps += 1;
+            let accepted = if v0 == d1 { if v1 == d2 { 2 } else { 1 } } else { 0 };
+            cached_tokens.push(next_tok);
+            match accepted {
+                2 => {
+                    if emitter.is_eos(d1) {
+                        model.commit_verify3_step(1, d1, d2)?;
+                        mtp_hits += 1;
+                        cached_tokens.push(d1);
+                        emitter.finish_reason = "stop".to_string();
+                        break;
+                    }
+                    if !emitter.emit(d1)? {
+                        model.commit_verify3_step(1, d1, d2)?;
+                        mtp_hits += 1;
+                        cached_tokens.push(d1);
+                        break;
+                    }
+                    model.commit_verify3_step(2, d1, d2)?;
+                    mtp_hits += 2;
+                    cached_tokens.push(d1);
+                    cached_tokens.push(d2);
+                    if emitter.is_eos(d2) {
+                        emitter.finish_reason = "stop".to_string();
+                        break;
+                    }
+                    if !emitter.emit(d2)? {
+                        break;
+                    }
+                    next_tok = v2;
+                }
+                1 => {
+                    model.commit_verify3_step(1, d1, d2)?;
+                    mtp_hits += 1;
+                    cached_tokens.push(d1);
+                    if emitter.is_eos(d1) {
+                        emitter.finish_reason = "stop".to_string();
+                        break;
+                    }
+                    if !emitter.emit(d1)? {
+                        break;
+                    }
+                    next_tok = v1;
+                }
+                _ => {
+                    model.commit_verify3_step(0, d1, d2)?;
+                    next_tok = v0;
+                }
+            }
+            continue;
         }
 
         if active_k >= 2 {
@@ -1060,8 +1198,8 @@ fn decode_mtp_adaptive<F: FnMut(&str) -> Result<bool>>(
                 push_window(&mut recent_d1, accepted >= 1);
                 push_window(&mut recent_d2, accepted == 2);
                 if recent_d1.len() >= 6
-                    && (win_rate(&recent_d1) < 0.65
-                        || (recent_d2.len() >= 4 && win_rate(&recent_d2) < 0.45))
+                    && (win_rate(&recent_d1) < 0.50
+                        || (recent_d2.len() >= 6 && win_rate(&recent_d2) < 0.25))
                 {
                     active_k = 1;
                     recent_d2.clear();
@@ -1134,7 +1272,7 @@ fn decode_mtp_adaptive<F: FnMut(&str) -> Result<bool>>(
 
             if adaptive {
                 push_window(&mut recent_d1, accepted);
-                if recent_d1.len() >= 6 && win_rate(&recent_d1) >= 0.78 {
+                if recent_d1.len() >= 6 && win_rate(&recent_d1) >= 0.65 {
                     active_k = 2;
                     recent_d2.clear();
                 }
@@ -1175,7 +1313,7 @@ fn decode_mtp_stochastic<F: FnMut(&str) -> Result<bool>>(
     emitter: &mut DecodeEmitter<'_, F>,
 ) -> Result<(usize, usize, usize, usize)> {
     let adaptive = mtp_steps == 0;
-    let mut active_k: usize = if mtp_steps >= 2 { 2 } else { 1 };
+    let mut active_k: usize = if adaptive || mtp_steps >= 2 { 2 } else { 1 };
     let mut recent_d1: VecDeque<bool> = VecDeque::with_capacity(8);
     let mut recent_d2: VecDeque<bool> = VecDeque::with_capacity(8);
     let (mut mtp_hits, mut mtp_total, mut k1_steps, mut k2_steps) = (0usize, 0usize, 0usize, 0usize);
@@ -1188,6 +1326,130 @@ fn decode_mtp_stochastic<F: FnMut(&str) -> Result<bool>>(
         }
         if !emitter.emit(next_tok)? || emitter.generated_ids.len() >= max_gen {
             break;
+        }
+
+        // 0. Zero-cost Context N-gram Prompt-Lookup (mathematically lossless via point-mass p(d)=1.0!)
+        let pl = prompt_lookup_draft(cached_tokens, next_tok, 5);
+        if pl.len() >= 3
+            && emitter.generated_ids.len() + 5 < max_gen
+            && model.seq_pos + 6 < max_seq
+        {
+            let mut toks = [next_tok, pl[0], pl[1], pl[2], pl[2], pl[2]];
+            if pl.len() >= 4 {
+                toks[4] = pl[3];
+            }
+            if pl.len() >= 5 {
+                toks[5] = pl[4];
+            }
+            let rows = model.forward_verify6_topk(&toks, true)?;
+            mtp_total += 1;
+            k2_steps += 1;
+            cached_tokens.push(next_tok);
+
+            let mut accepted_raw = 0usize;
+            let mut corr_tok: Option<u32> = None;
+            for (i, &dtok) in pl.iter().enumerate() {
+                let qi = sampler.distribution_from_candidates(&rows[i], &emitter.generated_ids);
+                match sampler.verify_speculative(dtok, &[(dtok, 1.0)], &qi) {
+                    Ok(_) => accepted_raw += 1,
+                    Err(corr) => {
+                        corr_tok = Some(corr);
+                        break;
+                    }
+                }
+            }
+
+            let mut committed = 0usize;
+            let mut stopped = false;
+            for &dtok in &pl[..accepted_raw] {
+                committed += 1;
+                cached_tokens.push(dtok);
+                if emitter.is_eos(dtok) {
+                    emitter.finish_reason = "stop".to_string();
+                    stopped = true;
+                    break;
+                }
+                if !emitter.emit(dtok)? {
+                    stopped = true;
+                    break;
+                }
+            }
+            model.commit_verify6_step(committed)?;
+            mtp_hits += committed;
+            if stopped {
+                break;
+            }
+            next_tok = match corr_tok {
+                Some(c) => c,
+                None => sampler.sample_from_candidates(&rows[committed], &emitter.generated_ids),
+            };
+            continue;
+        } else if pl.len() == 2
+            && emitter.generated_ids.len() + 2 < max_gen
+            && model.seq_pos + 3 < max_seq
+        {
+            let (d1, d2) = (pl[0], pl[1]);
+            let (q0_cands, q1_cands, q2_cands) =
+                model.forward_verify3_topk_skip_mtp(next_tok, d1, d2)?;
+            let q0 = sampler.distribution_from_candidates(&q0_cands, &emitter.generated_ids);
+            mtp_total += 1;
+            k2_steps += 1;
+            cached_tokens.push(next_tok);
+
+            match sampler.verify_speculative(d1, &[(d1, 1.0)], &q0) {
+                Ok(acc1) => {
+                    let q1 =
+                        sampler.distribution_from_candidates(&q1_cands, &emitter.generated_ids);
+                    match sampler.verify_speculative(d2, &[(d2, 1.0)], &q1) {
+                        Ok(acc2) => {
+                            if emitter.is_eos(acc1) {
+                                model.commit_verify3_step(1, acc1, acc2)?;
+                                mtp_hits += 1;
+                                cached_tokens.push(acc1);
+                                emitter.finish_reason = "stop".to_string();
+                                break;
+                            }
+                            if !emitter.emit(acc1)? {
+                                model.commit_verify3_step(1, acc1, acc2)?;
+                                mtp_hits += 1;
+                                cached_tokens.push(acc1);
+                                break;
+                            }
+                            model.commit_verify3_step(2, acc1, acc2)?;
+                            mtp_hits += 2;
+                            cached_tokens.push(acc1);
+                            cached_tokens.push(acc2);
+                            if emitter.is_eos(acc2) {
+                                emitter.finish_reason = "stop".to_string();
+                                break;
+                            }
+                            if !emitter.emit(acc2)? {
+                                break;
+                            }
+                            next_tok =
+                                sampler.sample_from_candidates(&q2_cands, &emitter.generated_ids);
+                        }
+                        Err(corr1) => {
+                            model.commit_verify3_step(1, acc1, d2)?;
+                            mtp_hits += 1;
+                            cached_tokens.push(acc1);
+                            if emitter.is_eos(acc1) {
+                                emitter.finish_reason = "stop".to_string();
+                                break;
+                            }
+                            if !emitter.emit(acc1)? {
+                                break;
+                            }
+                            next_tok = corr1;
+                        }
+                    }
+                }
+                Err(corr0) => {
+                    model.commit_verify3_step(0, d1, d2)?;
+                    next_tok = corr0;
+                }
+            }
+            continue;
         }
 
         let try_k2 = active_k == 2
@@ -1253,7 +1515,7 @@ fn decode_mtp_stochastic<F: FnMut(&str) -> Result<bool>>(
                             mtp_hits += 1;
                             if adaptive {
                                 push_window(&mut recent_d2, false);
-                                if recent_d2.len() >= 6 && win_rate(&recent_d2) < 0.45 {
+                                if recent_d2.len() >= 6 && win_rate(&recent_d2) < 0.25 {
                                     active_k = 1;
                                     recent_d1.clear();
                                 }
@@ -1274,7 +1536,7 @@ fn decode_mtp_stochastic<F: FnMut(&str) -> Result<bool>>(
                     model.commit_verify3_step(0, d1, d2)?;
                     if adaptive {
                         push_window(&mut recent_d2, false);
-                        if recent_d2.len() >= 6 && win_rate(&recent_d2) < 0.45 {
+                        if recent_d2.len() >= 6 && win_rate(&recent_d2) < 0.25 {
                             active_k = 1;
                             recent_d1.clear();
                         }
@@ -1312,7 +1574,7 @@ fn decode_mtp_stochastic<F: FnMut(&str) -> Result<bool>>(
                 mtp_hits += 1;
                 if adaptive {
                     push_window(&mut recent_d1, true);
-                    if recent_d1.len() >= 6 && win_rate(&recent_d1) >= 0.78 {
+                    if recent_d1.len() >= 6 && win_rate(&recent_d1) >= 0.65 {
                         active_k = 2;
                         recent_d2.clear();
                     }

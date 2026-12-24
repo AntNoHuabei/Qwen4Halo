@@ -349,6 +349,71 @@ impl DeviceBuffer {
         stream.synchronize()
     }
 
+    /// Stream-ordered async H2D copy WITHOUT synchronizing `stream`.
+    ///
+    /// # Safety
+    /// Caller MUST guarantee `src` remains alive and unmodified until `stream.synchronize()` completes.
+    pub unsafe fn copy_from_slice_async_on<T: Copy>(&self, stream: &HipStream, src: &[T]) -> Result<()> {
+        let bytes = unsafe {
+            std::slice::from_raw_parts(src.as_ptr() as *const u8, std::mem::size_of_val(src))
+        };
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        assert!(
+            bytes.len() <= self.len,
+            "copy_from_slice_async_on: src len {} > device buf len {}",
+            bytes.len(),
+            self.len
+        );
+        unsafe {
+            self.api.check(
+                "hipMemcpyAsync(H2D)",
+                (self.api.hipMemcpyAsync)(
+                    self.ptr,
+                    bytes.as_ptr() as *const c_void,
+                    bytes.len(),
+                    HIP_MEMCPY_HOST_TO_DEVICE,
+                    stream.raw(),
+                ),
+            )
+        }
+    }
+
+    /// Stream-ordered async D2H copy WITHOUT synchronizing `stream`.
+    ///
+    /// # Safety
+    /// Caller MUST guarantee `dst` remains alive and is not read until `stream.synchronize()` completes.
+    pub unsafe fn copy_to_slice_async_on<T: Copy>(&self, stream: &HipStream, dst: &mut [T]) -> Result<()> {
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                dst.as_mut_ptr() as *mut u8,
+                std::mem::size_of_val(dst),
+            )
+        };
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        assert!(
+            bytes.len() <= self.len,
+            "copy_to_slice_async_on: dst len {} > device buf len {}",
+            bytes.len(),
+            self.len
+        );
+        unsafe {
+            self.api.check(
+                "hipMemcpyAsync(D2H)",
+                (self.api.hipMemcpyAsync)(
+                    bytes.as_mut_ptr() as *mut c_void,
+                    self.ptr as *const c_void,
+                    bytes.len(),
+                    HIP_MEMCPY_DEVICE_TO_HOST,
+                    stream.raw(),
+                ),
+            )
+        }
+    }
+
     pub fn copy_from_slice<T: Copy>(&self, src: &[T]) -> Result<()> {
         let bytes = unsafe {
             std::slice::from_raw_parts(src.as_ptr() as *const u8, std::mem::size_of_val(src))
