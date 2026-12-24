@@ -849,4 +849,15 @@ impl Qwen4Model {
             })
             .collect())
     }
+
+    /// Pre-fault all mmap'd PLE N-gram shards into the OS page cache so cold Prefill & Decode
+    /// never stall on NVMe random 4 KB page faults. Returns `Some((total_bytes, shard_count, secs))`.
+    pub fn warmup_ple_ngram(&self) -> Option<(usize, usize, f64)> {
+        for layer in &self.layers {
+            if let Some(ref ple) = layer.ple {
+                return Some(ple.warmup_ngram_cache());
+            }
+        }
+        None
+    }
 }

@@ -33,6 +33,7 @@ struct ServerDefaults {
     mtp: bool,
     mtp_steps: usize,
     thinking: bool,
+    ngram_warmed: bool,
 }
 
 fn unix_timestamp() -> u64 {
@@ -142,6 +143,7 @@ fn handle_health(
             "cached_prefix_tokens": session.cached_len(),
             "checkpoint_count": session.checkpoints.len(),
             "checkpoint_bytes": session.checkpoints.total_bytes(),
+            "ple_ngram_warmed": cfg.ngram_warmed,
             "asr_available": asr.is_some(),
             "asr_provider": asr.map(|a| a.provider.as_str()).unwrap_or("disabled")
         }),
@@ -601,6 +603,7 @@ fn handle_client(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_openai_server(
     mut session: ChatSession,
     asr: Option<NpuAsrEngine>,
@@ -609,6 +612,7 @@ pub fn run_openai_server(
     default_mtp: bool,
     default_mtp_steps: usize,
     default_thinking: bool,
+    ngram_warmed: bool,
 ) -> Result<()> {
     let addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&addr)?;
@@ -616,6 +620,7 @@ pub fn run_openai_server(
         mtp: default_mtp,
         mtp_steps: default_mtp_steps,
         thinking: default_thinking,
+        ngram_warmed,
     };
     let mtp_ready = default_mtp && session.model.mtp.is_some();
 
@@ -638,6 +643,14 @@ pub fn run_openai_server(
             }
         } else {
             "disabled"
+        }
+    );
+    println!(
+        "PLE N-gram:     {}",
+        if ngram_warmed {
+            "WARMED (pre-faulted into OS page cache)"
+        } else {
+            "on-demand mmap (pass --warmup-ngram to pre-fault)"
         }
     );
     println!(

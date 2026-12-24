@@ -1077,10 +1077,7 @@ impl Qwen4Model {
             let mut has_ple_layer: Option<usize> = None;
             for (li, layer) in self.layers.iter_mut().enumerate() {
                 if let Some(ref mut ple) = layer.ple {
-                    let mut ple_flat = Vec::with_capacity(b * self.config.text_config.ple_embed_dim);
-                    for &tok in chunk {
-                        ple_flat.extend_from_slice(&ple.lookup_embedding_f32(tok, heads_per_ngram));
-                    }
+                    let ple_flat = ple.lookup_embedding_batch_f32(chunk, heads_per_ngram);
                     self.prefill_scratch.ple_embed.copy_from_slice_on(&self.stream, &ple_flat)?;
                     has_ple_layer = Some(li);
                     break;

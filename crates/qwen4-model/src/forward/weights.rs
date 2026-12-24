@@ -570,6 +570,157 @@ impl GpuPleLayer {
         }
         out
     }
+
+    /// Batch CPU lookup for Prefill chunks: computes token-history triples sequentially,
+    /// then performs BF16->F32 mmap lookups in parallel across up to 8 threads for high NVMe QD.
+    pub fn lookup_embedding_batch_f32(
+        &mut self,
+        tokens: &[u32],
+        heads_per_ngram: usize,
+    ) -> Vec<f32> {
+        let total_dim = self.head_vocab_sizes.len() * self.head_dim;
+        let mut out = vec![0.0f32; tokens.len() * total_dim];
+        if tokens.is_empty() || self.ngram_shards.is_none() {
+            for &tok in tokens {
+                self.token_history[0] = self.token_history[1];
+                self.token_history[1] = tok;
+            }
+            return out;
+        }
+
+        // 1. Roll history sequentially to produce exact (mix2, mix3) per token
+        let m0 = self.multipliers[0];
+        let m1 = self.multipliers[1];
+        let m2 = self.multipliers[2];
+        let mut mixes = Vec::with_capacity(tokens.len());
+        for &tok in tokens {
+            let t0 = tok as i64;
+            let t1 = if tok == self.eos_id {
+                self.eos_id as i64
+            } else {
+                self.token_history[1] as i64
+            };
+            let t2 = if tok == self.eos_id || self.token_history[1] == self.eos_id {
+                self.eos_id as i64
+            } else {
+                self.token_history[0] as i64
+            };
+            self.token_history[0] = self.token_history[1];
+            self.token_history[1] = tok;
+            let mix2 = t0.wrapping_mul(m0) ^ t1.wrapping_mul(m1);
+            let mix3 = mix2 ^ t2.wrapping_mul(m2);
+            mixes.push((mix2, mix3));
+        }
+
+        let head_vocab_sizes = &self.head_vocab_sizes;
+        let head_offsets = &self.head_offsets;
+        let shard_ptrs = &self.ngram_shard_ptrs;
+        let shard_rows = self.shard_rows;
+        let head_dim = self.head_dim;
+        let row_bytes = head_dim * 2;
+
+        let fill_chunk = |mix_slice: &[(i64, i64)], out_slice: &mut [f32]| {
+            for (&(mix2, mix3), tok_dst) in mix_slice.iter().zip(out_slice.chunks_exact_mut(total_dim)) {
+                for (h, (&vsize, &offset)) in head_vocab_sizes
+                    .iter()
+                    .zip(head_offsets.iter())
+                    .enumerate()
+                {
+                    let mixed = if h < heads_per_ngram { mix2 } else { mix3 };
+                    let gid = (mixed.rem_euclid(vsize) + offset) as usize;
+                    let shard_id = gid / shard_rows;
+                    let local_row = gid % shard_rows;
+                    if let Some((base_addr, byte_len)) = shard_ptrs.get(shard_id).copied().flatten() {
+                        let start = local_row * row_bytes;
+                        if start + row_bytes <= byte_len {
+                            // SAFETY: `base_addr..base_addr+byte_len` points into an immutable `Mmap` owned by
+                            // `self.ngram_shards`, which outlives `&self` and is never mutated after `load()`.
+                            let row = unsafe {
+                                std::slice::from_raw_parts((base_addr + start) as *const u8, row_bytes)
+                            };
+                            let dst = &mut tok_dst[h * head_dim..(h + 1) * head_dim];
+                            for (i, chunk) in row.chunks_exact(2).enumerate() {
+                                let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                                dst[i] = f32::from_bits((bits as u32) << 16);
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        if tokens.len() < 128 {
+            fill_chunk(&mixes, &mut out);
+        } else {
+            let num_threads = std::thread::available_parallelism()
+                .map(|n| n.get().min(8))
+                .unwrap_or(4);
+            let chunk_toks = tokens.len().div_ceil(num_threads);
+            std::thread::scope(|s| {
+                for (mix_c, out_c) in mixes
+                    .chunks(chunk_toks)
+                    .zip(out.chunks_mut(chunk_toks * total_dim))
+                {
+                    s.spawn(move || fill_chunk(mix_c, out_c));
+                }
+            });
+        }
+        out
+    }
+
+    /// Sequentially pre-fault all mmap'd PLE N-gram shard pages into the OS page cache
+    /// using 4 worker threads to saturate sequential NVMe bandwidth without committing private RAM.
+    /// Returns `(total_bytes, shard_count, elapsed_seconds)`.
+    pub fn warmup_ngram_cache(&self) -> (usize, usize, f64) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let t0 = std::time::Instant::now();
+        if self.ngram_shards.is_none() {
+            return (0, 0, 0.0);
+        }
+        let active: Vec<(usize, usize)> = self
+            .ngram_shard_ptrs
+            .iter()
+            .filter_map(|&opt| opt)
+            .collect();
+        if active.is_empty() {
+            return (0, 0, 0.0);
+        }
+        let total_bytes: usize = active.iter().map(|&(_, len)| len).sum();
+        let shard_count = active.len();
+        let next_idx = AtomicUsize::new(0);
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().min(4))
+            .unwrap_or(4)
+            .min(shard_count);
+
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let active_ref = &active;
+                let idx_ref = &next_idx;
+                s.spawn(move || {
+                    let mut acc: u64 = 0;
+                    loop {
+                        let i = idx_ref.fetch_add(1, Ordering::Relaxed);
+                        if i >= active_ref.len() {
+                            break;
+                        }
+                        let (base_addr, byte_len) = active_ref[i];
+                        // SAFETY: immutable mmap owned by `self.ngram_shards` for the lifetime of `&self`.
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts(base_addr as *const u8, byte_len)
+                        };
+                        let mut off = 0usize;
+                        while off < bytes.len() {
+                            acc = acc.wrapping_add(bytes[off] as u64);
+                            off += 4096;
+                        }
+                    }
+                    std::hint::black_box(acc);
+                });
+            }
+        });
+        (total_bytes, shard_count, t0.elapsed().as_secs_f64())
+    }
 }
 
 pub struct GpuMtpHead {

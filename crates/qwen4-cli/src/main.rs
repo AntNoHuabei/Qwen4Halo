@@ -115,6 +115,9 @@ enum Commands {
         /// Optional image path (PNG/JPG/BMP/WebP) for Phase 2 Multimodal Vision + 3D M-RoPE inference
         #[arg(long)]
         image: Option<PathBuf>,
+        /// Pre-fault the 38.15 GiB mmap'd PLE N-gram table into OS page cache on startup
+        #[arg(long, default_value_t = false)]
+        warmup_ngram: bool,
     },
     /// Interactive multi-turn terminal chat with automatic KV prefix reuse and MTP acceleration
     Chat {
@@ -148,6 +151,9 @@ enum Commands {
         /// KV Cache quantization mode: q8 (default, near-lossless 1.88x) | q4wht (3.56x Hadamard Q4) | bf16
         #[arg(long, default_value = "q8")]
         kv_quant: String,
+        /// Pre-fault the 38.15 GiB mmap'd PLE N-gram table into OS page cache on startup
+        #[arg(long, default_value_t = false)]
+        warmup_ngram: bool,
     },
     /// Start an OpenAI-compatible HTTP/SSE API server (`/v1/chat/completions`, `/v1/models`, `/health`)
     Serve {
@@ -184,6 +190,9 @@ enum Commands {
         /// Route SenseVoice ONNX through VitisAIExecutionProvider (for static-shape QDQ XDNA2 NPU graphs)
         #[arg(long)]
         asr_npu: bool,
+        /// Pre-fault the 38.15 GiB mmap'd PLE N-gram table into OS page cache on startup (recommended on >= 64 GB CPU RAM)
+        #[arg(long, default_value_t = false)]
+        warmup_ngram: bool,
     },
     /// Transcribe a WAV file using local SenseVoice-Small INT8 on Ryzen AI ORT (Zen 5 AVX-512 or XDNA2 NPU)
     Asr {
@@ -270,6 +279,7 @@ fn main() -> Result<()> {
             mtp,
             mtp_steps,
             image,
+            warmup_ngram,
         } => {
             let t_load = Instant::now();
             let tokenizer = Qwen4Tokenizer::from_model_dir(&model_dir)?;
@@ -279,6 +289,18 @@ fn main() -> Result<()> {
                 q4halo.display(),
                 t_load.elapsed().as_secs_f64()
             );
+            if warmup_ngram
+                && let Some((bytes, shards, secs)) = model.warmup_ple_ngram()
+                && bytes > 0
+            {
+                let gib = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                println!(
+                    "Warmed up PLE N-gram cache: {:.2} GiB ({shards} shards) in {:.2}s ({:.2} GiB/s)",
+                    gib,
+                    secs,
+                    gib / secs.max(1e-6)
+                );
+            }
 
             // If an image is provided, route through Phase 2 Multimodal ChatSession (Vision Tower + 3D M-RoPE + MTP!)
             if let Some(img_path) = image {
@@ -603,6 +625,7 @@ fn main() -> Result<()> {
             no_mtp,
             mtp_steps,
             kv_quant,
+            warmup_ngram,
         } => {
             let kv_mode = KvQuantMode::parse(&kv_quant).map_err(anyhow::Error::msg)?;
             let t_load = Instant::now();
@@ -627,6 +650,18 @@ fn main() -> Result<()> {
                     "OFF"
                 }
             );
+            if warmup_ngram
+                && let Some((bytes, shards, secs)) = model.warmup_ple_ngram()
+                && bytes > 0
+            {
+                let gib = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                println!(
+                    "Warmed up PLE N-gram cache: {:.2} GiB ({shards} shards) in {:.2}s ({:.2} GiB/s)",
+                    gib,
+                    secs,
+                    gib / secs.max(1e-6)
+                );
+            }
             println!("Commands: /clear (reset history), /system <prompt>, /exit\n");
 
             let mut session = ChatSession::new(model, tokenizer, model_dir);
@@ -725,6 +760,7 @@ fn main() -> Result<()> {
             mtp_steps,
             asr_dir,
             asr_npu,
+            warmup_ngram,
         } => {
             let kv_mode = KvQuantMode::parse(&kv_quant).map_err(anyhow::Error::msg)?;
             let t_load = Instant::now();
@@ -739,6 +775,20 @@ fn main() -> Result<()> {
                 kv_mode.as_str(),
                 model.kv_cache.total_bytes() as f64 / (1024.0 * 1024.0 * 1024.0)
             );
+            let mut ngram_warmed = false;
+            if warmup_ngram
+                && let Some((bytes, shards, secs)) = model.warmup_ple_ngram()
+                && bytes > 0
+            {
+                let gib = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                println!(
+                    "Warmed up PLE N-gram cache: {:.2} GiB ({shards} shards) in {:.2}s ({:.2} GiB/s)",
+                    gib,
+                    secs,
+                    gib / secs.max(1e-6)
+                );
+                ngram_warmed = true;
+            }
             let asr = if asr_dir.join("model.int8.onnx").exists() || asr_dir.join("model.onnx").exists() {
                 match qwen4_npu::NpuRuntime::init()
                     .and_then(|rt| qwen4_npu::NpuAsrEngine::load_with_ep(rt, &asr_dir, asr_npu))
@@ -753,7 +803,16 @@ fn main() -> Result<()> {
                 None
             };
             let session = ChatSession::new(model, tokenizer, model_dir);
-            server::run_openai_server(session, asr, &host, port, !no_mtp, mtp_steps, thinking)
+            server::run_openai_server(
+                session,
+                asr,
+                &host,
+                port,
+                !no_mtp,
+                mtp_steps,
+                thinking,
+                ngram_warmed,
+            )
         }
         Commands::Asr {
             wav,
